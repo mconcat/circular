@@ -21,6 +21,11 @@ crate::closed_table! {
 
 impl ValueKind {
     #[must_use]
+    pub const fn is_numeric(self) -> bool {
+        matches!(self, Self::Int | Self::UInt | Self::Float)
+    }
+
+    #[must_use]
     pub const fn is_scalar(self) -> bool {
         !matches!(self, Self::Array | Self::Object)
     }
@@ -556,6 +561,59 @@ mod tests {
         assert_eq!(Value::uint(7), Value::uint(7));
         assert_ne!(Value::uint(7), Value::uint(8));
         assert_ne!(Value::uint(7), Value::Int(7));
+    }
+
+    #[test]
+    fn seven_kinds_are_scalar_and_two_recurse() {
+        let scalars = ValueKind::ALL
+            .into_iter()
+            .filter(|kind| kind.is_scalar())
+            .collect::<Vec<_>>();
+        assert_eq!(
+            scalars,
+            [
+                ValueKind::Null,
+                ValueKind::Bool,
+                ValueKind::Int,
+                ValueKind::Float,
+                ValueKind::String,
+                ValueKind::Bytes,
+                ValueKind::UInt,
+            ]
+        );
+        assert!(!ValueKind::Array.is_scalar());
+        assert!(!ValueKind::Object.is_scalar());
+    }
+
+    #[test]
+    fn the_base_shape_correspondence_picks_exactly_the_scalar_seven() {
+        let mut shapes = Vec::new();
+        for kind in ValueKind::ALL {
+            match kind.base_shape() {
+                Some(shape) => {
+                    assert!(
+                        kind.is_scalar(),
+                        "{kind:?} must be scalar if it has a BaseShape"
+                    );
+                    assert_eq!(ValueKind::from(shape), kind, "{kind:?} must round-trip");
+                    shapes.push(shape);
+                }
+                None => assert!(!kind.is_scalar(), "scalar {kind:?} needs a BaseShape"),
+            }
+        }
+        assert_eq!(
+            shapes,
+            [
+                BaseShape::Null,
+                BaseShape::Bool,
+                BaseShape::Int,
+                BaseShape::Float,
+                BaseShape::String,
+                BaseShape::Bytes,
+                BaseShape::UInt,
+            ],
+            "BaseShape declaration order must match ValueKind"
+        );
     }
 
     #[test]

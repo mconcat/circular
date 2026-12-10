@@ -5,9 +5,13 @@ use std::fmt;
 pub trait DeclarationDomain {
     type Scope;
     type CommitId;
-    type ScopeDeclaration;
-    type EpochId;
     type ExpectedRevision;
+    type AuthoringEnvironment;
+    type EditCommands;
+}
+
+pub trait DeclarationContentDomain {
+    type ScopeDeclaration;
     type ActorId;
     type ActorDecl;
     type EdgeId;
@@ -20,107 +24,81 @@ pub trait DeclarationDomain {
     type PresentationOwner;
     type Presentation;
     type Flags;
-    type AuthoringEnvironment;
     type TemplateName;
     type TemplateCommands;
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub enum DeclarationCommand<D: DeclarationDomain> {
-    BeginEpoch {
-        scope: D::Scope,
-        commit_id: D::CommitId,
-        expected_revision: D::ExpectedRevision,
-        expected_environment: D::AuthoringEnvironment,
-    },
-    ValidateEpoch {
-        epoch: D::EpochId,
-    },
-    CommitEpoch {
-        epoch: D::EpochId,
-    },
-    AbortEpoch {
-        epoch: D::EpochId,
-    },
+pub struct EditRequest<D: DeclarationDomain> {
+    pub commit_id: D::CommitId,
+    pub scope: D::Scope,
+    pub expected_revision: Option<D::ExpectedRevision>,
+    pub expected_environment: D::AuthoringEnvironment,
+    pub commands: D::EditCommands,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum DeclarationContentCommand<D: DeclarationContentDomain> {
     UpsertActor {
-        epoch: D::EpochId,
         id: D::ActorId,
         declaration: D::ActorDecl,
     },
     RetireActor {
-        epoch: D::EpochId,
         id: D::ActorId,
     },
     UpsertEdge {
-        epoch: D::EpochId,
         id: D::EdgeId,
         attributes: D::EdgeAttrs,
     },
     RetireEdge {
-        epoch: D::EpochId,
         id: D::EdgeId,
     },
     UpsertScope {
-        epoch: D::EpochId,
         segment: D::ScopeSeg,
         declaration: D::ScopeDeclaration,
     },
     RetireScope {
-        epoch: D::EpochId,
         segment: D::ScopeSeg,
     },
     MoveToScope {
-        epoch: D::EpochId,
         actors: Vec<D::ActorId>,
         target: D::ScopeSeg,
     },
     UpsertExportMount {
-        epoch: D::EpochId,
         name: D::ExportName,
         mount: D::ExportMount,
     },
     RetireExportMount {
-        epoch: D::EpochId,
         name: D::ExportName,
     },
     UpsertAnnotation {
-        epoch: D::EpochId,
         id: D::AnnotationId,
         annotation: D::Annotation,
     },
     RetireAnnotation {
-        epoch: D::EpochId,
         id: D::AnnotationId,
     },
     SetPresentation {
-        epoch: D::EpochId,
         owner: D::PresentationOwner,
         presentation: D::Presentation,
     },
     SetFlags {
-        epoch: D::EpochId,
         actor: D::ActorId,
         flags: D::Flags,
     },
     UpsertTemplate {
-        epoch: D::EpochId,
         name: D::TemplateName,
         commands: D::TemplateCommands,
     },
     RetireTemplate {
-        epoch: D::EpochId,
         name: D::TemplateName,
     },
 }
 
-impl<D: DeclarationDomain> DeclarationCommand<D> {
+impl<D: DeclarationContentDomain> DeclarationContentCommand<D> {
     #[must_use]
     pub const fn verb(&self) -> DeclarationVerb {
         match self {
-            Self::BeginEpoch { .. } => DeclarationVerb::BeginEpoch,
-            Self::ValidateEpoch { .. } => DeclarationVerb::ValidateEpoch,
-            Self::CommitEpoch { .. } => DeclarationVerb::CommitEpoch,
-            Self::AbortEpoch { .. } => DeclarationVerb::AbortEpoch,
             Self::UpsertActor { .. } => DeclarationVerb::UpsertActor,
             Self::RetireActor { .. } => DeclarationVerb::RetireActor,
             Self::UpsertEdge { .. } => DeclarationVerb::UpsertEdge,
@@ -138,37 +116,25 @@ impl<D: DeclarationDomain> DeclarationCommand<D> {
             Self::RetireTemplate { .. } => DeclarationVerb::RetireTemplate,
         }
     }
-
-    #[must_use]
-    pub const fn epoch(&self) -> Option<&D::EpochId> {
-        match self {
-            Self::BeginEpoch { .. } => None,
-            Self::ValidateEpoch { epoch }
-            | Self::CommitEpoch { epoch, .. }
-            | Self::AbortEpoch { epoch }
-            | Self::UpsertActor { epoch, .. }
-            | Self::RetireActor { epoch, .. }
-            | Self::UpsertEdge { epoch, .. }
-            | Self::RetireEdge { epoch, .. }
-            | Self::UpsertScope { epoch, .. }
-            | Self::RetireScope { epoch, .. }
-            | Self::MoveToScope { epoch, .. }
-            | Self::UpsertExportMount { epoch, .. }
-            | Self::RetireExportMount { epoch, .. }
-            | Self::UpsertAnnotation { epoch, .. }
-            | Self::RetireAnnotation { epoch, .. }
-            | Self::SetPresentation { epoch, .. }
-            | Self::SetFlags { epoch, .. }
-            | Self::UpsertTemplate { epoch, .. }
-            | Self::RetireTemplate { epoch, .. } => Some(epoch),
-        }
-    }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum CommandResult<A, R> {
     Accepted(A),
     Rejected(R),
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct TypeKeys<M, V> {
+    pub mount: M,
+    pub payload: V,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ResizeTerminal<A> {
+    pub actor: A,
+    pub cols: u64,
+    pub rows: u64,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -209,48 +175,45 @@ pub trait LedgerDomain {
     type ApprovalDecision;
     type ObservationControl;
     type AgentHarness;
+    type AgentTerminal;
 }
 
-/// Domain-owned identities carried by stable run lifecycle requests.
-pub trait LifecycleDomain {
-    type AuthoringRevision;
-}
-
-/// Manual interruption mode. Wire ordinals follow declaration order.
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub enum PauseMode {
-    #[default]
-    Pause,
-    ForcePause,
+circular_core::closed_table! {
+    /// Manual interruption mode and its wire tag.
+    #[derive(Default)]
+    pub enum PauseMode: i64 {
+        #[default]
+        Pause = 1,
+        ForcePause = 2,
+    }
 }
 
 /// A lifecycle request for the single standing product run.
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub enum Lifecycle<D: LifecycleDomain> {
-    /// Start exactly the currently observed authored cut.
-    Resume {
-        expected_authoring_revision: D::AuthoringRevision,
-    },
+pub enum Lifecycle {
+    /// Resume the pipeline served by this state directory.
+    Resume,
     /// Pause the pipeline served by this state directory.
     Pause { mode: Option<PauseMode> },
 }
 
-impl<D: LifecycleDomain> Lifecycle<D> {
+impl Lifecycle {
     /// The payload determines its own stable verb.
     #[must_use]
     pub const fn verb(&self) -> crate::LifecycleVerb {
         match self {
-            Self::Resume { .. } => crate::LifecycleVerb::Resume,
+            Self::Resume => crate::LifecycleVerb::Resume,
             Self::Pause { .. } => crate::LifecycleVerb::Pause,
         }
     }
 }
 
-/// Accepted lifecycle transition of the standing pipeline.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub enum LifecycleAccepted {
-    Resumed,
-    Paused,
+circular_core::closed_table! {
+    /// Accepted lifecycle transition of the standing pipeline.
+    pub enum LifecycleAccepted: i64 {
+        Resumed = 1,
+        Paused = 2,
+    }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -265,6 +228,14 @@ pub enum LedgerTransition<D: LedgerDomain> {
     SetAgentHarness {
         harness: D::AgentHarness,
     },
+    CreatePipeline,
+    RenamePipeline {
+        name: Option<String>,
+    },
+    RetirePipeline,
+    SetAgentTerminal {
+        terminal: D::AgentTerminal,
+    },
 }
 
 impl<D: LedgerDomain> LedgerTransition<D> {
@@ -274,6 +245,10 @@ impl<D: LedgerDomain> LedgerTransition<D> {
             Self::ApprovalDecide { .. } => LedgerTransitionVerb::ApprovalDecide,
             Self::SetObservationControl { .. } => LedgerTransitionVerb::SetObservationControl,
             Self::SetAgentHarness { .. } => LedgerTransitionVerb::SetAgentHarness,
+            Self::CreatePipeline => LedgerTransitionVerb::CreatePipeline,
+            Self::RenamePipeline { .. } => LedgerTransitionVerb::RenamePipeline,
+            Self::RetirePipeline => LedgerTransitionVerb::RetirePipeline,
+            Self::SetAgentTerminal { .. } => LedgerTransitionVerb::SetAgentTerminal,
         }
     }
 }
@@ -554,6 +529,8 @@ pub use crate::subscription_payload::FrameOrigin;
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum SubscriptionFrame<S, P> {
+    /// Unrecorded signal fragment. Uses the existing origin/payload body.
+    Signal { origin: FrameOrigin, payload: P },
     Lossless { origin: FrameOrigin, payload: P },
     Conflated {
         origin: FrameOrigin,
@@ -641,121 +618,12 @@ mod tests {
     use super::*;
 
     #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-    struct TestDeclarationDomain;
-
-    impl DeclarationDomain for TestDeclarationDomain {
-        type CommitId = &'static str;
-        type ScopeDeclaration = &'static str;
-        type Scope = &'static str;
-        type EpochId = &'static str;
-        type ExpectedRevision = &'static str;
-        type ActorId = &'static str;
-        type ActorDecl = &'static str;
-        type EdgeId = &'static str;
-        type EdgeAttrs = &'static str;
-        type ScopeSeg = &'static str;
-        type ExportName = &'static str;
-        type ExportMount = &'static str;
-        type AnnotationId = &'static str;
-        type Annotation = &'static str;
-        type PresentationOwner = &'static str;
-        type Presentation = &'static str;
-        type Flags = &'static str;
-        type AuthoringEnvironment = &'static str;
-        type TemplateName = String;
-        type TemplateCommands = Vec<circular_core::Value>;
-    }
-
-    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
     struct TestFrameCount(u16);
 
     impl PositiveFrameCount for TestFrameCount {
         fn is_positive(&self) -> bool {
             self.0 > 0
         }
-    }
-
-    #[test]
-    fn begin_carries_the_published_baseline_and_later_declarations_name_the_epoch() {
-        let begin: DeclarationCommand<TestDeclarationDomain> = DeclarationCommand::BeginEpoch {
-            scope: "root",
-            commit_id: "commit",
-            expected_revision: "revision",
-            expected_environment: "environment",
-        };
-        assert_eq!(begin.epoch(), None);
-
-        let commands: [DeclarationCommand<TestDeclarationDomain>; 16] = [
-            DeclarationCommand::ValidateEpoch { epoch: "epoch" },
-            DeclarationCommand::CommitEpoch { epoch: "epoch" },
-            DeclarationCommand::AbortEpoch { epoch: "epoch" },
-            DeclarationCommand::UpsertActor {
-                epoch: "epoch",
-                id: "actor",
-                declaration: "declaration",
-            },
-            DeclarationCommand::RetireActor {
-                epoch: "epoch",
-                id: "actor",
-            },
-            DeclarationCommand::UpsertEdge {
-                epoch: "epoch",
-                id: "edge",
-                attributes: "attributes",
-            },
-            DeclarationCommand::RetireEdge {
-                epoch: "epoch",
-                id: "edge",
-            },
-            DeclarationCommand::UpsertScope {
-                epoch: "epoch",
-                segment: "scope",
-                declaration: "scope-declaration",
-            },
-            DeclarationCommand::RetireScope {
-                epoch: "epoch",
-                segment: "scope",
-            },
-            DeclarationCommand::MoveToScope {
-                epoch: "epoch",
-                actors: vec!["actor"],
-                target: "scope",
-            },
-            DeclarationCommand::UpsertExportMount {
-                epoch: "epoch",
-                name: "export",
-                mount: "mount",
-            },
-            DeclarationCommand::RetireExportMount {
-                epoch: "epoch",
-                name: "export",
-            },
-            DeclarationCommand::UpsertAnnotation {
-                epoch: "epoch",
-                id: "annotation",
-                annotation: "value",
-            },
-            DeclarationCommand::RetireAnnotation {
-                epoch: "epoch",
-                id: "annotation",
-            },
-            DeclarationCommand::SetPresentation {
-                epoch: "epoch",
-                owner: "actor",
-                presentation: "presentation",
-            },
-            DeclarationCommand::SetFlags {
-                epoch: "epoch",
-                actor: "actor",
-                flags: "flags",
-            },
-        ];
-
-        assert!(
-            commands
-                .iter()
-                .all(|command| command.epoch() == Some(&"epoch"))
-        );
     }
 
     #[test]

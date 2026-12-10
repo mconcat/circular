@@ -4,8 +4,8 @@ use std::fmt;
 
 use crate::UnboundInvocationAuthority;
 use circular_actors::{ActorSpec, Condition, FactoryArm, registration};
-use circular_plan::{ActorDecl, ActorType, Config, NamedActorId};
-use circular_runtime::{Capability, CapabilitySet};
+use circular_plan::{ActorDecl, ActorType, NamedActorId};
+use circular_runtime::{Capability, CapabilitySet, FoldedConfig};
 
 pub(crate) struct ActivationAuthoritySeal {
     _private: (),
@@ -15,6 +15,7 @@ pub(crate) struct ActivationAuthoritySeal {
 pub struct ActivationRequest<'a> {
     actor: &'a NamedActorId,
     declaration: &'a ActorDecl,
+    config: &'a FoldedConfig,
     inlets: &'a circular_actors::ResolvedInletShapes,
 }
 
@@ -23,11 +24,13 @@ impl<'a> ActivationRequest<'a> {
     pub const fn new(
         actor: &'a NamedActorId,
         declaration: &'a ActorDecl,
+        config: &'a FoldedConfig,
         inlets: &'a circular_actors::ResolvedInletShapes,
     ) -> Self {
         Self {
             actor,
             declaration,
+            config,
             inlets,
         }
     }
@@ -51,55 +54,28 @@ pub trait RequirementResolver {
         actor_type: ActorType,
         capability: Capability,
         condition: &Condition,
-        config: &Config,
+        config: &FoldedConfig,
     ) -> Result<bool, Self::Error>;
 }
 
+/// Resolve a registration condition from the actor's own declaration.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub struct UnconditionalRequirementResolver;
+pub struct ConfigRequirementResolver;
 
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub enum StaticRequirementError {
-    ConditionalRuleNeedsConfigAdapter {
-        actor_type: ActorType,
-        capability: Capability,
-    },
-}
-
-impl fmt::Display for StaticRequirementError {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::ConditionalRuleNeedsConfigAdapter {
-                actor_type,
-                capability,
-            } => write!(
-                formatter,
-                "registered actor type {actor_type} has a conditional {capability} requirement, but the plan-config adapter is not defined"
-            ),
-        }
-    }
-}
-
-impl Error for StaticRequirementError {}
-
-impl RequirementResolver for UnconditionalRequirementResolver {
-    type Error = StaticRequirementError;
+impl RequirementResolver for ConfigRequirementResolver {
+    type Error = std::convert::Infallible;
 
     fn condition_holds(
         &self,
-        actor_type: ActorType,
-        capability: Capability,
+        _actor_type: ActorType,
+        _capability: Capability,
         condition: &Condition,
-        _config: &Config,
+        config: &FoldedConfig,
     ) -> Result<bool, Self::Error> {
-        if matches!(condition, Condition::Always) {
-            Ok(true)
-        } else {
-            Err(StaticRequirementError::ConditionalRuleNeedsConfigAdapter {
-                actor_type,
-                capability,
-            })
-        }
+        Ok(crate::actor_capability::condition_holds(
+            condition,
+            config.value(),
+        ))
     }
 }
 
@@ -111,7 +87,7 @@ pub struct CapabilityAdmission<'a, G: ?Sized> {
     actor: &'a NamedActorId,
     actor_type: ActorType,
     spec: &'static ActorSpec,
-    config: &'a Config,
+    config: &'a FoldedConfig,
     required: &'a CapabilitySet,
     grants: &'a G,
 }
@@ -136,7 +112,7 @@ where
     }
 
     #[must_use]
-    pub const fn config(&self) -> &'a Config {
+    pub const fn config(&self) -> &'a FoldedConfig {
         self.config
     }
 
@@ -168,7 +144,7 @@ pub struct FactoryActivation<'a, B: ?Sized> {
     actor: &'a NamedActorId,
     actor_type: ActorType,
     spec: &'static ActorSpec,
-    config: &'a Config,
+    config: &'a FoldedConfig,
     required: &'a CapabilitySet,
     bundle: &'a B,
     inlets: &'a circular_actors::ResolvedInletShapes,
@@ -191,7 +167,7 @@ impl<'a, B: ?Sized> FactoryActivation<'a, B> {
     }
 
     #[must_use]
-    pub const fn config(&self) -> &'a Config {
+    pub const fn config(&self) -> &'a FoldedConfig {
         self.config
     }
 
@@ -252,11 +228,11 @@ where
     let actor_type = *declaration.domain().actor_type();
     let row = registration(actor_type);
     let spec = row.spec();
-    let config = declaration.domain().config();
+    let config = request.config;
 
     let mut required = CapabilitySet::empty();
     for rule in spec.requires() {
-        if !crate::actor_capability::required(declaration, rule.capability()) {
+        if !crate::actor_capability::required_folded(config, rule.capability()) {
             continue;
         }
         let active = match rule.condition() {
@@ -414,7 +390,7 @@ where
                 source,
             } => write!(
                 formatter,
-                "grant bundle issuance stopped for actor `{actor}` of type {actor_type}: {source}"
+                "could not issue a grant bundle for actor `{actor}` of type {actor_type}: {source}"
             ),
             Self::FactoryActivation {
                 actor,
@@ -460,7 +436,7 @@ mod tests {
     use std::convert::Infallible;
     use std::rc::Rc;
 
-    use circular_plan::{ActorDomain, ActorFlags, Name, ScopeId};
+    use circular_plan::{ActorDomain, ActorFlags, Config, Name, ScopeId};
 
     use super::*;
 
@@ -571,9 +547,10 @@ mod tests {
             ActivationRequest::new(
                 &actor,
                 &declaration,
+                &crate::actor_capability::config(&declaration).unwrap(),
                 &circular_actors::ResolvedInletShapes::default(),
             ),
-            &UnconditionalRequirementResolver,
+            &ConfigRequirementResolver,
             &grants,
             &mut issuer,
             &mut dispatcher,
@@ -609,9 +586,10 @@ mod tests {
             ActivationRequest::new(
                 &actor,
                 &declaration,
+                &crate::actor_capability::config(&declaration).unwrap(),
                 &circular_actors::ResolvedInletShapes::default(),
             ),
-            &UnconditionalRequirementResolver,
+            &ConfigRequirementResolver,
             &grants,
             &mut issuer,
             &mut dispatcher,
@@ -643,9 +621,10 @@ mod tests {
             ActivationRequest::new(
                 &actor,
                 &declaration,
+                &crate::actor_capability::config(&declaration).unwrap(),
                 &circular_actors::ResolvedInletShapes::default(),
             ),
-            &UnconditionalRequirementResolver,
+            &ConfigRequirementResolver,
             &grants,
             &mut issuer,
             &mut dispatcher,
@@ -672,7 +651,7 @@ mod tests {
             _actor_type: ActorType,
             _capability: Capability,
             _condition: &Condition,
-            _config: &Config,
+            _config: &FoldedConfig,
         ) -> Result<bool, Self::Error> {
             self.calls.set(self.calls.get() + 1);
             Ok(false)
@@ -694,6 +673,7 @@ mod tests {
             ActivationRequest::new(
                 &actor,
                 &declaration,
+                &crate::actor_capability::config(&declaration).unwrap(),
                 &circular_actors::ResolvedInletShapes::default(),
             ),
             &resolver,
@@ -826,9 +806,10 @@ mod tests {
             ActivationRequest::new(
                 &actor,
                 &declaration,
+                &crate::actor_capability::config(&declaration).unwrap(),
                 &circular_actors::ResolvedInletShapes::default(),
             ),
-            &UnconditionalRequirementResolver,
+            &ConfigRequirementResolver,
             &grants,
             &mut issuer,
             &mut dispatcher,
@@ -883,9 +864,10 @@ mod tests {
             ActivationRequest::new(
                 &actor,
                 &declaration,
+                &crate::actor_capability::config(&declaration).unwrap(),
                 &circular_actors::ResolvedInletShapes::default(),
             ),
-            &UnconditionalRequirementResolver,
+            &ConfigRequirementResolver,
             &grants,
             &mut issuer,
             &mut dispatcher,

@@ -1,0 +1,116 @@
+{
+  "agent": {
+    "branches": [
+      {
+        "at": [
+          "tools",
+          0
+        ],
+        "rule": {
+          "branches": [],
+          "in_ports": [
+            {
+              "id": "turn",
+              "primary": true
+            },
+            {
+              "id": "keys",
+              "injectable": true,
+              "primary": false
+            },
+            {
+              "id": "control",
+              "primary": false
+            },
+            {
+              "id": "tool_result",
+              "primary": false
+            }
+          ],
+          "out_ports": [
+            {
+              "id": "record",
+              "primary": false
+            },
+            {
+              "id": "tool_request",
+              "primary": false
+            },
+            {
+              "id": "result",
+              "primary": true
+            }
+          ]
+        }
+      }
+    ],
+    "in_ports": [
+      {
+        "id": "turn",
+        "primary": true
+      },
+      {
+        "id": "keys",
+        "injectable": true,
+        "primary": false
+      },
+      {
+        "id": "control",
+        "primary": false
+      }
+    ],
+    "out_ports": [
+      {
+        "id": "record",
+        "primary": false
+      },
+      {
+        "id": "result",
+        "primary": true
+      }
+    ]
+  },
+  "file": {
+    "branches": [
+      {
+        "at": [
+          "mode"
+        ],
+        "rule": {
+          "branches": [],
+          "in_ports": [
+            {
+              "id": "control",
+              "injectable": true,
+              "primary": true
+            }
+          ],
+          "out_ports": [
+            {
+              "id": "line",
+              "primary": true
+            }
+          ]
+        },
+        "value": "tail"
+      }
+    ],
+    "in_ports": [
+      {
+        "id": "write",
+        "primary": true
+      },
+      {
+        "id": "read",
+        "injectable": true,
+        "primary": false
+      }
+    ],
+    "out_ports": [
+      {
+        "id": "content",
+        "primary": true
+      }
+    ]
+  }
+}

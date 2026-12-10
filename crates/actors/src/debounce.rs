@@ -147,12 +147,9 @@ where
         }
     }
 
-    fn checkpoint(&self) -> Option<ActorState<V>> {
-        self.try_checkpoint()
-            .expect("canonical encoding of the debounce state")
-    }
-
-    fn try_checkpoint(&self) -> Result<Option<ActorState<V>>, circular_core::CodecError> {
+    fn try_checkpoint(
+        &self,
+    ) -> Result<Option<ActorState<V>>, circular_runtime::ActorCheckpointError> {
         let instant = |at: Option<RecordedInstant>| {
             at.map_or(ProductValue::Null, |at| ProductValue::UInt(at.millis()))
         };
@@ -164,7 +161,7 @@ where
                 due,
                 ..
             }) => ProductValue::array([
-                encode_payload(payload),
+                encode_payload(payload)?,
                 instant(*admitted_at),
                 instant(*due),
             ]),
@@ -283,7 +280,7 @@ impl fmt::Display for DebounceFactoryError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::InvalidConfig => {
-                formatter.write_str("debounce config was folded for another actor")
+                formatter.write_str("config belongs to a different actor type (expected debounce)")
             }
             Self::Config(rejection) => rejection.fmt(formatter),
         }
@@ -395,7 +392,7 @@ mod tests {
             Tick::new(1),
             Producer,
             Sequence::new(1).expect("first ordinal"),
-            circular_core::RevisionEpochId::new(1).expect("first revision"),
+            circular_core::RevisionEpochId::new(1),
         );
         let event = admit(
             Run,
@@ -487,18 +484,25 @@ mod tests {
     fn both_states_round_trip_through_the_checkpoint() {
         let mut actor = new_actor(100);
         let empty = actor
-            .checkpoint()
+            .try_checkpoint()
+            .unwrap()
             .expect("Empty is also a variant of the schema");
         assert_eq!(empty.schema(), &DEBOUNCE_STATE_SCHEMA);
         event(&mut actor, ProductValue::String("last".into()), Some(7));
-        let pending = actor.checkpoint().expect("checkpoint of the pending state");
+        let pending = actor
+            .try_checkpoint()
+            .unwrap()
+            .expect("checkpoint of the pending state");
 
         for state in [empty, pending] {
             let mut restored = new_actor(100);
             restored
                 .restore(state.clone())
                 .expect("restore under the same schema");
-            assert_eq!(restored.checkpoint().expect("re-serialize"), state);
+            assert_eq!(
+                restored.try_checkpoint().unwrap().expect("re-serialize"),
+                state
+            );
         }
     }
 
@@ -534,7 +538,7 @@ mod tests {
     }
 
     #[test]
-    fn an_unknown_inlet_emits_nothing_because_there_is_no_error_port() {
+    fn an_unknown_inlet_emits_nothing() {
         let mut actor = new_actor(100);
         assert!(
             event(&mut actor, ProductValue::Int(1), Some(0))
@@ -542,7 +546,7 @@ mod tests {
                 .count()
                 > 0
         );
-        let before = actor.checkpoint();
+        let before = actor.try_checkpoint().unwrap();
         assert!(
             drive(
                 &mut actor,
@@ -550,7 +554,7 @@ mod tests {
             )
             .is_empty()
         );
-        assert_eq!(actor.checkpoint(), before);
+        assert_eq!(actor.try_checkpoint().unwrap(), before);
     }
 
     #[test]
@@ -647,12 +651,10 @@ mod tests {
                 ])
                 .expect("two fields")
             ),
-            DebounceFactoryError::Config(crate::config::ConfigRejection::Unknown(
-                circular_core::UnknownField {
-                    at: circular_core::FieldPath::root(),
-                    key: "nonesuch".to_owned(),
-                }
-            ))
+            DebounceFactoryError::Config(crate::config::ConfigRejection::Unknown {
+                key: "nonesuch".to_owned(),
+                registered: vec!["quiet_window".into()]
+            })
         );
         for error in [
             DebounceFactoryError::InvalidConfig,
@@ -681,7 +683,7 @@ mod tests {
             ProductValue::UInt(1),
             ProductValue::UInt(1),
         ]);
-        let checkpoint = actor.checkpoint().unwrap();
+        let checkpoint = actor.try_checkpoint().unwrap().unwrap();
         assert_eq!(
             checkpoint,
             ActorState::new(
@@ -710,7 +712,7 @@ mod tests {
                 )),
                 Err(ActorRestoreError::StateInvariantViolated { schema: 1 }),
             ));
-            assert_eq!(actor.checkpoint().unwrap(), checkpoint);
+            assert_eq!(actor.try_checkpoint().unwrap().unwrap(), checkpoint);
         }
         assert_eq!(emitted(&fire(&mut actor, 1)), ProductValue::Int(7));
     }

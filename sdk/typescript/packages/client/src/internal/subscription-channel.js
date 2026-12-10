@@ -1,3 +1,4 @@
+import { CREDIT_PENDING_AFTER } from '../../../protocol/src/internal/read-failure.js';
 import { CircularUInt } from "../../../protocol/src/value.js";
 
 /**
@@ -8,36 +9,65 @@ import { CircularUInt } from "../../../protocol/src/value.js";
  */
 export function subscriptionChannel(channel) {
   const ahead = [];
-  const framed = (envelope) => envelope.kind.verb === "Frame" || envelope.kind.verb === "SubscriptionEnded";
-  const take = (kind) => {
-    const at = ahead.findIndex((envelope) => framed(envelope) === kind);
-    return at === -1 ? undefined : ahead.splice(at, 1)[0];
-  };
+  function matches(envelope, frames) {
+    switch (envelope.kind.verb) {
+      case "Frame":
+      case "SubscriptionEnded": return frames;
+      case "SubscribeAck": return !frames;
+      default: return true;
+    }
+  }
+  const waiting = new Set();
+  let ended = false;
+  function deliver(envelope) {
+    if (envelope.kind.verb === "SubscriptionEnded") ended = true;
+    for (const reader of waiting) {
+      if (matches(envelope, reader.frames)) {
+        waiting.delete(reader);
+        reader.resolve(envelope);
+        return;
+      }
+    }
+    ahead.push(envelope);
+  }
+
+  async function pull(reader, waitMs) {
+    try {
+      while (waiting.has(reader)) {
+        const envelope = await channel.next(waitMs);
+        if (envelope === null) {
+          reader.resolve(null);
+          return;
+        }
+        deliver(envelope);
+      }
+    } catch (error) {
+      reader.reject(error);
+    } finally {
+      waiting.delete(reader);
+    }
+  }
+  async function read(frames, waitMs) {
+    const at = ahead.findIndex(envelope => matches(envelope, frames));
+    if (at !== -1) return ahead.splice(at, 1)[0];
+    const reader = { frames, ...Promise.withResolvers() };
+    waiting.add(reader);
+    void pull(reader, waitMs);
+    return reader.promise;
+  }
   return {
     get slot() { return channel.slot; },
     send: (...args) => channel.send(...args),
     release: () => channel.release(),
-    async next(waitMs) { return take(true) ?? await channel.next(waitMs); },
-    async untilAnswer(waitMs) {
-      const read = take(false);
-      if (read !== undefined) return read;
-      for (;;) {
-        const envelope = await channel.next(waitMs);
-        if (envelope === null) return null;
-        if (framed(envelope)) {
-          ahead.push(envelope);
-        } else {
-          return envelope;
-        }
-      }
-    },
+    next: waitMs => read(true, waitMs),
+    untilAnswer: waitMs => read(false, waitMs),
     async over() {
-      for (let envelope = await channel.next(0); envelope !== null; envelope = await channel.next(0)) ahead.push(envelope);
+      for (let envelope = await channel.next(0); envelope !== null; envelope = await channel.next(0)) deliver(envelope);
       return this.ended;
     },
     /** Whether the stream's ending is among what has been read from the key — nothing more is read. */
     get ended() {
-      return ahead.some((envelope) => envelope.kind.verb === "SubscriptionEnded");
+      return ended;
     },
   };
 }
@@ -48,7 +78,7 @@ export function creditAccepted(payload, fail) {
   const accepted = payload[1];
   if (payload.length !== 2 || !(accepted?.pending_after instanceof CircularUInt)
     || Object.keys(accepted).length !== 1) {
-    fail("CREDIT_PENDING_AFTER", "accepted Credit carries exactly pending_after: UInt (u64)");
+    fail(CREDIT_PENDING_AFTER, "an accepted Credit response must contain only pending_after, a UInt (u64)");
   }
   return true;
 }

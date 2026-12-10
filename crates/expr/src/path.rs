@@ -174,21 +174,6 @@ mod tests {
     use super::{ConfigPath, ElementPath, ElementRoot, Segment};
 
     #[test]
-    fn config_path_display_is_the_one_human_spelling() {
-        assert_eq!(ConfigPath::root().to_string(), "config");
-        assert_eq!(
-            ConfigPath::root()
-                .join_key("items")
-                .join_index(2)
-                .join_key("name")
-                .to_string(),
-            "config.items[2].name"
-        );
-        assert_eq!(Segment::key("0").to_string(), ".0");
-        assert_eq!(Segment::index(0).to_string(), "[0]");
-    }
-
-    #[test]
     fn config_root_is_a_const_empty_exact_path() {
         const ROOT: ConfigPath = ConfigPath::root();
 

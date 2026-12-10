@@ -1,15 +1,14 @@
-//! Effect outcome record placement: the existing summary payload and the exact runtime result body.
+//! Effect outcome record placement: the term and the exact runtime result body.
 //! Store codecs keep these fields opaque. Strict replay identity/feed remains a separate step.
 
+use circular_actors::FailureDetail;
 use circular_core::{
-    ArrivalIndex, Boundary, Ceilings, EncodedPayload, EventId, ObjectValue, PayloadVersionTag,
-    RecordedInstant, Stamp, Value,
+    ArrivalIndex, EncodedPayload, EventId, PayloadVersionTag, RecordedInstant, Stamp, Value,
 };
 use circular_plan::{ActorId, LocalKey, NamedActorId};
 use circular_runtime::{
-    AgentProgressRecord, EffectFailure, EffectTerm, OutcomePayload, PeerEffectTerm,
-    PeerEventEnvelope, decode_outcome, decode_peer_envelope, decode_term, encode_outcome,
-    encode_peer_envelope, try_encode_term,
+    AgentProgressRecord, EffectFailure, EffectTerm, OutcomePayload, PeerEffectTerm, decode_outcome,
+    decode_term, encode_outcome, try_encode_term,
 };
 use circular_store::{
     ArrivalOrigin, BoundaryFact, BoundaryKey, BoundaryRecord, ClassKey, ProductRecordCodec,
@@ -19,108 +18,70 @@ use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct EncodedOutcome {
-    pub summary: Vec<u8>,
     pub term: Vec<u8>,
     pub body: Vec<u8>,
 }
 
-fn summary(
-    actor: &NamedActorId,
-    cause: &Stamp<ActorId>,
-    result: &Result<OutcomePayload, EffectFailure>,
-) -> Value {
-    let (ok, kind) = match result {
-        Ok(value) => (true, value.kind_tag()),
-        Err(value) => (false, value.kind_tag()),
-    };
-    let mut entries = vec![
-        (
-            "cause_sequence".to_owned(),
-            Value::UInt(cause.sequence().get()),
-        ),
-        ("kind".to_owned(), Value::String(kind.to_owned())),
-        (
-            "actor".to_owned(),
-            Value::String(actor.name().as_str().to_owned()),
-        ),
-        ("ok".to_owned(), Value::Bool(ok)),
-    ];
-    match result {
-        Ok(OutcomePayload::NotificationDelivered(value)) => entries.push((
-            "channel".to_owned(),
-            Value::String(value.channel().as_str().to_owned()),
-        )),
-        Ok(OutcomePayload::ProcessResult(value)) => {
-            entries.push(("exit".to_owned(), Value::Int(value.exit_code().into())))
-        }
-        Err(EffectFailure::RetryExhausted { attempts }) => {
-            entries.push(("attempts".to_owned(), Value::UInt(u64::from(*attempts))))
-        }
-        _ => {}
-    }
-    Value::Object(ObjectValue::try_from_entries(entries).expect("summary keys are distinct"))
-}
-
-fn validate_receive_envelope(
-    term: &PeerEffectTerm,
-    envelope: &PeerEventEnvelope,
-) -> Result<(), String> {
-    let PeerEffectTerm::Receive { binding, after } = term else {
-        return Err("peer envelope requires its Receive term".into());
-    };
-    if envelope.binding() != binding || after.is_some_and(|cursor| envelope.cursor() <= cursor) {
-        return Err("peer envelope differs from the recorded receive request".into());
-    }
-    Ok(())
-}
-
-fn encode_body(
+fn validate_result(
     term: Option<&EffectTerm>,
     result: &Result<OutcomePayload, EffectFailure>,
-    failure_progress: &[AgentProgressRecord],
-) -> Result<Vec<u8>, String> {
+) -> Result<(), FailureDetail> {
+    use FailureDetail as D;
     match (term, result) {
         (
-            Some(EffectTerm::Peer(receive @ PeerEffectTerm::Receive { .. })),
+            Some(EffectTerm::Peer(PeerEffectTerm::Receive { binding, after })),
             Ok(OutcomePayload::PeerEnvelope(envelope)),
         ) => {
-            validate_receive_envelope(receive, envelope)?;
-            encode_peer_envelope(envelope)
-                .map_err(|error| format!("peer envelope encoding: {error:?}"))
+            if envelope.binding() != binding {
+                Err(D::EFFECT_RECORD_RECEIVE_BINDING_MISMATCH)
+            } else if after.is_some_and(|cursor| envelope.cursor() <= cursor) {
+                Err(D::EFFECT_RECORD_RECEIVE_CURSOR_MISMATCH)
+            } else {
+                Ok(())
+            }
         }
-        (Some(EffectTerm::Peer(PeerEffectTerm::Receive { .. })), Ok(_)) => {
-            Err("Receive completed with a non-envelope result".into())
+        (
+            Some(EffectTerm::Peer(PeerEffectTerm::Acknowledge(request))),
+            Ok(OutcomePayload::PeerAcknowledged(envelope)),
+        ) => {
+            if request == envelope {
+                Ok(())
+            } else {
+                Err(D::EFFECT_RECORD_ACKNOWLEDGEMENT_MISMATCH)
+            }
         }
-        _ => encode_outcome(result, failure_progress)
-            .map_err(|error| format!("effect body encoding: {error:?}")),
+        (
+            Some(EffectTerm::Peer(PeerEffectTerm::Acknowledge(_) | PeerEffectTerm::Receive { .. })),
+            Ok(_),
+        )
+        | (_, Ok(OutcomePayload::PeerEnvelope(_) | OutcomePayload::PeerAcknowledged(_))) => {
+            Err(D::EFFECT_RECORD_RESULT_REQUEST_MISMATCH)
+        }
+        (_, Err(EffectFailure::PeerAcknowledgement(_)))
+            if !matches!(term, Some(EffectTerm::Peer(PeerEffectTerm::Acknowledge(_)))) =>
+        {
+            Err(D::EFFECT_RECORD_RESULT_REQUEST_MISMATCH)
+        }
+        _ => Ok(()),
     }
 }
 
 impl EncodedOutcome {
     pub(crate) fn new(
-        actor: &NamedActorId,
-        cause: &Stamp<ActorId>,
         term: Option<&EffectTerm>,
         result: &Result<OutcomePayload, EffectFailure>,
         failure_progress: &[AgentProgressRecord],
     ) -> Result<Self, String> {
-        let summary = circular_core::encode(
-            &summary(actor, cause, result),
-            Ceilings::for_boundary(Boundary::Journal),
-        )
-        .map_err(|error| format!("effect summary encoding: {error:?}"))?;
-        let body = encode_body(term, result, failure_progress)?;
+        validate_result(term, result).map_err(|detail| detail.code())?;
+        let body = encode_outcome(result, failure_progress)
+            .map_err(|error| format!("effect body encoding: {error:?}"))?;
         let term = term
             .map(try_encode_term)
             .transpose()
             .map_err(|error| format!("effect term encoding: {error:?}"))?
             .unwrap_or_default();
 
-        Ok(Self {
-            summary,
-            term,
-            body,
-        })
+        Ok(Self { term, body })
     }
 }
 
@@ -136,7 +97,7 @@ fn metadata_length(
     u32::try_from(effect_key).map_err(|_| "effect key exceeds u32")?;
     [actor, at_producer, cause_producer, effect_key]
         .into_iter()
-        .try_fold(153_usize, |size, length| {
+        .try_fold(146_usize, |size, length| {
             size.checked_add(length)
                 .ok_or_else(|| "effect metadata length overflow".to_owned())
         })
@@ -162,17 +123,10 @@ pub(crate) fn check_record_lengths(
             .map_err(|e| e.to_string())?
             .len(),
     )?;
-    check_lengths(
-        metadata,
-        [
-            encoded.summary.len(),
-            encoded.term.len(),
-            encoded.body.len(),
-        ],
-    )
+    check_lengths(metadata, [encoded.term.len(), encoded.body.len()])
 }
 
-fn check_lengths(empty_record: usize, lengths: [usize; 3]) -> Result<(), String> {
+fn check_lengths(empty_record: usize, lengths: [usize; 2]) -> Result<(), String> {
     let mut total = empty_record
         .checked_add(2)
         .ok_or("effect record length overflow")?;
@@ -203,29 +157,19 @@ pub fn effect_outcome_record(
     failure_progress: &[AgentProgressRecord],
     observed_at: RecordedInstant,
 ) -> Result<Record<ProductStore>, String> {
-    let encoded = EncodedOutcome::new(actor, cause, term, result, failure_progress)?;
-    let build = |summary: &[u8], term: &[u8], body: &[u8]| {
-        Record::Boundary(BoundaryRecord::arrival(
-            actor.as_actor_id(),
-            at.clone(),
-            RecordOrigin::Stream,
-            ArrivalOrigin::EffectOutcome {
-                effect: effect.clone(),
-                term: EncodedPayload::new(PayloadVersionTag::FIRST, term),
-                outcome: EncodedPayload::new(PayloadVersionTag::FIRST, body),
-            },
-            circular_store::ArrivalBody::Owned(EncodedPayload::new(
-                PayloadVersionTag::FIRST,
-                summary,
-            )),
-            index,
-            Box::new([EventId::derive(run, cause.clone())]),
-            observed_at,
-            None,
-        ))
-    };
+    let encoded = EncodedOutcome::new(term, result, failure_progress)?;
     check_record_lengths(actor, at.producer(), cause, &encoded, &effect)?;
-    Ok(build(&encoded.summary, &encoded.term, &encoded.body))
+    Ok(Record::Boundary(BoundaryRecord::effect_outcome_arrival(
+        actor.as_actor_id(),
+        at,
+        RecordOrigin::Stream,
+        index,
+        effect,
+        EncodedPayload::new(PayloadVersionTag::FIRST, &encoded.term),
+        EncodedPayload::new(PayloadVersionTag::FIRST, &encoded.body),
+        Box::new([EventId::derive(run, cause.clone())]),
+        observed_at,
+    )))
 }
 
 /// Decoded body together with the borrowed original record; no synthesized inlet or stamp.
@@ -239,17 +183,42 @@ pub struct RecordedEffectOutcome {
     pub failure_progress: Vec<AgentProgressRecord>,
 }
 
-/// Query projection reads the summary, never the full body codec. The one exception is
-/// [`effect_outcome_approval`]: the term head and an approval request's small decision body.
-pub fn effect_outcome_summary(payload: &EncodedPayload) -> Result<Value, String> {
-    if payload.version_tag() != PayloadVersionTag::FIRST {
-        return Err("unsupported effect summary payload version".to_owned());
+#[path = "effect_outcome_value.rs"]
+mod value;
+pub use value::effect_key_value;
+
+impl RecordedEffectOutcome {
+    pub fn body_value(&self) -> Result<Value, FailureDetail> {
+        value::body(&self.result, &self.failure_progress)
     }
-    if payload.body().is_empty() {
-        return Err("legacy summary-only effect record is unsupported".to_owned());
+
+    pub fn approval(&self) -> Result<Option<RecordedApproval>, FailureDetail> {
+        let ticket = match self.term.as_ref() {
+            Some(
+                EffectTerm::Http { ticket, .. }
+                | EffectTerm::FileRead { ticket, .. }
+                | EffectTerm::FileWrite { ticket, .. }
+                | EffectTerm::Spawn { ticket, .. }
+                | EffectTerm::Notify { ticket, .. }
+                | EffectTerm::AgentInvoke { ticket, .. }
+                | EffectTerm::HarnessSend { ticket, .. },
+            ) => ticket.as_ref(),
+            Some(EffectTerm::RequestApproval(_)) => {
+                return match &self.result {
+                    Ok(OutcomePayload::Approval(decision)) => {
+                        Ok(Some(RecordedApproval::Decision {
+                            item: self.effect.clone(),
+                            decision: decision.clone(),
+                        }))
+                    }
+                    Ok(_) => Err(FailureDetail::EFFECT_PROJECTION_APPROVAL_RESULT_MISMATCH),
+                    Err(_) => Ok(None),
+                };
+            }
+            _ => None,
+        };
+        Ok(ticket.cloned().map(RecordedApproval::Ticket))
     }
-    circular_core::decode(payload.body(), Ceilings::for_boundary(Boundary::Journal))
-        .map_err(|error| format!("effect summary decoding: {error:?}"))
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -261,63 +230,46 @@ pub enum RecordedApproval {
     Ticket(circular_runtime::ApprovalTicket),
 }
 
-pub fn effect_outcome_approval(
-    origin: &ArrivalOrigin<ProductStore>,
-) -> Result<Option<RecordedApproval>, String> {
-    let ArrivalOrigin::EffectOutcome {
-        effect,
-        term,
-        outcome,
-    } = origin
-    else {
-        return Ok(None);
-    };
-    if term.body().is_empty() {
-        return Ok(None);
-    }
-    if term.version_tag() != PayloadVersionTag::FIRST
-        || outcome.version_tag() != PayloadVersionTag::FIRST
-    {
-        return Err("unsupported effect term/body payload version".to_owned());
-    }
-    match circular_runtime::decode_term_approval(term.body())
-        .map_err(|error| format!("effect term head decoding: {error:?}"))?
-    {
-        None => Ok(None),
-        Some(circular_runtime::TermApproval::Ticket(ticket)) => {
-            Ok(Some(RecordedApproval::Ticket(ticket)))
+#[derive(Debug)]
+pub enum EffectOutcomeReadError {
+    Body {
+        detail: FailureDetail,
+        message: String,
+    },
+    Record(FailureDetail),
+}
+
+impl EffectOutcomeReadError {
+    pub fn detail(&self) -> FailureDetail {
+        match self {
+            Self::Body { detail, .. } | Self::Record(detail) => *detail,
         }
-        Some(circular_runtime::TermApproval::Request) => match decode_outcome(outcome.body())
-            .map_err(|error| format!("effect body decoding: {error:?}"))?
-            .0
-        {
-            Ok(OutcomePayload::Approval(decision)) => Ok(Some(RecordedApproval::Decision {
-                item: effect.clone(),
-                decision,
-            })),
-            Ok(_) => Err("approval request settled with a non-approval result".to_owned()),
-            Err(_) => Ok(None),
-        },
+    }
+}
+
+impl std::fmt::Display for EffectOutcomeReadError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Body { message, .. } => f.write_str(message),
+            Self::Record(detail) => f.write_str(detail.code()),
+        }
     }
 }
 
 /// Validate before any replay actor or external executor is constructed.
 pub fn read_effect_outcome(
     record: &Record<ProductStore>,
-) -> Result<Option<RecordedEffectOutcome>, String> {
+) -> Result<Option<RecordedEffectOutcome>, EffectOutcomeReadError> {
+    use EffectOutcomeReadError::{Body, Record as InvalidRecord};
     let Record::Boundary(boundary) = record else {
         return Ok(None);
     };
     let BoundaryFact::Arrival {
         origin,
-        body,
         causal_parents,
         ..
     } = boundary.fact()
     else {
-        return Ok(None);
-    };
-    let Some(payload) = body.payload() else {
         return Ok(None);
     };
     let ArrivalOrigin::EffectOutcome {
@@ -329,71 +281,55 @@ pub fn read_effect_outcome(
         return Ok(None);
     };
     let ClassKey::Boundary(BoundaryKey::Arrival { actor, .. }) = boundary.header().key() else {
-        return Err("effect record has no arrival identity".to_owned());
+        return Err(InvalidRecord(
+            FailureDetail::EFFECT_RECORD_MISSING_ARRIVAL_IDENTITY,
+        ));
     };
     let ActorId::Scoped {
         scope,
         local: LocalKey::Named(name),
     } = actor
     else {
-        return Err("effect record actor is unnamed".to_owned());
+        return Err(InvalidRecord(FailureDetail::EFFECT_RECORD_UNNAMED_ACTOR));
     };
     let actor = NamedActorId::new(scope.clone(), name.clone());
     if effect.actor() != &actor.as_actor_id() {
-        return Err("effect identity belongs to another actor".into());
+        return Err(InvalidRecord(
+            FailureDetail::EFFECT_RECORD_EFFECT_ACTOR_MISMATCH,
+        ));
     }
-    let recorded_summary = effect_outcome_summary(payload)?;
     if term.version_tag() != PayloadVersionTag::FIRST
         || outcome.version_tag() != PayloadVersionTag::FIRST
     {
-        return Err("unsupported effect term/body payload version".to_owned());
+        return Err(InvalidRecord(
+            FailureDetail::EFFECT_RECORD_UNSUPPORTED_PAYLOAD_VERSION,
+        ));
     }
     if causal_parents.len() != 1 {
-        return Err("effect record requires its original cause".to_owned());
+        return Err(InvalidRecord(
+            FailureDetail::EFFECT_RECORD_INVALID_CAUSAL_PARENT_COUNT,
+        ));
     }
     let term = if term.body().is_empty() {
         None
     } else {
-        Some(decode_term(term.body()).map_err(|error| format!("effect term decoding: {error:?}"))?)
+        Some(decode_term(term.body()).map_err(|error| Body {
+            detail: FailureDetail::term_codec(&error),
+            message: format!("effect term decoding: {error:?}"),
+        })?)
     };
-    let (result, failure_progress) =
-        if let Some(EffectTerm::Peer(receive @ PeerEffectTerm::Receive { .. })) = &term {
-            let Value::Object(fields) = &recorded_summary else {
-                return Err("effect summary is not an object".into());
-            };
-            match fields.get("ok") {
-                Some(Value::Bool(true)) => {
-                    let envelope = decode_peer_envelope(outcome.body())
-                        .map_err(|error| format!("peer envelope decoding: {error:?}"))?;
-                    validate_receive_envelope(receive, &envelope)?;
-                    (Ok(OutcomePayload::PeerEnvelope(envelope)), Vec::new())
-                }
-                Some(Value::Bool(false)) => {
-                    let settled = decode_outcome(outcome.body())
-                        .map_err(|error| format!("effect body decoding: {error:?}"))?;
-                    if settled.0.is_ok() {
-                        return Err("Receive failure summary has a successful body".into());
-                    }
-                    settled
-                }
-                _ => return Err("Receive summary has no success/failure fact".into()),
-            }
-        } else {
-            decode_outcome(outcome.body())
-                .map_err(|error| format!("effect body decoding: {error:?}"))?
-        };
-    if recorded_summary != summary(&actor, causal_parents[0].stamp(), &result) {
-        return Err("effect summary conflicts with body/actor/cause".to_owned());
-    }
+    let (result, failure_progress) = decode_outcome(outcome.body()).map_err(|error| Body {
+        detail: FailureDetail::outcome_codec(&error),
+        message: format!("effect body decoding: {error:?}"),
+    })?;
+    validate_result(term.as_ref(), &result).map_err(InvalidRecord)?;
     if let (
         Some(EffectTerm::AgentInvoke { invoke, .. }),
         Ok(OutcomePayload::AgentStepResult(result)),
     ) = (&term, &result)
     {
         if invoke.harness() != result.session().harness() {
-            return Err(
-                "effect result session differs from the recorded request harness".to_owned(),
-            );
+            return Err(InvalidRecord(FailureDetail::EFFECT_RECORD_HARNESS_MISMATCH));
         }
     }
     Ok(Some(RecordedEffectOutcome {
@@ -430,7 +366,7 @@ pub fn read_effect_outcomes<R: std::borrow::Borrow<Record<ProductStore>>>(
                 return Err("duplicate arrival index in recorded input".to_owned());
             }
         }
-        if let Some(outcome) = read_effect_outcome(record)? {
+        if let Some(outcome) = read_effect_outcome(record).map_err(|error| error.to_string())? {
             if !seen.insert((outcome.actor.clone(), outcome.effect.clone())) {
                 return Err("duplicate effect outcome identity in recorded input".to_owned());
             }
@@ -476,7 +412,7 @@ mod tests {
             Tick::new(tick),
             actor(),
             Sequence::new(sequence).unwrap(),
-            RevisionEpochId::new(1).unwrap(),
+            RevisionEpochId::new(1),
         )
     }
 
@@ -501,7 +437,7 @@ mod tests {
     }
     fn fields(
         record: &mut Record<ProductStore>,
-        mutate: impl FnOnce(&mut EncodedPayload, &mut EncodedPayload, &mut EncodedPayload),
+        mutate: impl FnOnce(&mut EncodedPayload, &mut EncodedPayload),
     ) {
         let Record::Boundary(boundary) = record else {
             panic!()
@@ -511,7 +447,6 @@ mod tests {
         };
         let BoundaryFact::Arrival {
             origin,
-            body: circular_store::ArrivalBody::Owned(payload),
             arrival_index,
             causal_parents,
             observed_at,
@@ -528,50 +463,35 @@ mod tests {
         else {
             panic!()
         };
-        let (mut payload, mut term, mut outcome) = (payload.clone(), term.clone(), outcome.clone());
-        mutate(&mut payload, &mut term, &mut outcome);
-        *record = Record::Boundary(BoundaryRecord::arrival(
+        let (mut term, mut outcome) = (term.clone(), outcome.clone());
+        mutate(&mut term, &mut outcome);
+        *record = Record::Boundary(BoundaryRecord::effect_outcome_arrival(
             actor.clone(),
             boundary.header().at().clone(),
             boundary.header().origin().clone(),
-            ArrivalOrigin::EffectOutcome {
-                effect: effect.clone(),
-                term,
-                outcome,
-            },
-            circular_store::ArrivalBody::Owned(payload),
             *arrival_index,
+            effect.clone(),
+            term,
+            outcome,
             causal_parents.clone(),
             *observed_at,
-            None,
         ));
     }
 
     #[test]
-    fn reader_rejects_legacy_versions_truncation_trailing_and_conflicting_summary() {
+    fn reader_rejects_unknown_versions_truncation_and_trailing() {
         let original = record(0, test_effect(41), &Err(EffectFailure::EndpointGone));
-        for position in 0..3 {
+        for position in 0..2 {
             let mut invalid = original.clone();
-            fields(&mut invalid, |summary, term, body| {
-                let field = match position {
-                    0 => summary,
-                    1 => term,
-                    _ => body,
-                };
+            fields(&mut invalid, |term, body| {
+                let field = if position == 0 { term } else { body };
                 *field = EncodedPayload::new(PayloadVersionTag::new(2).unwrap(), field.body());
             });
-            assert!(
-                read_effect_outcome(&invalid)
-                    .unwrap_err()
-                    .contains("version")
+            assert_eq!(
+                read_effect_outcome(&invalid).unwrap_err().detail().code(),
+                "effect_record.unsupported_payload_version"
             );
         }
-        let mut legacy = original.clone();
-        fields(&mut legacy, |summary, _, body| {
-            *body = summary.clone();
-            *summary = EncodedPayload::new(PayloadVersionTag::FIRST, &[]);
-        });
-        assert!(read_effect_outcome(&legacy).unwrap_err().contains("legacy"));
         for bytes in [
             &[][..],
             &[1][..],
@@ -581,68 +501,26 @@ mod tests {
             &[1, 3, 5][..],
         ] {
             let mut invalid = original.clone();
-            fields(&mut invalid, |_, _, body| {
+            fields(&mut invalid, |_, body| {
                 *body = EncodedPayload::new(PayloadVersionTag::FIRST, bytes)
             });
             assert!(
                 read_effect_outcome(&invalid)
                     .unwrap_err()
+                    .to_string()
                     .contains("body decoding")
             );
         }
         let mut invalid_term = original.clone();
-        fields(&mut invalid_term, |_, term, _| {
+        fields(&mut invalid_term, |term, _| {
             *term = EncodedPayload::new(PayloadVersionTag::FIRST, &[1, 5])
         });
         assert!(
             read_effect_outcome(&invalid_term)
                 .unwrap_err()
+                .to_string()
                 .contains("term decoding")
         );
-        let mut conflict = original.clone();
-        fields(&mut conflict, |_, _, body| {
-            *body = EncodedPayload::new(PayloadVersionTag::FIRST, &[1, 2, 2])
-        });
-        assert!(
-            read_effect_outcome(&conflict)
-                .unwrap_err()
-                .contains("conflicts")
-        );
-    }
-
-    #[test]
-    fn reader_rejects_summary_actor_cause_ok_kind_and_extra_field_disagreement() {
-        for (key, changed) in [
-            ("actor", Value::String("another-actor".to_owned())),
-            ("cause_sequence", Value::UInt(1)),
-            ("ok", Value::Bool(true)),
-            ("kind", Value::String("transport_terminal".to_owned())),
-            ("body", Value::String("invented".to_owned())),
-        ] {
-            let mut entries = vec![
-                ("actor".to_owned(), Value::String("sink".to_owned())),
-                ("cause_sequence".to_owned(), Value::UInt(0)),
-                ("ok".to_owned(), Value::Bool(false)),
-                ("kind".to_owned(), Value::String("endpoint_gone".to_owned())),
-            ];
-            entries.retain(|(name, _)| name != key);
-            entries.push((key.to_owned(), changed));
-            let bytes = circular_core::encode(
-                &Value::object(entries).unwrap(),
-                Ceilings::for_boundary(Boundary::Journal),
-            )
-            .unwrap();
-            let mut record = record(0, test_effect(41), &Err(EffectFailure::EndpointGone));
-            fields(&mut record, |summary, _, _| {
-                *summary = EncodedPayload::new(PayloadVersionTag::FIRST, &bytes)
-            });
-            assert!(
-                read_effect_outcome(&record)
-                    .unwrap_err()
-                    .contains("conflicts"),
-                "{key}"
-            );
-        }
     }
 
     #[test]
@@ -687,40 +565,10 @@ mod tests {
             RecordedInstant::from_millis(19),
         )
         .unwrap();
-        assert!(
-            read_effect_outcome(&record)
-                .unwrap_err()
-                .contains("request harness")
-        );
-    }
-
-    #[test]
-    fn summary_projection_does_not_decode_or_invent_an_outcome_body() {
-        let mut record = record(0, test_effect(41), &Err(EffectFailure::EndpointGone));
-        fields(&mut record, |_, _, body| {
-            *body = EncodedPayload::new(PayloadVersionTag::FIRST, &[255])
-        });
-        let Record::Boundary(boundary) = &record else {
-            panic!()
-        };
-        let BoundaryFact::Arrival {
-            body: circular_store::ArrivalBody::Owned(payload),
-            ..
-        } = boundary.fact()
-        else {
-            panic!("fixture requires an Arrival record");
-        };
         assert_eq!(
-            effect_outcome_summary(payload).unwrap(),
-            Value::object(vec![
-                ("cause_sequence".to_owned(), Value::UInt(0)),
-                ("kind".to_owned(), Value::String("endpoint_gone".to_owned())),
-                ("actor".to_owned(), Value::String("sink".to_owned())),
-                ("ok".to_owned(), Value::Bool(false)),
-            ])
-            .unwrap()
+            read_effect_outcome(&record).unwrap_err().detail().code(),
+            "effect_record.harness_mismatch"
         );
-        assert!(read_effect_outcome(&record).is_err());
     }
 
     #[test]
@@ -735,14 +583,14 @@ mod tests {
             circular_core::Hlc::from_physical(Tick::new(13)),
             circular_plan::ActorId::System(circular_plan::SystemActor::Pipeline),
             Sequence::new(1).unwrap(),
-            RevisionEpochId::new(1).unwrap(),
+            RevisionEpochId::new(1),
         )
         .unwrap();
         let cause = stamp(12, 0);
         let result = Err(EffectFailure::EndpointGone);
-        let encoded = EncodedOutcome::new(&actor(), &cause, None, &result, &[]).unwrap();
+        let encoded = EncodedOutcome::new(None, &result, &[]).unwrap();
         check_record_lengths(&actor(), &producer, &cause, &encoded, &test_effect(41)).unwrap();
-        assert_eq!(metadata_length(37, 9, 37, 97).unwrap(), 333);
+        assert_eq!(metadata_length(37, 9, 37, 97).unwrap(), 326);
         let record = effect_outcome_record(
             StreamId::new(31),
             &actor(),
@@ -757,15 +605,26 @@ mod tests {
         )
         .unwrap();
         let bytes = circular_store::encode_record(&record, &ProductRecordCodec).unwrap();
-        assert_eq!(
-            bytes.len(),
-            332 + encoded.summary.len() + encoded.term.len() + encoded.body.len()
-        );
+        assert_eq!(bytes.len(), 333);
         assert!(circular_store::reencodes_identically(&record));
         assert_eq!(
             read_effect_outcome(&record).unwrap().unwrap().result,
             result
         );
+    }
+
+    #[test]
+    fn metadata_lengths_match_independent_record_literal_and_distinct_prefix_widths() {
+        assert_eq!(metadata_length(37, 37, 37, 97).unwrap(), 354);
+        assert_eq!(354 + 46 + 7, 407);
+        assert_eq!(metadata_length(39, 42, 43, 99).unwrap(), 369);
+        assert_eq!(metadata_length(37, 65_535, 37, 97).unwrap(), 65_852);
+        assert!(metadata_length(37, 65_536, 37, 97).is_err());
+        assert_eq!(metadata_length(37, 37, 65_536, 97).unwrap(), 65_853);
+        assert!(metadata_length(usize::MAX, 37, 37, 97).is_err());
+        let max = u32::MAX as usize;
+        assert!(check_lengths(354, [46, max - 402]).is_ok());
+        assert!(check_lengths(354, [46, max - 401]).is_err());
     }
 
     #[test]
@@ -777,7 +636,7 @@ mod tests {
                 Tick::new(20),
                 producer,
                 Sequence::new(0).unwrap(),
-                RevisionEpochId::new(1).unwrap(),
+                RevisionEpochId::new(1),
             )
         };
         let result = Err(EffectFailure::EndpointGone);
@@ -798,7 +657,7 @@ mod tests {
             circular_store::encode_record(&valid, &ProductRecordCodec)
                 .unwrap()
                 .len(),
-            65_945
+            65_859
         );
         assert!(
             effect_outcome_record(
@@ -833,19 +692,19 @@ mod tests {
             circular_store::encode_record(&valid_cause, &ProductRecordCodec)
                 .unwrap()
                 .len(),
-            65_946
+            65_860
         );
     }
 
     #[test]
     fn checked_envelopes_include_payload_prefixes_and_combined_record_size() {
         let max = u32::MAX as usize;
-        assert!(check_lengths(100, [max - 102, 0, 0]).is_ok());
-        assert!(check_lengths(100, [max - 101, 0, 0]).is_err());
-        assert!(check_lengths(0, [max - 1, 0, 0]).is_err());
-        assert!(check_lengths(100, [max / 2, max / 2, 0]).is_err());
-        assert!(check_lengths(100, [usize::MAX, 0, 0]).is_err());
-        assert!(check_lengths(usize::MAX, [0, 0, 0]).is_err());
+        assert!(check_lengths(100, [max - 102, 0]).is_ok());
+        assert!(check_lengths(100, [max - 101, 0]).is_err());
+        assert!(check_lengths(0, [max - 1, 0]).is_err());
+        assert!(check_lengths(100, [max / 2, max / 2]).is_err());
+        assert!(check_lengths(100, [usize::MAX, 0]).is_err());
+        assert!(check_lengths(usize::MAX, [0, 0]).is_err());
     }
 
     #[test]

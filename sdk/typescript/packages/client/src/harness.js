@@ -1,30 +1,39 @@
-import { setAgentHarnessAcceptedFromValue } from '../../protocol/src/internal/observation-values.js';
+import { exchangeLedgerTransition } from './internal/ledger-transition.js';
+import { CircularUInt } from '@circular/protocol';
+import { setAgentHarnessAcceptedFromValue, harnessPoolFromValue } from '../../protocol/src/internal/observation-values.js';
 
-export async function setAgentHarness(session, request) {
-  if (!request || typeof request !== 'object' || Object.keys(request).some(key => !['name', 'program'].includes(key))
+function harnessPayload(request) {
+  if (request && Object.hasOwn(request, 'harnessPath')) {
+    const path = request.harnessPath;
+    if (Object.keys(request).length !== 1 || !path || !Object.hasOwn(path, 'budgetMs')
+      || Object.keys(path).length !== 1
+      || !(typeof path.budgetMs === 'bigint' || Number.isSafeInteger(path.budgetMs)) || path.budgetMs <= 0) {
+      throw new TypeError('invalid SetAgentHarness harnessPath');
+    }
+    return { harness_path: { budget_ms: new CircularUInt(BigInt(path.budgetMs)) } };
+  }
+  if (!request || typeof request !== 'object' || Object.keys(request).some(key => !['name', 'program', 'settings', 'pool'].includes(key))
     || typeof request.name !== 'string' || request.name === ''
     || !Object.hasOwn(request, 'program') || (request.program !== null && typeof request.program !== 'string')) {
     throw new TypeError('invalid SetAgentHarness request');
   }
-  const answer = await session.exchange('LedgerTransition', 'SetAgentHarness', {
+  if (Object.hasOwn(request, 'settings') && (request.program === null || request.settings === null
+    || typeof request.settings !== 'object' || Array.isArray(request.settings)
+    || Object.values(request.settings).some(value => typeof value !== 'string'))) {
+    throw new TypeError('invalid SetAgentHarness settings');
+  }
+  if (Object.hasOwn(request, 'pool')) {
+    if (request.program === null) throw new TypeError('pool requires program');
+    harnessPoolFromValue(request.pool, true);
+  }
+  return {
     name: request.name,
     program: request.program,
-  });
-  if (answer?.kind?.partition !== 'LedgerTransition' || answer.kind.verb !== 'TransitionResult') {
-    throw new TypeError('expected LedgerTransition.TransitionResult');
-  }
-  const result = answer.payload;
-  if (!Array.isArray(result) || result.length !== 2) throw new TypeError('invalid TransitionResult');
-  if (result[0] === 2n) {
-    const rejected = result[1];
-    if (!rejected || typeof rejected.code !== 'bigint' || rejected.code < 0n
-      || rejected.code > 0xffffffffn || typeof rejected.message !== 'string'
-      || (Object.hasOwn(rejected, 'hint') && typeof rejected.hint !== 'string')
-      || Object.keys(rejected).some(key => !['code', 'message', 'hint', 'at'].includes(key))) {
-      throw new TypeError('invalid SetAgentHarness rejection');
-    }
-  } else if (result[0] === 1n) {
-    setAgentHarnessAcceptedFromValue(result[1]);
-  } else throw new TypeError('unknown TransitionResult arm');
-  return result;
+    ...(Object.hasOwn(request, "pool") ? { pool: request.pool } : {}),
+    ...(Object.hasOwn(request, "settings") ? { settings: request.settings } : {}),
+  };
+}
+
+export async function setAgentHarness(session, request) {
+  return exchangeLedgerTransition(session, 'SetAgentHarness', harnessPayload(request), setAgentHarnessAcceptedFromValue);
 }

@@ -28,7 +28,7 @@ def main():
         print("unknown flag: " + name, file=sys.stderr)
         return 2
     if variant not in flag.get("variants", {}):
-        print(name + " has no variant " + variant + "; it has: " + ", ".join(flag.get("variants", {})),
+        print(name + " has no variant " + variant + ". Available variants: " + ", ".join(flag.get("variants", {})),
               file=sys.stderr)
         return 2
     before = flag["defaultVariant"]

@@ -96,17 +96,3 @@ pub(crate) fn arrival_envelope(row: &ViewRow<'_>) -> Result<Option<ArrivalEnvelo
         observed_at: *observed_at,
     }))
 }
-
-pub(crate) fn witness(row: &ViewRow<'_>) -> Result<circular_store::OpaqueWitness, String> {
-    let witness = with_envelope(row, |envelope| {
-        let stamped = envelope.class == circular_store::Class::Observation
-            || (envelope.class == circular_store::Class::Boundary
-                && envelope.class_key_body.is_empty());
-        (!stamped).then(|| circular_store::OpaqueWitness::for_envelope(envelope))
-    })?
-    .flatten();
-    match witness {
-        Some(witness) => Ok(witness),
-        None => crate::daemon::ledger::record_witness(rebuild(row).header()),
-    }
-}

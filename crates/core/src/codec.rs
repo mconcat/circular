@@ -30,6 +30,12 @@ impl Ceilings {
         self.max_depth
     }
 
+    /// Adjust structural nesting while retaining the boundary's other limits.
+    #[must_use]
+    pub const fn with_max_depth(self, max_depth: usize) -> Self {
+        Self { max_depth, ..self }
+    }
+
     #[must_use]
     pub const fn max_container_entries(self) -> usize {
         self.max_container_entries
@@ -114,7 +120,7 @@ pub enum Ceiling {
 impl fmt::Display for CodecError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Truncated => formatter.write_str("value bytes ended before filling the field"),
+            Self::Truncated => formatter.write_str("value ended before the field was complete"),
             Self::TrailingBytes => formatter.write_str("bytes remain after the top-level value"),
             Self::UnknownTag(tag) => write!(formatter, "unknown value tag {tag}"),
             Self::InvalidBooleanBody(byte) => {
@@ -464,28 +470,66 @@ mod tests {
         }
     }
 
-    #[test]
-    fn the_depth_ceiling_rejects_instead_of_truncating() {
-        let shallow = Ceilings {
-            max_bytes: 1 << 20,
-            max_depth: 2,
-            max_container_entries: 16,
-            max_string_bytes: 1 << 10,
-        };
-        let nested = Value::Array(vec![Value::Array(vec![Value::Null])]);
-        assert_eq!(
-            encode(&nested, shallow),
-            Err(CodecError::CeilingExceeded(Ceiling::Depth))
-        );
+    fn value_tree(seed: &mut u64, containers: usize) -> Value {
+        *seed ^= *seed << 13;
+        *seed ^= *seed >> 7;
+        *seed ^= *seed << 17;
+        let choice = *seed;
+        if containers == 0 {
+            return match choice % 7 {
+                0 => Value::Null,
+                1 => Value::Bool(choice & 8 != 0),
+                2 => Value::Int(choice as i64),
+                3 => Value::UInt(choice),
+                4 => Value::float(if choice & 8 == 0 {
+                    -0.0
+                } else {
+                    f64::from_bits(choice)
+                }),
+                5 => Value::string(format!("Ω{choice}")),
+                _ => Value::bytes(choice.to_be_bytes().to_vec()),
+            };
+        }
+        let left = value_tree(seed, containers - 1);
+        let right = value_tree(seed, containers - 1);
+        if choice & 1 == 0 {
+            Value::array([left, right])
+        } else {
+            Value::object([("a", left), ("b", right)]).unwrap()
+        }
     }
 
     #[test]
-    fn nested_containers_round_trip_without_eating_their_sibling() {
-        let value = Value::object([
-            ("a", Value::Array(vec![Value::Int(1), Value::float(-0.0)])),
-            ("b", Value::object([("c", Value::bytes(vec![1]))]).unwrap()),
-        ])
-        .unwrap();
-        round_trip(&value);
+    fn generated_value_trees_round_trip_canonically_and_reject_excess_depth() {
+        const MAX_DEPTH: usize = 5;
+        let ceilings = Ceilings {
+            max_depth: MAX_DEPTH,
+            ..CEILINGS
+        };
+        for initial_seed in [0x9e3779b97f4a7c15, 0x243f6a8885a308d3] {
+            let mut seed = initial_seed;
+            for containers in 0..=MAX_DEPTH + 1 {
+                for _ in 0..32 {
+                    let value = value_tree(&mut seed, containers);
+                    let context =
+                        format!("seed={initial_seed:#x} containers={containers} input={value:?}");
+                    let bytes = encode(&value, CEILINGS).expect(&context);
+                    if containers + 1 > MAX_DEPTH {
+                        let expected = Err(CodecError::CeilingExceeded(Ceiling::Depth));
+                        assert_eq!(encode(&value, ceilings), expected, "{context}");
+                        assert_eq!(
+                            decode(&bytes, ceilings),
+                            Err(CodecError::CeilingExceeded(Ceiling::Depth)),
+                            "{context}"
+                        );
+                    } else {
+                        assert_eq!(encode(&value, ceilings), Ok(bytes.clone()), "{context}");
+                        let decoded = decode(&bytes, ceilings).expect(&context);
+                        assert_eq!(decoded, value, "{context}");
+                        assert_eq!(encode(&decoded, ceilings), Ok(bytes), "{context}");
+                    }
+                }
+            }
+        }
     }
 }

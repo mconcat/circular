@@ -3,12 +3,13 @@ const PROGRAM: &str = "circular daemon";
 
 fn usage() -> String {
     format!(
-        "{}\nInstallation creates missing state directories with mode 0700 before validating them. Existing permissions are never changed.\n",
+        "{}\nInstallation creates missing state directories with mode 0700 before checking them. It preserves existing permissions.\n",
         circular_transport::owner_local_usage(
             PROGRAM,
-            "Install or uninstall the per-user LaunchAgent that starts circular-daemon for one state",
+            "Install or uninstall the per-user LaunchAgent that starts circular-daemon for a state directory",
             "<install|uninstall>",
             "install",
+            &[],
         )
     )
 }
@@ -35,14 +36,10 @@ mod platform {
         UserLaunchAgentArtifact, UserLaunchAgentRegistrar,
     };
     use crate::shell::location::MacOsUserLocationResolver;
-    use circular_transport::{DaemonArguments, DaemonArgumentsError, OWNER_LOCAL_SOCKET_NAME};
+    use circular_transport::{
+        DaemonArguments, DaemonArgumentsError, Exit, OWNER_LOCAL_SOCKET_NAME,
+    };
     use std::process::ExitCode;
-
-    mod exit {
-        pub const NONE: u8 = 0;
-        pub const FIX_REQUEST: u8 = 2;
-        pub const CHOOSE_LOCATION: u8 = 3;
-    }
 
     const BUNDLE_NAMESPACE: &str = "dev.circular";
 
@@ -51,22 +48,19 @@ mod platform {
     pub fn run(raw_arguments: Vec<std::ffi::OsString>) -> ExitCode {
         let mut arguments = raw_arguments.into_iter();
         let Some(verb) = arguments.next() else {
-            return fail(exit::FIX_REQUEST, &usage("no verb was given"));
+            return fail(Exit::FixRequest, &usage("no verb was given"));
         };
         let verb = verb.to_string_lossy().into_owned();
 
         let daemon_arguments = match DaemonArguments::parse(arguments) {
             Ok(parsed) => parsed,
-            Err(error) => return fail(exit::FIX_REQUEST, &usage(&argument_diagnostic(&error))),
+            Err(error) => return fail(Exit::FixRequest, &usage(&argument_diagnostic(&error))),
         };
 
         match verb.as_str() {
             "install" => act(&daemon_arguments, Action::Install),
             "uninstall" => act(&daemon_arguments, Action::Uninstall),
-            other => fail(
-                exit::FIX_REQUEST,
-                &usage(&format!("unknown verb {other:?}")),
-            ),
+            other => fail(Exit::FixRequest, &usage(&format!("unknown verb {other:?}"))),
         }
     }
 
@@ -78,7 +72,7 @@ mod platform {
     fn act(daemon_arguments: &DaemonArguments, action: Action) -> ExitCode {
         let resolver = match MacOsUserLocationResolver::for_current_user() {
             Ok(resolver) => resolver,
-            Err(error) => return fail(exit::CHOOSE_LOCATION, &format!("{error}")),
+            Err(error) => return fail(Exit::ChooseLocation, &format!("{error}")),
         };
         let home = resolver.canonical_home().to_path_buf();
 
@@ -87,8 +81,8 @@ mod platform {
                 Ok(path) => path,
                 Err(error) => {
                     return fail(
-                        exit::CHOOSE_LOCATION,
-                        &format!("cannot resolve running daemon: {error}"),
+                        Exit::ChooseLocation,
+                        &format!("cannot resolve the path to this executable: {error}"),
                     );
                 }
             };
@@ -97,13 +91,13 @@ mod platform {
                 .filter(|parent| parent.file_name().is_some_and(|name| name == "bin"))
             else {
                 return fail(
-                    exit::CHOOSE_LOCATION,
+                    Exit::ChooseLocation,
                     "registration requires circular-daemon inside an installed image's bin directory",
                 );
             };
             let Some(prefix) = bin.parent() else {
                 return fail(
-                    exit::CHOOSE_LOCATION,
+                    Exit::ChooseLocation,
                     "the installed image has no root directory",
                 );
             };
@@ -117,8 +111,8 @@ mod platform {
                 Ok(bound) => bound,
                 Err(error) => {
                     return fail(
-                        exit::CHOOSE_LOCATION,
-                        &format!("state location refused: {error}"),
+                        Exit::ChooseLocation,
+                        &format!("state directory rejected: {error}"),
                     );
                 }
             };
@@ -131,7 +125,7 @@ mod platform {
                 .join(DAEMON_PROGRAM),
         ) {
             Ok(program) => program,
-            Err(error) => return fail(exit::CHOOSE_LOCATION, &format!("{error:?}")),
+            Err(error) => return fail(Exit::ChooseLocation, &format!("{error}")),
         };
 
         let daemon_invocation = match LaunchAgentInvocation::try_new(
@@ -141,7 +135,7 @@ mod platform {
             Vec::<String>::new(),
         ) {
             Ok(invocation) => invocation,
-            Err(error) => return fail(exit::FIX_REQUEST, &format!("{error:?}")),
+            Err(error) => return fail(Exit::FixRequest, &format!("{error}")),
         };
 
         let namespace =
@@ -154,12 +148,12 @@ mod platform {
             daemon_invocation,
         ) {
             Ok(artifact) => artifact,
-            Err(error) => return fail(exit::CHOOSE_LOCATION, &format!("{error:?}")),
+            Err(error) => return fail(Exit::ChooseLocation, &format!("{error}")),
         };
 
         let registrar = match UserLaunchAgentRegistrar::try_new(&resolver, &install_location) {
             Ok(registrar) => registrar,
-            Err(error) => return fail(exit::CHOOSE_LOCATION, &format!("{error:?}")),
+            Err(error) => return fail(Exit::ChooseLocation, &format!("{error}")),
         };
 
         match action {
@@ -168,8 +162,8 @@ mod platform {
                     registrar.validate_program(daemon_artifact.invocation().program())
                 {
                     return fail(
-                        exit::CHOOSE_LOCATION,
-                        &format!("packaged {DAEMON_PROGRAM} is unavailable: {error:?}"),
+                        Exit::ChooseLocation,
+                        &format!("packaged {DAEMON_PROGRAM} is unavailable: {error}"),
                     );
                 }
 
@@ -177,8 +171,8 @@ mod platform {
                     resolver.prepare_registration_state(daemon_artifact.state_location())
                 {
                     return fail(
-                        exit::CHOOSE_LOCATION,
-                        &format!("state location refused: {error}"),
+                        Exit::ChooseLocation,
+                        &format!("state directory rejected: {error}"),
                     );
                 }
                 let accepted_state =
@@ -186,8 +180,8 @@ mod platform {
                         Ok(state) => state,
                         Err(error) => {
                             return fail(
-                                exit::CHOOSE_LOCATION,
-                                &format!("state location refused: {error}"),
+                                Exit::ChooseLocation,
+                                &format!("state directory rejected: {error}"),
                             );
                         }
                     };
@@ -196,8 +190,8 @@ mod platform {
                     OWNER_LOCAL_SOCKET_NAME,
                 ) {
                     return fail(
-                        exit::CHOOSE_LOCATION,
-                        &format!("state location refused: {error}"),
+                        Exit::ChooseLocation,
+                        &format!("state directory rejected: {error}"),
                     );
                 }
 
@@ -205,8 +199,8 @@ mod platform {
                     Ok(change) => change,
                     Err(error) => {
                         return fail(
-                            exit::CHOOSE_LOCATION,
-                            &format!("daemon registration failed: {error:?}"),
+                            Exit::ChooseLocation,
+                            &format!("daemon registration failed: {error}"),
                         );
                     }
                 };
@@ -224,17 +218,17 @@ mod platform {
                         .display()
                 );
                 eprintln!(
-                    "circular daemon: no process was started — the plist is the whole postcondition"
+                    "circular daemon: LaunchAgent registration is complete. This command did not start the daemon."
                 );
-                ExitCode::from(exit::NONE)
+                ExitCode::from(Exit::None.tag())
             }
             Action::Uninstall => {
                 let daemon_removal = match registrar.unregister(&daemon_artifact) {
                     Ok(removal) => removal,
                     Err(error) => {
                         return fail(
-                            exit::CHOOSE_LOCATION,
-                            &format!("daemon unregistration failed: {error:?}"),
+                            Exit::ChooseLocation,
+                            &format!("daemon unregistration failed: {error}"),
                         );
                     }
                 };
@@ -243,7 +237,7 @@ mod platform {
                     daemon_removal,
                     &daemon_artifact,
                 );
-                ExitCode::from(exit::NONE)
+                ExitCode::from(Exit::None.tag())
             }
         }
     }
@@ -289,20 +283,21 @@ mod platform {
         format!("{error}")
     }
 
-    fn fail(code: u8, message: &str) -> ExitCode {
+    fn fail(code: Exit, message: &str) -> ExitCode {
         eprintln!("circular daemon: {message}");
-        ExitCode::from(code)
+        ExitCode::from(code.tag())
     }
 }
 
 #[cfg(not(target_vendor = "apple"))]
 mod platform {
+    use circular_transport::Exit;
     use std::process::ExitCode;
 
     pub fn run(_arguments: Vec<std::ffi::OsString>) -> ExitCode {
         eprintln!(
-            "circular daemon: per-user LaunchAgent registration exists on Apple Silicon macOS only"
+            "circular daemon: per-user LaunchAgent registration requires an Apple Silicon Mac"
         );
-        ExitCode::from(3)
+        ExitCode::from(Exit::ChooseLocation.tag())
     }
 }

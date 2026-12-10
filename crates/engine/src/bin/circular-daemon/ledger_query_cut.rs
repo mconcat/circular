@@ -84,6 +84,7 @@ impl ServerRead {
             .store
             .arrival_coordinate_bounds()?
             .into_iter()
+            .filter(|(actor, _)| matches!(actor, ActorId::Scoped { .. }))
             .collect();
         for (actor, index) in cut.components() {
             match bounds.get(actor) {
@@ -122,6 +123,7 @@ impl ServerRead {
                 self.store
                     .arrival_coordinate_bounds()?
                     .into_iter()
+                    .filter(|(actor, _)| matches!(actor, ActorId::Scoped { .. }))
                     .collect(),
             ),
         })
@@ -135,6 +137,7 @@ impl ServerRead {
             self.store
                 .arrival_coordinate_bounds()?
                 .into_iter()
+                .filter(|(actor, _)| matches!(actor, ActorId::Scoped { .. }))
                 .map(|(actor, end)| {
                     let at = end.min(bound.arrival_end(&actor));
                     (actor, ArrivalIndex::new(at))
@@ -214,7 +217,7 @@ impl ServerRead {
         Ok(positions)
     }
 
-    pub(crate) fn arrival_revision_within(
+    pub(crate) fn authoring_revision_within(
         &self,
         bound: &ReadBound,
     ) -> Result<Option<RevisionEpochId>, String> {
@@ -228,7 +231,6 @@ impl ServerRead {
                 let revision = crate::daemon::record_rows::with_envelope(&row, |envelope| {
                     match envelope.origin {
                         circular_store::EnvelopeOrigin::Stamped { revision, .. } => Some(revision),
-                        circular_store::EnvelopeOrigin::OperationCoordinate { .. } => None,
                     }
                 })?
                 .flatten()
@@ -239,21 +241,15 @@ impl ServerRead {
         Ok(latest)
     }
 
-    fn query_cut(&self, since: Option<&WireCut>, display: bool) -> Result<QueryCut, String> {
-        self.query_cut_within(since, display, None)
-    }
-
     fn query_cut_within(
         &self,
+        stood: &BTreeSet<NamedActorId>,
         since: Option<&WireCut>,
         display: bool,
         bound: Option<&ReadBound>,
     ) -> Result<QueryCut, String> {
-        let mut through: BTreeMap<_, _> = self
-            .stood_actors
-            .iter()
-            .map(|actor| (actor.as_actor_id(), 0))
-            .collect();
+        let mut through: BTreeMap<_, _> =
+            stood.iter().map(|actor| (actor.as_actor_id(), 0)).collect();
         if display {
             for (actor, index) in self.store.display_coordinate_bounds()? {
                 through
@@ -262,7 +258,12 @@ impl ServerRead {
                     .or_insert(index);
             }
         } else {
-            through.extend(self.store.arrival_coordinate_bounds()?);
+            through.extend(
+                self.store
+                    .arrival_coordinate_bounds()?
+                    .into_iter()
+                    .filter(|(actor, _)| matches!(actor, ActorId::Scoped { .. })),
+            );
         }
         if let Some(bound) = bound {
             for (actor, end) in &mut through {
@@ -294,27 +295,41 @@ impl ServerRead {
         if invalid {
             from.clear();
         }
-        let cut = crate::daemon::replay::replay_wire_cut(&circular_runtime::LogCut::new(
-            through
-                .iter()
-                .map(|(actor, index)| (actor.clone(), ArrivalIndex::new(*index))),
-        ))?
+        let cut = crate::daemon::replay::replay_wire_cut(
+            self.project(),
+            &circular_runtime::LogCut::new(
+                through
+                    .iter()
+                    .map(|(actor, index)| (actor.clone(), ArrivalIndex::new(*index))),
+            ),
+        )?
         .to_value()
         .map_err(|error| format!("query cut: {error:?}"))?;
+        let folded_from = invalid
+            .then(|| {
+                crate::daemon::replay::replay_wire_cut(
+                    self.project(),
+                    &circular_runtime::LogCut::empty(),
+                )?
+                .to_value()
+                .map_err(|error| format!("query cut: {error:?}"))
+            })
+            .transpose()?;
         Ok(QueryCut {
             from,
             through,
             cut,
-            folded_from: invalid.then(|| Value::Array(Vec::new())),
+            folded_from,
         })
     }
 
     pub(crate) fn rollup_within(
         &self,
+        publication: &crate::kernel::system::SystemPublication,
         since: Option<&WireCut>,
         bound: Option<&ReadBound>,
     ) -> Result<circular_protocol::declaration_payload::QueryPage, String> {
-        let cut = self.query_cut_within(since, true, bound)?;
+        let cut = self.query_cut_within(&publication.stood, since, true, bound)?;
 
         let mut positions = Vec::new();
         for actor in cut.through.keys() {
@@ -343,16 +358,8 @@ impl ServerRead {
             let Some(order) = key_order.get(key) else {
                 continue;
             };
-            let body = circular_core::decode(
-                display.payload().body(),
-                circular_core::Ceilings::for_boundary(circular_core::Boundary::Journal),
-            )
-            .map_err(|error| format!("failed to decode display payload: {error:?}"))?;
+            let value = recorded_display_frame(key, display)?;
             let subject = key.args();
-            let actor = circular_store::named_actor_value(subject)
-                .map_err(|error| format!("display subject: {error:?}"))?;
-            let value = display_frame_value(key, display.header().at(), actor, body)
-                .ok_or("display key exceeds the published frame carrier")?;
             let cell = subject
                 .scope()
                 .segments()
@@ -382,40 +389,102 @@ impl ServerRead {
 
 use super::projection::{ProjectionRecord, ProjectionSnapshot, ProjectionTail};
 
-struct ArrivalPageTail {
-    store: circular_store::JournalView,
-    positions: std::vec::IntoIter<(usize, Option<Role>)>,
+enum PageReading {
+    Event,
+    Arrival(Role),
+    OtherOutletsInTurn(Vec<usize>),
 }
-impl ProjectionTail for ArrivalPageTail {
-    fn fill(&mut self, rows: &mut Vec<ProjectionRecord>, limit: usize) -> Result<bool, String> {
-        while rows.len() < limit {
-            let Some((position, role)) = self.positions.next() else {
-                return Ok(true);
+
+struct ArrivalPageTail<I> {
+    approvals: Option<RuntimeApprovalQueue>,
+    store: circular_store::JournalView,
+    positions: I,
+}
+impl<I: Iterator<Item = (usize, PageReading)>> ProjectionTail for ArrivalPageTail<I> {
+    fn fill(
+        &mut self,
+        rows: &mut Vec<ProjectionRecord>,
+        limit: usize,
+    ) -> Result<bool, circular_protocol::declaration_payload::Rejected> {
+        let unresolved = |message: String| {
+            circular_protocol::rejection_code::RejectionReason::Unresolved
+                .reject(circular_protocol::Partition::Query, message)
+        };
+        let storage = |error| {
+            crate::daemon::subscription::records::ReadFailure::from(error)
+                .reject(circular_protocol::Partition::Query)
+        };
+        let mut events = Vec::new();
+        let mut complete = false;
+        while rows.len() + events.len() < limit {
+            let Some((position, reading)) = self.positions.next() else {
+                complete = true;
+                break;
             };
-            let record = self.store.row(position)?;
-            if let Some(role) = role {
+            let record = self
+                .store
+                .record_row(position)
+                .map_err(storage)?
+                .into_record();
+            if let PageReading::Arrival(role) = reading {
                 let Record::Boundary(boundary) = &*record else {
                     unreachable!("arrival position")
                 };
-                rows.push(ProjectionRecord::new(boundary, role)?);
-            } else if let Some(body) = actor_event_value(&record) {
-                rows.push(ProjectionRecord::recorded(
-                    record_witness(record.header())?,
+                let row = ProjectionRecord::new(boundary, role).map_err(unresolved)?;
+                let value = row.value().map_err(storage)?;
+                events.push((row.witness, value));
+            } else if let Some(mut body) = actor_event_body(&record).map_err(storage)? {
+                if let PageReading::OtherOutletsInTurn(positions) = reading {
+                    let mut turn = Vec::with_capacity(positions.len());
+                    for earlier in positions {
+                        let sibling = self
+                            .store
+                            .record_row(earlier)
+                            .map_err(storage)?
+                            .into_record();
+                        turn.push(
+                            actor_event_body(&sibling)
+                                .map_err(storage)?
+                                .expect("indexed emission has an event body"),
+                        );
+                    }
+                    let Value::Object(fields) = body else {
+                        unreachable!("emission fields")
+                    };
+                    let mut fields = fields.into_map();
+                    fields.insert("turn_emissions".into(), Value::Array(turn));
+                    body = Value::Object(circular_core::ObjectValue::from_map(fields));
+                }
+                events.push((
+                    record_witness(record.header())
+                        .map_err(unresolved)?
+                        .as_bytes()
+                        .to_vec(),
                     body,
                 ));
             }
         }
-        Ok(false)
+        actor_event_summaries(
+            events.iter_mut().map(|(_, body)| body),
+            self.approvals.as_ref(),
+        );
+        rows.extend(
+            events
+                .into_iter()
+                .map(|(witness, body)| ProjectionRecord::positioned(witness, body)),
+        );
+        Ok(complete)
     }
 }
 
 impl ServerRead {
     pub(crate) fn actor_events_within(
         &self,
+        publication: &crate::kernel::system::SystemPublication,
         since: Option<&WireCut>,
         bound: Option<&ReadBound>,
     ) -> Result<ProjectionSnapshot, String> {
-        let cut = self.query_cut_within(since, false, bound)?;
+        let cut = self.query_cut_within(&publication.stood, since, false, bound)?;
         let mut positions = Vec::new();
         for (actor, through) in &cut.through {
             let from = cut.from.get(actor).copied().unwrap_or(0);
@@ -426,18 +495,50 @@ impl ServerRead {
             );
         }
         positions.sort_unstable();
+        self.actor_event_snapshot(
+            cut,
+            positions.into_iter().map(|at| (at, PageReading::Event)),
+        )
+    }
+
+    /// Take one head per outlet at the actor.events cut. Heads with the same cause
+    /// share one row, with the last position as its page witness.
+    pub(crate) fn actor_latest_emissions_within(
+        &self,
+        publication: &crate::kernel::system::SystemPublication,
+        bound: Option<&ReadBound>,
+    ) -> Result<ProjectionSnapshot, String> {
+        let cut = self.query_cut_within(&publication.stood, None, false, bound)?;
+        let mut turns = Vec::new();
+        for (actor, through) in &cut.through {
+            let mut by_cause = BTreeMap::<u64, Vec<usize>>::new();
+            for (cause, at) in self.store.outlet_heads_before(actor, *through)? {
+                by_cause.entry(cause).or_default().push(at);
+            }
+            for mut heads in by_cause.into_values() {
+                heads.sort_unstable();
+                let last = heads.pop().expect("each turn contains an outlet head");
+                turns.push((last, PageReading::OtherOutletsInTurn(heads)));
+            }
+        }
+        turns.sort_unstable_by_key(|(last, _)| *last);
+        self.actor_event_snapshot(cut, turns.into_iter())
+    }
+
+    fn actor_event_snapshot(
+        &self,
+        cut: QueryCut,
+        positions: impl Iterator<Item = (usize, PageReading)> + 'static,
+    ) -> Result<ProjectionSnapshot, String> {
         let mut snapshot = ProjectionSnapshot::recorded(
             Value::UInt(self.anchor_mark()?.get()),
             Vec::new(),
             Vec::new(),
         );
         snapshot.records_tail = Some(Box::new(ArrivalPageTail {
+            approvals: self.approval_owner.clone(),
             store: self.store.clone(),
-            positions: positions
-                .into_iter()
-                .map(|position| (position, None))
-                .collect::<Vec<_>>()
-                .into_iter(),
+            positions,
         }));
         snapshot.cut = Some(cut.cut);
         snapshot.folded_from = cut.folded_from;
@@ -450,7 +551,7 @@ impl ServerRead {
         mount: &str,
         since: Option<&WireCut>,
     ) -> Result<ProjectionSnapshot, String> {
-        self.arrivals_within(mount, since, None)
+        self.arrivals_within(&self.publication(), mount, since, None)
     }
 
     #[cfg(test)]
@@ -459,7 +560,7 @@ impl ServerRead {
             .filled()
             .records
             .iter()
-            .map(|record| record.value())
+            .map(|record| record.value().map_err(|error| error.to_string()))
             .collect()
     }
 
@@ -474,59 +575,65 @@ impl ServerRead {
 
     pub(crate) fn arrivals_within(
         &self,
+        publication: &crate::kernel::system::SystemPublication,
         mount: &str,
         since: Option<&WireCut>,
         upto: Option<&ReadBound>,
     ) -> Result<ProjectionSnapshot, String> {
-        let cut = self.query_cut_within(since, false, upto)?;
-        let name = ExportName::new(circular_plan::Name::from_normalized(mount));
-        let export = self
-            .plan
-            .exports()
-            .get(&name)
-            .ok_or_else(|| format!("this plan's export section has no `{mount}`"))?;
-        let mut selected = Vec::new();
-        let mut has_role = false;
-        for role in [Role::Request, Role::Result, Role::Progress, Role::Error] {
-            let Some(bound) = export.roles().get(&role) else {
-                continue;
-            };
-            has_role = true;
-            let actors = if role == Role::Request {
-                request_mount_actors(&self.plan, bound.actor(), bound.port())
-            } else {
-                observation_mount_actor(&self.plan, bound.actor(), bound.port())
-                    .map(|actor| vec![actor])
-            }
-            .map_err(|_| "failed to resolve the boundary leaf validated during activation")?;
-            for actor in actors {
-                for actor in self.recorded_observation_actors(actor)? {
-                    let actor = actor.as_actor_id();
-                    let mut column = Vec::new();
-                    for position in self.arrival_positions_within(
-                        &actor,
-                        cut.from.get(&actor).copied().unwrap_or(0),
-                        upto,
-                    )? {
-                        let record = self.store.row(position)?;
-                        let effect_first = matches!(record.header().key(), ClassKey::Boundary(BoundaryKey::Arrival { origin, .. })
-                            if matches!(origin.as_ref(), circular_store::ArrivalKey::EffectOutcome { .. }));
-                        column.push((!effect_first, position));
-                    }
-                    column.sort_unstable();
-                    selected.extend(
-                        column
-                            .into_iter()
-                            .map(|(_, position)| (position, Some(role))),
-                    );
-                }
-            }
-        }
-        if !has_role {
+        let cut = self.query_cut_within(&publication.stood, since, false, upto)?;
+        let address = PlanExportKey {
+            scope: circular_runtime::product_identity::wire_scope(&ScopeId::root()),
+            local: mount.to_owned(),
+        };
+        let row = &publication
+            .mounts
+            .get(&address)
+            .ok_or_else(|| format!("this plan's export section has no `{mount}`"))?
+            .row;
+        let roles = row
+            .request
+            .as_ref()
+            .map(|request| {
+                (
+                    Role::Request,
+                    request.as_ref().map(|request| request.actor.clone()),
+                )
+            })
+            .into_iter()
+            .chain(
+                row.observed
+                    .iter()
+                    .map(|(role, actor)| (*role, actor.as_ref().cloned())),
+            )
+            .collect::<Vec<_>>();
+        if roles.is_empty() {
             return Err(format!("export `{mount}` has no roles"));
         }
+        let mut selected = Vec::new();
+        for (role, actor) in roles {
+            let actor = actor
+                .map_err(|_| "failed to resolve the boundary leaf validated during activation")?;
+            for actor in self.recorded_observation_actors(&publication.scopes, actor)? {
+                let actor = actor.as_actor_id();
+                let mut column = Vec::new();
+                for position in self.arrival_positions_within(
+                    &actor,
+                    cut.from.get(&actor).copied().unwrap_or(0),
+                    upto,
+                )? {
+                    let record = self.store.row(position)?;
+                    let effect_first = matches!(record.header().key(), ClassKey::Boundary(BoundaryKey::Arrival { origin, .. })
+                        if matches!(origin.as_ref(), circular_store::ArrivalKey::EffectOutcome { .. }));
+                    column.push((!effect_first, position));
+                }
+                column.sort_unstable();
+                selected.extend(column.into_iter().map(|(_, position)| (position, role)));
+            }
+        }
         let revisions = self.revision_positions()?;
-        let (revision, _) = revisions.last().ok_or("journal has no GraphRevision")?;
+        let (revision, _) = revisions
+            .last()
+            .ok_or("the journal has no recorded question from System")?;
         let anchor = Value::object([
             ("lifecycle", self.lifecycle_anchor()),
             ("revision_epoch", Value::UInt(revision.get())),
@@ -570,42 +677,46 @@ impl ServerRead {
             }
             prefixes.insert(actor.clone(), (base, required));
         }
-        let reached = self
-            .query_timeline(&cut)?
-            .into_iter()
-            .filter_map(|(_, point)| {
-                let required =
-                    point
-                        .cut()
-                        .components()
-                        .try_fold(0, |maximum, (actor, index)| {
-                            let (base, prefix) = prefixes.get(actor)?;
-                            if index.get() <= *base {
-                                return Some(maximum);
-                            }
-                            prefix
-                                .get(usize::try_from(index.get() - base).ok()?)
-                                .map(|position| maximum.max(*position))
-                        })?;
-                Some(
-                    crate::daemon::replay::replay_wire_cut(point.cut()).and_then(|wire| {
-                        let value = wire
-                            .to_value()
-                            .map_err(|error| format!("reached cut: {error:?}"))?;
-                        Value::object([
-                            ("revision_epoch", Value::UInt(point.revision().get())),
-                            ("cut", value),
-                        ])
-                        .map(|value| (required, value))
-                        .map_err(|error| format!("reached target: {error:?}"))
-                    }),
-                )
-            })
-            .collect::<Result<Vec<_>, String>>()?;
+        let reached =
+            self.query_timeline(&cut)?
+                .into_iter()
+                .filter_map(|(_, point)| {
+                    let required =
+                        point
+                            .cut()
+                            .components()
+                            .try_fold(0, |maximum, (actor, index)| {
+                                let (base, prefix) = prefixes.get(actor)?;
+                                if index.get() <= *base {
+                                    return Some(maximum);
+                                }
+                                prefix
+                                    .get(usize::try_from(index.get() - base).ok()?)
+                                    .map(|position| maximum.max(*position))
+                            })?;
+                    Some(
+                        crate::daemon::replay::replay_wire_cut(self.project(), point.cut())
+                            .and_then(|wire| {
+                                let value = wire
+                                    .to_value()
+                                    .map_err(|error| format!("reached cut: {error:?}"))?;
+                                Value::object([
+                                    ("revision_epoch", Value::UInt(point.revision().get())),
+                                    ("cut", value),
+                                ])
+                                .map(|value| (required, value))
+                                .map_err(|error| format!("reached target: {error:?}"))
+                            }),
+                    )
+                })
+                .collect::<Result<Vec<_>, String>>()?;
         let mut snapshot = ProjectionSnapshot::recorded(anchor, Vec::new(), reached);
         snapshot.records_tail = Some(Box::new(ArrivalPageTail {
+            approvals: self.approval_owner.clone(),
             store: self.store.clone(),
-            positions: rows.into_iter(),
+            positions: rows
+                .into_iter()
+                .map(|(at, role)| (at, PageReading::Arrival(role))),
         }));
         snapshot.cut = Some(cut.cut);
         snapshot.folded_from = cut.folded_from;
@@ -615,9 +726,9 @@ impl ServerRead {
 
 struct TimelineEpoch {
     revision: RevisionEpochId,
-    activation: Option<(usize, RecordedInstant, circular_runtime::LogCut)>,
+    activation: Option<(usize, circular_runtime::LogCut)>,
     counted: BTreeMap<ActorId, u64>,
-    groups: Vec<(RecordedInstant, usize, Vec<(ActorId, u64)>)>,
+    groups: Vec<(usize, Vec<(ActorId, u64)>)>,
 }
 
 struct TimelinePoints {
@@ -646,12 +757,12 @@ impl Iterator for TimelinePoints {
                 let activation = epoch.activation.take();
                 let revision = epoch.revision;
                 self.current = Some(epoch);
-                if let Some((position, at, cut)) = activation {
-                    return Some((position, ServerReplayCheckpoint { revision, at, cut }));
+                if let Some((position, cut)) = activation {
+                    return Some((position, ServerReplayCheckpoint { revision, cut }));
                 }
                 continue;
             };
-            let Some((at, position, advanced)) = epoch.groups.get(self.group) else {
+            let Some((position, advanced)) = epoch.groups.get(self.group) else {
                 self.current = None;
                 continue;
             };
@@ -663,7 +774,6 @@ impl Iterator for TimelinePoints {
                 *position,
                 ServerReplayCheckpoint {
                     revision: epoch.revision,
-                    at: *at,
                     cut: circular_runtime::LogCut::new(
                         epoch
                             .counted
@@ -676,27 +786,6 @@ impl Iterator for TimelinePoints {
     }
 }
 
-struct TimelineTail {
-    store: circular_store::JournalView,
-    points: TimelinePoints,
-    stream: u64,
-}
-impl ProjectionTail for TimelineTail {
-    fn fill(&mut self, rows: &mut Vec<ProjectionRecord>, limit: usize) -> Result<bool, String> {
-        while rows.len() < limit {
-            let Some((position, point)) = self.points.next() else {
-                return Ok(true);
-            };
-            rows.push(ProjectionRecord::checkpoint(
-                crate::daemon::record_rows::witness(&self.store.record_row(position)?)?,
-                point,
-                self.stream,
-            ));
-        }
-        Ok(false)
-    }
-}
-
 impl ServerRead {
     fn query_timeline(
         &self,
@@ -706,16 +795,7 @@ impl ServerRead {
     }
 
     pub(super) fn revision_positions(&self) -> Result<Vec<(RevisionEpochId, usize)>, String> {
-        let mut revisions = Vec::new();
-        for position in self.store.sealed_structure_positions()? {
-            let record = self.store.row(position)?;
-            if let Record::Structure(row) = &*record
-                && matches!(row.fact(), StructureFact::GraphRevision(_))
-            {
-                revisions.push((row.header().at().revision(), position));
-            }
-        }
-        Ok(revisions)
+        crate::kernel::edit::question_positions(&self.store)
     }
 
     fn epoch_positions(
@@ -756,6 +836,7 @@ impl ServerRead {
             .store
             .arrival_coordinate_bounds()?
             .into_iter()
+            .filter(|(actor, _)| matches!(actor, ActorId::Scoped { .. }))
             .collect();
         for (actor, at) in cut.components() {
             if at.get() > recorded.get(actor).copied().unwrap_or(0) {
@@ -807,7 +888,6 @@ impl ServerRead {
         }
         let revisions = self.revision_positions()?;
         let mut planned = Vec::new();
-        let instants = self.revision_instants(&revisions)?;
         for (epoch_index, (revision, _)) in revisions.iter().enumerate() {
             let (opened, closed) = Self::epoch_positions(&revisions, epoch_index);
             let mut counted = BTreeMap::new();
@@ -844,7 +924,6 @@ impl ServerRead {
             {
                 Some((
                     opened,
-                    RecordedInstant::from_millis(instants[epoch_index]),
                     circular_runtime::LogCut::new(
                         activation_cut
                             .iter()
@@ -877,7 +956,7 @@ impl ServerRead {
                     index += 1;
                 }
                 if !advanced.is_empty() {
-                    groups.push((instant, position, advanced.into_iter().collect()));
+                    groups.push((position, advanced.into_iter().collect()));
                 }
             }
             planned.push(TimelineEpoch {
@@ -889,39 +968,5 @@ impl ServerRead {
         }
         Ok(planned)
     }
-
-    pub(crate) fn timeline_since(
-        &self,
-        since: Option<&WireCut>,
-    ) -> Result<ProjectionSnapshot, String> {
-        let cut = self.query_cut(since, false)?;
-        let epochs = self.timeline_epochs(&cut)?;
-        let checkpoints = epochs
-            .iter()
-            .map(|epoch| usize::from(epoch.activation.is_some()) + epoch.groups.len())
-            .sum::<usize>();
-        let revision = epochs
-            .last()
-            .ok_or("journal has no GraphRevision")?
-            .revision;
-        let availability = Value::array([
-            Value::Int(1),
-            Value::object([
-                ("latest_revision_epoch", Value::UInt(revision.get())),
-                ("source_checkpoints", Value::UInt(checkpoints as u64)),
-            ])
-            .map_err(|error| format!("timeline availability: {error:?}"))?,
-        ]);
-        let anchor = Value::object([("epoch_plans", availability)])
-            .map_err(|error| format!("timeline anchor: {error:?}"))?;
-        let mut snapshot = ProjectionSnapshot::recorded(anchor, Vec::new(), Vec::new());
-        snapshot.records_tail = Some(Box::new(TimelineTail {
-            store: self.store.clone(),
-            points: TimelinePoints::new(epochs),
-            stream: self.run.get(),
-        }));
-        snapshot.cut = Some(cut.cut);
-        snapshot.folded_from = cut.folded_from;
-        Ok(snapshot)
-    }
 }
+

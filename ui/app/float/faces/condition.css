@@ -1,0 +1,75 @@
+.node .cn{position:absolute;inset:0;box-sizing:border-box;padding:6px 10px 0;display:flex;flex-direction:column;color:var(--ink)}
+
+/* The top line: the predicate (declared, recessed mono chip) and the recovery (bezel badge). */
+.node .cn .cn-top{display:flex;justify-content:space-between;align-items:flex-start;gap:8px;flex:none;min-height:14px}
+.node .cn .cn-top:has(.pred){flex-wrap:wrap}
+.node .cn .cn-top .pred{width:max-content;max-width:100%;box-sizing:border-box;flex:none;font:500 10.5px/14px var(--mono);color:var(--ink);letter-spacing:0;white-space:normal;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden;overflow-wrap:anywhere;min-width:0;padding:0 5px;border-radius:2px;background:var(--well);box-shadow:inset 0 0 0 1px var(--well-rim)}
+.node .cn .cn-top .rec{line-height:14px;flex:none;padding:0 4px;border-radius:2px;background:var(--bezel)}
+.node .cn .cn-top .blank{display:block;width:72px;height:14px;position:relative;flex:none;border-radius:2px;background:var(--well);box-shadow:inset 0 0 0 1px var(--well-rim)}
+.node .cn .cn-top .blank::after{content:"";position:absolute;left:5px;right:5px;top:7px;border-bottom:1px dashed var(--pr2)}
+
+/* The hero: the one folded condition state word. */
+.node .cn .cn-hero{margin-top:3px;flex:none;line-height:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;padding-bottom:.14em;margin-bottom:-.14em;text-shadow:0 0 14px var(--em-halo)}
+.node[data-plate="paused"] .cn .cn-hero,.node[data-plate="forced"] .cn .cn-hero,
+.node[data-standing="sunken"] .cn .cn-hero,.node[data-standing="outline"] .cn .cn-hero{text-shadow:none}
+.node .cn .cn-hero.blank{height:var(--hero);position:relative;padding-bottom:0;margin-bottom:0;text-shadow:none;background:var(--well);border-radius:2px;box-shadow:inset 0 0 0 1px var(--well-rim)}
+.node .cn .cn-hero.blank u{position:absolute;left:8px;bottom:4px;width:54%;border-bottom:1px dashed var(--pr2)}
+.node .cn .cn-hero.blank .pr{position:absolute;left:8px;bottom:8px;line-height:12px}
+/* The empty text: a value recorded empty. */
+.node .cn .cn-hero .ew{display:inline-block;width:1.6em;height:0;border-bottom:1.5px solid var(--ink);vertical-align:baseline}
+.node .cn .cn-hero .ewt{margin-left:8px;vertical-align:baseline}
+
+/* The line under it: the state it came from →, since when, the times entered */
+.node .cn .cn-sub{display:flex;gap:6px;align-items:baseline;margin-top:4px;height:14px;flex:none;white-space:nowrap;overflow:hidden;min-width:0}
+.node .cn .cn-sub span{font:400 10px/14px var(--mono);color:var(--ink2);flex:none}
+.node .cn .cn-sub .fr{flex:none;color:var(--ink)}
+.node .cn .cn-sub .fr i{font-style:normal;color:var(--em-core);margin-left:5px}
+.node .cn .cn-sub .fr u.ew{display:inline-block;width:14px;height:0;border-bottom:1px solid var(--ink2);vertical-align:middle}
+.node .cn .cn-sub.nofr .fr{display:none}
+.node .cn .cn-sub b{font:500 11px/14px var(--mono);color:var(--ink);font-variant-numeric:tabular-nums;flex:none}
+.node .cn .cn-sub .n{font:500 10.5px/14px var(--mono);color:var(--em-core);font-variant-numeric:tabular-nums;margin-left:auto}
+.node .cn .none{color:var(--pr2)!important}
+
+/* Failed emissions: one read line in the blocked colour, its lying tick too. */
+.node .cn .cn-fail{margin-top:2px;height:14px;flex:none;display:flex;align-items:baseline;gap:8px;font:500 10.5px/14px var(--mono);color:var(--kt-block);white-space:nowrap;overflow:hidden}
+.node .cn .cn-fail .why{min-width:0;overflow:hidden;text-overflow:ellipsis}
+.node .cn .cn-fail .at{flex:none;margin-left:auto;font:400 10px/14px var(--mono);font-variant-numeric:tabular-nums}
+.node .cn .cn-fail.noat .at{display:none}
+.node .cn .cn-fail i{display:inline-block;width:7px;height:2px;border-radius:1px;background:var(--k-block);vertical-align:middle;margin:-2px 6px 0 0}
+
+/* The event strip: 11 high recessed timeline track, active state in emissive core, past states stepped down */
+.node .cn .cn-strip{position:relative;height:11px;margin-top:5px;flex:none;border-radius:2px;background:var(--well);box-shadow:inset 0 0 0 1px var(--well-rim)}
+.node .cn .cn-strip:not(.has){background:var(--well)}
+.node .cn .cn-strip .seg{position:absolute;top:1px;bottom:1px;overflow:hidden;border-radius:1px}
+.node .cn .cn-strip .seg.s0{background:var(--em-age-3)}
+.node .cn .cn-strip .seg.s1{background:var(--em-age-2)}
+.node .cn .cn-strip .seg.s2{background:var(--em-age-1)}
+.node .cn .cn-strip .seg.pre{opacity:.55}
+.node .cn .cn-strip .seg.now{background:var(--em-core);box-shadow:0 0 6px var(--em-halo)}
+.node[data-plate="paused"] .cn .cn-strip .seg.now,.node[data-plate="forced"] .cn .cn-strip .seg.now,
+.node[data-standing="sunken"] .cn .cn-strip .seg.now,.node[data-standing="outline"] .cn .cn-strip .seg.now{box-shadow:none}
+.node .cn .cn-strip .seg em{position:absolute;width:max-content;left:3px;top:0;font:600 var(--fs-grain)/9px var(--mono);font-style:normal;color:var(--ink);white-space:nowrap}
+.node .cn .cn-strip .seg.s2 em,.node .cn .cn-strip .seg.now em{color:var(--panel)}
+/* A failed emission's place: a 1.5 px blocked tick, 3px over the strip above and below */
+.node .cn .cn-strip u{position:absolute;top:-3px;bottom:-3px;width:1.5px;margin-left:-.75px;background:var(--k-block);box-shadow:0 0 4px color-mix(in srgb,var(--k-block) 50%,transparent)}
+/* The axis line: the strip's start on the left. */
+.node .cn .cn-ax{display:flex;align-items:baseline;gap:10px;height:12px;margin-top:3px;flex:none}
+.node .cn .cn-ax .pr{line-height:12px}
+.node .cn .cn-ax .t0{margin-right:auto;font-variant-numeric:tabular-nums;font-family:var(--mono)}
+.node .cn .cn-ax .rec{color:var(--pr3)}
+
+/* The ledger (grain tier): the earlier transitions, the newest on top. */
+.node .cn .cn-led{flex:1;min-height:0;margin-top:3px;margin-bottom:4px;overflow:hidden;position:relative;border-top:1px solid color-mix(in srgb,var(--well-rim) 60%,transparent);padding-top:1px}
+.node .cn .cn-led .ent{display:grid;grid-template-columns:7px auto auto minmax(0,1fr);column-gap:6px;align-items:center;height:9.5px;font:400 var(--fs-grain)/var(--lh-grain) var(--mono);color:var(--ink2);white-space:nowrap;cursor:default}
+.node .cn .cn-led .ent i{display:block;width:7px;height:1.6px;border-radius:1px;background:var(--em-age-2)}
+.node .cn .cn-led .ent .w{overflow:hidden;text-overflow:ellipsis}
+.node .cn .cn-led .ent.more{display:block}
+.node .cn .cn-led .ent.more .pr{font:500 var(--fs-grain)/var(--lh-grain) var(--mono);letter-spacing:0}
+.node .cn .cn-led .ent:hover{color:var(--ink)}
+
+/* The far scale (under FAR (float/core.mjs)) */
+.node.ins-far .cn .cn-top,.node.ins-far .cn .cn-sub,.node.ins-far .cn .cn-ax,.node.ins-far .cn .cn-led .ent span,.node.ins-far .cn .cn-strip em,.node.ins-far .cn .cn-hero .pr{visibility:hidden}
+.node.ins-far .cn .cn-fail{color:transparent}
+
+/* A stopped actor */
+.node[data-standing="sunken"] .cn{opacity:.86}

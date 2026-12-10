@@ -8,9 +8,9 @@ use crate::{
     NotificationSpec, ProcessResult, ProcessSpec, ProgramName,
 };
 use crate::{
-    BindRequest, DiscoverRequest, InboundPolicy, OpaqueProviderFields, PeerActorIncarnation,
-    PeerAdapterName, PeerAddress, PeerBindingId, PeerBody, PeerCursor, PeerDisplayName,
-    PeerEffectTerm, PeerId, PeerMessageId, PeerRealmId, SendRequest,
+    BindRequest, InboundPolicy, OpaqueProviderFields, PeerActorIncarnation, PeerAdapterName,
+    PeerAddress, PeerBindingId, PeerBody, PeerCursor, PeerDisplayName, PeerEffectTerm, PeerId,
+    PeerMessageId, PeerRealmId, SendRequest,
 };
 use circular_core::{ByteReader, LittleEndian};
 use std::ffi::OsString;
@@ -19,11 +19,11 @@ use std::path::PathBuf;
 
 pub const TERM_CODEC_VERSION: u8 = 1;
 
-const PEER_DISCOVER_TAG: u8 = 8;
 const PEER_BIND_TAG: u8 = 9;
 const PEER_SEND_TAG: u8 = 10;
 const PEER_UNBIND_TAG: u8 = 11;
-const PEER_RECEIVE_TAG: u8 = 12;
+const PEER_ACKNOWLEDGE_TAG: u8 = 13;
+const PEER_RECEIVE_TAG: u8 = 14;
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum TermCodecError {
@@ -40,15 +40,18 @@ pub enum TermCodecError {
 #[must_use]
 pub fn encode_term(term: &EffectTerm) -> Vec<u8> {
     let mut output = Vec::new();
-    encode_term_into(&mut output, term);
+    encode_term_into(&mut output, term).expect("canonical effect term");
     output
 }
 
 /// Check the unchanged term grammar before allocating or invoking its infallible writer.
 /// The outcome record uses this to reject oversized input before append and outcome-hook delivery.
 pub fn try_encode_term(term: &EffectTerm) -> Result<Vec<u8>, TermCodecError> {
+    if let EffectTerm::Peer(PeerEffectTerm::Acknowledge(envelope)) = term {
+        crate::encode_peer_envelope(envelope).map_err(|_| rejected("peer.acknowledge"))?;
+    }
     let mut size = TermSize::default();
-    encode_term_into(&mut size, term);
+    encode_term_into(&mut size, term)?;
     if size.invalid_identity {
         return Err(rejected("effect_id"));
     }
@@ -56,7 +59,7 @@ pub fn try_encode_term(term: &EffectTerm) -> Result<Vec<u8>, TermCodecError> {
         return Err(TermCodecError::LengthOverflow);
     }
     let mut output = Vec::with_capacity(size.bytes);
-    encode_term_into(&mut output, term);
+    encode_term_into(&mut output, term)?;
     Ok(output)
 }
 
@@ -111,10 +114,14 @@ impl TermOutput for TermSize {
     }
 }
 
-fn encode_term_into(output: &mut impl TermOutput, term: &EffectTerm) {
+fn encode_term_into(output: &mut impl TermOutput, term: &EffectTerm) -> Result<(), TermCodecError> {
     output.push(TERM_CODEC_VERSION);
     match term {
         EffectTerm::Peer(term) => encode_peer(output, term),
+        EffectTerm::Edit { program } => {
+            output.push(17);
+            put_str(output, program);
+        }
         EffectTerm::Http { ticket, spec } => {
             output.push(1);
             encode_ticket(output, ticket.as_ref());
@@ -180,11 +187,36 @@ fn encode_term_into(output: &mut impl TermOutput, term: &EffectTerm) {
             encode_ticket(output, ticket.as_ref());
             encode_agent_invoke(output, invoke);
         }
+        EffectTerm::HarnessOpen { session, accounts } => {
+            output.push(15);
+            match session {
+                None => output.push(0),
+                Some(s) => {
+                    output.push(1);
+                    put_str(output, s);
+                }
+            }
+            if accounts != &Default::default() {
+                let bytes = circular_core::encode(
+                    &accounts.value(),
+                    circular_core::Ceilings::for_boundary(circular_core::Boundary::Journal),
+                )
+                .map_err(|_| rejected("accounts"))?;
+                put_bytes(output, &bytes);
+            }
+        }
+
+        EffectTerm::HarnessSend { ticket, command } => {
+            output.push(16);
+            encode_ticket(output, ticket.as_ref());
+            put_bytes(output, &command.encode());
+        }
         EffectTerm::RequestApproval(spec) => {
             output.push(7);
             put_effect_id(output, spec.target_effect());
         }
     }
+    Ok(())
 }
 
 pub fn decode_term(bytes: &[u8]) -> Result<EffectTerm, TermCodecError> {
@@ -198,6 +230,9 @@ pub fn decode_term(bytes: &[u8]) -> Result<EffectTerm, TermCodecError> {
     let mut reader = TermReader::new(&bytes[1..]);
     let tag = read_u8(&mut reader, "term.tag")?;
     let term = match tag {
+        17 => EffectTerm::Edit {
+            program: read_str(&mut reader, "edit.program")?.to_owned(),
+        },
         1 => decode_http(&mut reader)?,
         2 => decode_file_read(&mut reader)?,
         3 => decode_file_write(&mut reader)?,
@@ -205,9 +240,33 @@ pub fn decode_term(bytes: &[u8]) -> Result<EffectTerm, TermCodecError> {
         5 => decode_notify(&mut reader)?,
         6 => decode_agent_term(&mut reader)?,
         7 => decode_request_approval(&mut reader)?,
-        PEER_DISCOVER_TAG | PEER_BIND_TAG | PEER_SEND_TAG | PEER_UNBIND_TAG | PEER_RECEIVE_TAG => {
-            EffectTerm::Peer(decode_peer(tag, &mut reader)?)
-        }
+        15 => EffectTerm::HarnessOpen {
+            session: if read_flag(&mut reader, "session")? {
+                Some(read_str(&mut reader, "session")?.to_owned())
+            } else {
+                None
+            },
+            accounts: if reader.remaining() == 0 {
+                Default::default()
+            } else {
+                crate::harness_session::AccountState::from_value(
+                    &circular_core::decode(
+                        read_sized_bytes(&mut reader, "accounts")?,
+                        circular_core::Ceilings::for_boundary(circular_core::Boundary::Journal),
+                    )
+                    .map_err(|_| rejected("accounts"))?,
+                )
+                .filter(|accounts| accounts != &Default::default())
+                .ok_or_else(|| rejected("accounts"))?
+            },
+        },
+        16 => EffectTerm::HarnessSend {
+            ticket: decode_ticket(&mut reader)?,
+            command: crate::HarnessCommand::decode(read_sized_bytes(&mut reader, "command")?)
+                .ok_or_else(|| rejected("command"))?,
+        },
+        PEER_BIND_TAG | PEER_SEND_TAG | PEER_UNBIND_TAG | PEER_RECEIVE_TAG
+        | PEER_ACKNOWLEDGE_TAG => EffectTerm::Peer(decode_peer(tag, &mut reader)?),
         found => {
             return Err(TermCodecError::UnknownTag {
                 position: "term.tag",
@@ -225,41 +284,8 @@ pub fn decode_term(bytes: &[u8]) -> Result<EffectTerm, TermCodecError> {
     }
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub enum TermApproval {
-    Request,
-    Ticket(ApprovalTicket),
-}
-
-pub fn decode_term_approval(bytes: &[u8]) -> Result<Option<TermApproval>, TermCodecError> {
-    let Some((&version, rest)) = bytes.split_first() else {
-        return Err(TermCodecError::Empty);
-    };
-    if version != TERM_CODEC_VERSION {
-        return Err(TermCodecError::UnknownVersion { found: version });
-    }
-    let mut reader = TermReader::new(rest);
-    match read_u8(&mut reader, "term.tag")? {
-        1..=6 => Ok(decode_ticket(&mut reader)?.map(TermApproval::Ticket)),
-        7 => Ok(Some(TermApproval::Request)),
-        PEER_DISCOVER_TAG | PEER_BIND_TAG | PEER_SEND_TAG | PEER_UNBIND_TAG | PEER_RECEIVE_TAG => {
-            Ok(None)
-        }
-        found => Err(TermCodecError::UnknownTag {
-            position: "term.tag",
-            found,
-        }),
-    }
-}
-
 fn encode_peer(output: &mut impl TermOutput, term: &PeerEffectTerm) {
     match term {
-        PeerEffectTerm::Discover(request) => {
-            output.push(PEER_DISCOVER_TAG);
-            put_str(output, request.adapter().as_str());
-            put_bytes(output, request.realm().as_bytes());
-            encode_peer_name(output, request.display_name());
-        }
         PeerEffectTerm::Bind(request) => {
             output.push(PEER_BIND_TAG);
             put_str(output, request.adapter().as_str());
@@ -312,6 +338,11 @@ fn encode_peer(output: &mut impl TermOutput, term: &PeerEffectTerm) {
                 }
             }
         }
+        PeerEffectTerm::Acknowledge(envelope) => {
+            output.push(PEER_ACKNOWLEDGE_TAG);
+            let body = crate::encode_peer_envelope(envelope).expect("admitted peer envelope");
+            put_bytes(output, &body);
+        }
         PeerEffectTerm::Unbind(binding) => {
             output.push(PEER_UNBIND_TAG);
             put_bytes(output, binding.as_bytes());
@@ -360,17 +391,6 @@ fn decode_peer_address(reader: &mut TermReader<'_>) -> Result<PeerAddress, TermC
 
 fn decode_peer(tag: u8, reader: &mut TermReader<'_>) -> Result<PeerEffectTerm, TermCodecError> {
     match tag {
-        PEER_DISCOVER_TAG => {
-            let adapter = PeerAdapterName::try_new(read_str(reader, "peer.adapter")?)
-                .map_err(|_| rejected("peer.adapter"))?;
-            let realm = PeerRealmId::try_new(read_sized_bytes(reader, "peer.realm")?)
-                .map_err(|_| rejected("peer.realm"))?;
-            Ok(PeerEffectTerm::Discover(DiscoverRequest::new(
-                adapter,
-                realm,
-                decode_peer_name(reader)?,
-            )))
-        }
         PEER_BIND_TAG => {
             let adapter = PeerAdapterName::try_new(read_str(reader, "peer.adapter")?)
                 .map_err(|_| rejected("peer.adapter"))?;
@@ -460,6 +480,11 @@ fn decode_peer(tag: u8, reader: &mut TermReader<'_>) -> Result<PeerEffectTerm, T
             };
             Ok(PeerEffectTerm::Receive { binding, after })
         }
+        PEER_ACKNOWLEDGE_TAG => {
+            crate::decode_peer_envelope(read_sized_bytes(reader, "peer.acknowledge")?)
+                .map(PeerEffectTerm::Acknowledge)
+                .map_err(|_| rejected("peer.acknowledge"))
+        }
         PEER_UNBIND_TAG => PeerBindingId::try_new(read_sized_bytes(reader, "peer.binding")?)
             .map(PeerEffectTerm::Unbind)
             .map_err(|_| rejected("peer.binding")),
@@ -531,14 +556,20 @@ fn encode_concrete_outcome(output: &mut impl TermOutput, payload: &ConcreteOutco
             put_i32(output, result.exit_code());
             put_bytes(output, result.stdout());
             put_bytes(output, result.stderr());
+            put_count(output, result.egress_denied().len());
+            for denial in result.egress_denied() {
+                put_str(output, &denial.at);
+                put_u64(output, denial.count);
+            }
+            output.push(u8::from(result.truncated()));
         }
     }
 }
 
 pub(crate) fn encode_effect_failure(output: &mut impl TermOutput, failure: &EffectFailure) {
+    output.push(failure.tag());
     match failure {
         EffectFailure::ParameterDenied { capability } => {
-            output.push(1);
             let ordinal = Capability::ALL
                 .iter()
                 .position(|candidate| candidate == capability)
@@ -550,27 +581,32 @@ pub(crate) fn encode_effect_failure(output: &mut impl TermOutput, failure: &Effe
             #[allow(clippy::cast_possible_truncation)]
             output.push((ordinal + 1) as u8);
         }
-        EffectFailure::TransportTerminal => output.push(2),
-        EffectFailure::ApprovalRequired => output.push(3),
+        EffectFailure::TransportTerminal => {}
+        EffectFailure::ApprovalRequired => {}
         EffectFailure::Diverged(divergence) => {
-            output.push(4);
             output.push(divergence.tag());
         }
-        EffectFailure::EndpointGone => output.push(5),
+        EffectFailure::EndpointGone => {}
         EffectFailure::Peer(kind) => {
-            output.push(7);
             output.push(kind.tag());
         }
         EffectFailure::InterpreterFault(fault) => {
-            output.push(6);
             output.push(fault.tag());
         }
         EffectFailure::RetryExhausted { attempts } => {
-            output.push(8);
             output.extend_from_slice(&attempts.to_le_bytes());
         }
-        EffectFailure::TransportUnreached => output.push(9),
-        EffectFailure::RemoteDeferred => output.push(10),
+        EffectFailure::TransportUnreached => {}
+        EffectFailure::RemoteDeferred => {}
+        EffectFailure::PeerAcknowledgement(kind) => {
+            output.push(kind.tag());
+        }
+        EffectFailure::HarnessRefused => {}
+        EffectFailure::ApprovalDenied => {}
+        EffectFailure::QuotaExhausted => {}
+        EffectFailure::AuthenticationRequired => {}
+        EffectFailure::RequestLimited => {}
+        EffectFailure::EditProgram => {}
     }
 }
 
@@ -730,10 +766,34 @@ fn decode_concrete_outcome(
                 read_i32(reader, "agent.tool_result.ok.process.exit")?,
                 read_sized_bytes(reader, "agent.tool_result.ok.process.stdout")?,
                 read_sized_bytes(reader, "agent.tool_result.ok.process.stderr")?,
+                read_egress_denied(
+                    reader,
+                    "process.egress_denied",
+                    "process.egress_denied.at",
+                    "process.egress_denied.count",
+                )?,
+                read_flag(reader, "process.truncated")?,
             ),
         )),
         found => unknown_tag("agent.tool_result.ok", found),
     }
+}
+
+pub(crate) fn read_egress_denied(
+    reader: &mut TermReader<'_>,
+    position: &'static str,
+    at_position: &'static str,
+    count_position: &'static str,
+) -> Result<Vec<crate::EgressDenial>, TermCodecError> {
+    let count = read_u32(reader, position)?;
+    (0..count)
+        .map(|_| {
+            Ok(crate::EgressDenial {
+                at: read_str(reader, at_position)?.to_owned(),
+                count: read_u64(reader, count_position)?,
+            })
+        })
+        .collect()
 }
 
 pub(crate) fn decode_effect_failure(
@@ -784,6 +844,17 @@ pub(crate) fn decode_effect_failure(
         }),
         9 => Ok(EffectFailure::TransportUnreached),
         10 => Ok(EffectFailure::RemoteDeferred),
+        11 => Ok(EffectFailure::PeerAcknowledgement(read_tag(
+            reader,
+            "peer.acknowledgement.failure",
+            crate::PeerFailureKind::from_tag,
+        )?)),
+        12 => Ok(EffectFailure::HarnessRefused),
+        13 => Ok(EffectFailure::ApprovalDenied),
+        14 => Ok(EffectFailure::QuotaExhausted),
+        15 => Ok(EffectFailure::AuthenticationRequired),
+        16 => Ok(EffectFailure::RequestLimited),
+        17 => Ok(EffectFailure::EditProgram),
         found => unknown_tag("agent.tool_result.err", found),
     }
 }
@@ -1042,6 +1113,11 @@ mod tests {
                     -9,
                     [0x03],
                     [0x04, 0x05],
+                    [crate::EgressDenial {
+                        at: "blocked.test:443".into(),
+                        count: 3,
+                    }],
+                    true,
                 )),
             ),
         ] {
@@ -1065,6 +1141,11 @@ mod tests {
             EffectFailure::RetryExhausted { attempts: 10 },
             EffectFailure::TransportUnreached,
             EffectFailure::RemoteDeferred,
+            EffectFailure::HarnessRefused,
+            EffectFailure::ApprovalDenied,
+            EffectFailure::QuotaExhausted,
+            EffectFailure::AuthenticationRequired,
+            EffectFailure::RequestLimited,
         ] {
             assert_round_trip(agent_failure(failure));
         }
@@ -1102,8 +1183,16 @@ mod tests {
     }
 
     #[test]
-    fn seven_known_answer_vectors_are_sealed_constants() {
+    fn eight_known_answer_vectors_are_sealed_constants() {
         let terms_and_vectors = [
+            (
+                EffectTerm::Edit {
+                    program: "edits/a.ts".into(),
+                },
+                &[
+                    1, 17, 10, 0, 0, 0, 101, 100, 105, 116, 115, 47, 97, 46, 116, 115,
+                ][..],
+            ),
             (known_http(), HTTP_VECTOR),
             (known_file_read(), FILE_READ_VECTOR),
             (known_file_write(), FILE_WRITE_VECTOR),
@@ -1111,6 +1200,13 @@ mod tests {
             (known_notify(), NOTIFY_VECTOR),
             (known_agent(), AGENT_VECTOR),
             (known_request_approval(), REQUEST_APPROVAL_VECTOR),
+            (
+                EffectTerm::HarnessOpen {
+                    session: None,
+                    accounts: Default::default(),
+                },
+                &[1, 15, 0],
+            ),
         ];
 
         for (term, vector) in terms_and_vectors {
@@ -1267,17 +1363,6 @@ mod tests {
 
     fn assert_round_trip(term: EffectTerm) {
         let encoded = encode_term(&term);
-        let approval = match &term {
-            EffectTerm::Http { ticket, .. }
-            | EffectTerm::FileRead { ticket, .. }
-            | EffectTerm::FileWrite { ticket, .. }
-            | EffectTerm::Spawn { ticket, .. }
-            | EffectTerm::Notify { ticket, .. }
-            | EffectTerm::AgentInvoke { ticket, .. } => ticket.clone().map(TermApproval::Ticket),
-            EffectTerm::RequestApproval(_) => Some(TermApproval::Request),
-            EffectTerm::Peer(_) => None,
-        };
-        assert_eq!(decode_term_approval(&encoded), Ok(approval));
         assert_eq!(decode_term(&encoded), Ok(term));
     }
 

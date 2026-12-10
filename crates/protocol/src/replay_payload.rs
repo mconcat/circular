@@ -3,8 +3,8 @@ use circular_core::{Boundary, Ceilings, ObjectValue, RevisionEpochId, Value, enc
 
 use crate::scope_identity::{PlanActorKey, decode_plan_actor_key, plan_actor_key_value};
 use crate::wire_value::{
-    PayloadRejection, arm, decode_arm, decode_canonical_set, decode_ratio, exhausted, object,
-    object_fields, optional, take, unit_arm, unsigned_of,
+    PayloadRejection, arm, bytes_of, decode_arm, decode_canonical_set, decode_ratio, exhausted,
+    object, object_fields, optional, take, unit_arm, unsigned_of,
 };
 
 circular_core::closed_table! {
@@ -22,6 +22,7 @@ pub struct LogCutComponent {
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct LogCut {
+    pub project: [u8; 32],
     pub components: Vec<LogCutComponent>,
 }
 
@@ -77,7 +78,7 @@ impl Tail {
 impl LogCut {
     /// Opens the published `LogCut` carrier outside a replay command.
     ///
-    /// Query surfaces (for example the time-machine timeline) return the same
+    /// Query surfaces (for example `timeline.at`) return the same
     /// cut value that `ReplayRewind.to` consumes.  Keeping the decoder here
     /// prevents clients from reimplementing the canonical-set and unique-actor
     /// checks merely because the value arrived through the Query partition.
@@ -111,7 +112,13 @@ impl LogCut {
             .collect::<Result<Vec<_>, PayloadRejection>>()?;
         encoded_items.sort_by(|(left, _), (right, _)| left.cmp(right));
         let items = encoded_items.into_iter().map(|(_, item)| item).collect();
-        Ok(Value::Array(items))
+        Ok(Value::Object(
+            ObjectValue::try_from_entries([
+                ("components".to_owned(), Value::Array(items)),
+                ("project".to_owned(), Value::Bytes(self.project.to_vec())),
+            ])
+            .expect("two keys"),
+        ))
     }
 
     fn decode(
@@ -119,7 +126,13 @@ impl LogCut {
         key: &'static str,
         ceilings: Ceilings,
     ) -> Result<Self, PayloadRejection> {
-        let components = decode_canonical_set(value, key, ceilings, |item| {
+        let mut fields = object_fields(value, key)?;
+        let project = bytes_of(take(&mut fields, "project")?, "project")?
+            .try_into()
+            .map_err(|_| PayloadRejection::BeyondWidth { key: "project" })?;
+        let components = take(&mut fields, "components")?;
+        exhausted(fields)?;
+        let components = decode_canonical_set(components, key, ceilings, |item| {
             let mut fields = object_fields(item, "cut")?;
             let index = unsigned_of(take(&mut fields, "index")?, "index")?;
             let actor = decode_plan_actor_key(take(&mut fields, "actor")?)?;
@@ -139,7 +152,10 @@ impl LogCut {
         if keys.len() != count {
             return Err(PayloadRejection::NotCanonical { key });
         }
-        Ok(Self { components })
+        Ok(Self {
+            project,
+            components,
+        })
     }
 }
 
@@ -295,11 +311,7 @@ impl ReplayTarget {
         let mut fields = object_fields(value, key)?;
         let cut = LogCut::decode(take(&mut fields, "cut")?, "cut", ceilings)?;
         let revision_epoch = match take(&mut fields, "revision_epoch")? {
-            Value::UInt(value) => {
-                RevisionEpochId::new(value).ok_or(PayloadRejection::WrongCarrier {
-                    key: "revision_epoch",
-                })?
-            }
+            Value::UInt(value) => RevisionEpochId::new(value),
             _ => {
                 return Err(PayloadRejection::WrongCarrier {
                     key: "revision_epoch",

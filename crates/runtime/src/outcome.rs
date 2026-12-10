@@ -9,6 +9,15 @@ pub struct ProcessResult {
     exit_code: i32,
     stdout: Box<[u8]>,
     stderr: Box<[u8]>,
+    egress_denied: Box<[EgressDenial]>,
+    truncated: bool,
+}
+
+/// A destination refused by the process egress window, in first-denied order.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct EgressDenial {
+    pub at: String,
+    pub count: u64,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -59,17 +68,29 @@ impl HttpResponse {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct NotificationReceipt {
     channel: crate::NotificationChannel,
+    egress_denied: Box<[EgressDenial]>,
 }
 
 impl NotificationReceipt {
     #[must_use]
-    pub const fn delivered(channel: crate::NotificationChannel) -> Self {
-        Self { channel }
+    pub fn delivered(
+        channel: crate::NotificationChannel,
+        egress_denied: impl Into<Box<[EgressDenial]>>,
+    ) -> Self {
+        Self {
+            channel,
+            egress_denied: egress_denied.into(),
+        }
     }
 
     #[must_use]
     pub const fn channel(&self) -> &crate::NotificationChannel {
         &self.channel
+    }
+
+    #[must_use]
+    pub fn egress_denied(&self) -> &[EgressDenial] {
+        &self.egress_denied
     }
 }
 
@@ -79,12 +100,26 @@ impl ProcessResult {
         exit_code: i32,
         stdout: impl Into<Box<[u8]>>,
         stderr: impl Into<Box<[u8]>>,
+        egress_denied: impl Into<Box<[EgressDenial]>>,
+        truncated: bool,
     ) -> Self {
         Self {
             exit_code,
             stdout: stdout.into(),
             stderr: stderr.into(),
+            egress_denied: egress_denied.into(),
+            truncated,
         }
+    }
+
+    #[must_use]
+    pub fn egress_denied(&self) -> &[EgressDenial] {
+        &self.egress_denied
+    }
+
+    #[must_use]
+    pub const fn truncated(&self) -> bool {
+        self.truncated
     }
 
     #[must_use]
@@ -113,11 +148,18 @@ pub enum OutcomePayload<I = crate::EffectId> {
     AgentStepResult(AgentStepResult),
     Approval(ApprovalRequestOutcome<I>),
     ScheduleArmed(ScheduleCorrelation),
-    PeerSnapshot(crate::PeerSnapshot),
     PeerBinding(crate::PeerBinding),
     SubmissionReceipt(crate::SubmissionReceipt),
     UnbindReceipt(crate::UnbindReceipt),
     PeerEnvelope(crate::PeerEventEnvelope),
+    PeerAcknowledged(crate::PeerEventEnvelope),
+    HarnessOpen {
+        progress: Vec<AgentProgressRecord>,
+    },
+    HarnessSend,
+    EditSubmitted {
+        question: Box<[u8]>,
+    },
 }
 
 impl<I> OutcomePayload<I> {
@@ -132,32 +174,35 @@ impl<I> OutcomePayload<I> {
             Self::AgentStepResult(_) => "agent_step_result",
             Self::Approval(_) => "approval",
             Self::ScheduleArmed(_) => "schedule_armed",
-            Self::PeerSnapshot(_) => "peer_snapshot",
             Self::PeerBinding(_) => "peer_binding",
             Self::SubmissionReceipt(_) => "submission_receipt",
             Self::UnbindReceipt(_) => "unbind_receipt",
             Self::PeerEnvelope(_) => "peer_envelope",
+            Self::PeerAcknowledged(_) => "peer_acknowledged",
+            Self::HarnessOpen { .. } => "harness_open",
+            Self::HarnessSend => "harness_send",
+            Self::EditSubmitted { .. } => "edit_submitted",
         }
     }
 }
 
 circular_core::closed_table! {
     pub enum Divergence: u8 {
-        MissingRecord = 1,
-        EffectMismatch = 2,
+        MissingRecord = 1 => "missing_record",
+        EffectMismatch = 2 => "effect_mismatch",
     }
 }
 
 circular_core::closed_table! {
     pub enum InterpreterFault: u8 {
-        NotFound = 1,
-        PermissionDenied = 2,
-        AlreadyExists = 3,
-        InvalidInput = 4,
-        BrokenPipe = 5,
-        ResourceExhausted = 6,
-        Interrupted = 7,
-        Other = 8,
+        NotFound = 1 => "not_found",
+        PermissionDenied = 2 => "permission_denied",
+        AlreadyExists = 3 => "already_exists",
+        InvalidInput = 4 => "invalid_input",
+        BrokenPipe = 5 => "broken_pipe",
+        ResourceExhausted = 6 => "resource_exhausted",
+        Interrupted = 7 => "interrupted",
+        Other = 8 => "other",
     }
 }
 
@@ -170,7 +215,6 @@ impl From<io::ErrorKind> for InterpreterFault {
             io::ErrorKind::InvalidInput | io::ErrorKind::InvalidData => Self::InvalidInput,
             io::ErrorKind::BrokenPipe => Self::BrokenPipe,
             io::ErrorKind::OutOfMemory | io::ErrorKind::StorageFull => Self::ResourceExhausted,
-            io::ErrorKind::Interrupted => Self::Interrupted,
             _ => Self::Other,
         }
     }
@@ -187,6 +231,12 @@ circular_core::closed_table! {
         RetryExhausted => "retry_exhausted",
         TransportUnreached => "transport_unreached",
         RemoteDeferred => "remote_deferred",
+        HarnessRefused => "harness_refused",
+        ApprovalDenied => "approval_denied",
+        QuotaExhausted => "quota_exhausted",
+        AuthenticationRequired => "authentication_required",
+        RequestLimited => "request_limited",
+        EditProgram => "edit_program",
     }
 }
 
@@ -201,14 +251,46 @@ pub enum EffectFailure {
     EndpointGone,
     InterpreterFault(InterpreterFault),
     Peer(crate::PeerFailureKind),
+    /// Acknowledgement failed after the receive arrival was durably recorded.
+    PeerAcknowledgement(crate::PeerFailureKind),
     RetryExhausted {
         attempts: u32,
     },
     TransportUnreached,
     RemoteDeferred,
+    /// The harness received the command and replied with a refusal; transport remains distinct.
+    HarnessRefused,
+    ApprovalDenied,
+    QuotaExhausted,
+    AuthenticationRequired,
+    RequestLimited,
+    EditProgram,
 }
 
 impl EffectFailure {
+    #[must_use]
+    pub const fn tag(&self) -> u8 {
+        match self {
+            Self::ParameterDenied { .. } => 1,
+            Self::TransportTerminal => 2,
+            Self::ApprovalRequired => 3,
+            Self::Diverged(_) => 4,
+            Self::EndpointGone => 5,
+            Self::InterpreterFault(_) => 6,
+            Self::Peer(_) => 7,
+            Self::RetryExhausted { .. } => 8,
+            Self::TransportUnreached => 9,
+            Self::RemoteDeferred => 10,
+            Self::PeerAcknowledgement(_) => 11,
+            Self::HarnessRefused => 12,
+            Self::ApprovalDenied => 13,
+            Self::QuotaExhausted => 14,
+            Self::AuthenticationRequired => 15,
+            Self::RequestLimited => 16,
+            Self::EditProgram => 17,
+        }
+    }
+
     #[must_use]
     pub const fn kind_tag(&self) -> &'static str {
         let kind = match self {
@@ -221,7 +303,13 @@ impl EffectFailure {
             Self::RetryExhausted { .. } => EffectFailureKind::RetryExhausted,
             Self::TransportUnreached => EffectFailureKind::TransportUnreached,
             Self::RemoteDeferred => EffectFailureKind::RemoteDeferred,
-            Self::Peer(kind) => return kind.as_str(),
+            Self::HarnessRefused => EffectFailureKind::HarnessRefused,
+            Self::ApprovalDenied => EffectFailureKind::ApprovalDenied,
+            Self::QuotaExhausted => EffectFailureKind::QuotaExhausted,
+            Self::AuthenticationRequired => EffectFailureKind::AuthenticationRequired,
+            Self::RequestLimited => EffectFailureKind::RequestLimited,
+            Self::EditProgram => EffectFailureKind::EditProgram,
+            Self::Peer(kind) | Self::PeerAcknowledgement(kind) => return kind.as_str(),
         };
         kind.as_str()
     }

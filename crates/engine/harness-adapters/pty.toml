@@ -1,0 +1,42 @@
+name = "pty"
+
+[session.pty]
+bridge = "hooks"
+args = []
+paste_prefix = "\u001b[200~"
+paste_suffix = "\u001b[201~"
+submit = "\r"
+interrupt = "\u0003"
+interrupt_ends_turn = true
+late_prompt_exit = 2
+ready = "session_started"
+idle = "program_state"
+event = "/hook_event_name"
+session = "/session_id"
+files = {}
+
+[session.pty.new]
+mint = "uuid"
+args = ["--session-id", "{session}"]
+resume_args = ["--resume", "{session}"]
+refused = "No conversation found with session ID: {session}"
+
+[session.pty.inline_json]
+argument = "--settings"
+base = '{"sandbox":{"enabled":false},"permissions":{"ask":["Bash"]}}'
+event_key = "hooks"
+entry = '[{"hooks":[{"type":"command","command":"{hook}","timeout":"{timeout}"}]}]'
+
+[session.pty.events]
+SessionStart = { kind = "session_started" }
+UserPromptSubmit = { kind = "prompt_submitted", prompt = "/prompt" }
+Notification = { kind = "notification", reason = "/notification_type" }
+Stop = { kind = "turn_stopped", reported_end = true, answer = "/last_assistant_message" }
+
+[session.pty.permissions]
+tools = {}
+allow = ""
+deny = ""
+pass = ""
+
+[boundary]

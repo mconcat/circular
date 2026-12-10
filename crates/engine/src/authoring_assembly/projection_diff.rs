@@ -1,5 +1,4 @@
 
-use super::projection::{AuthoredProjection, fold_projection};
 use circular_plan::{
     ActorDecl, ActorFlags, Annotation, AnnotationId, DeclaredEdgeId, DeclaredScopeSeg, EdgeAttrs,
     EdgeDecl, Export, ExportName, NamedActorId, Presentation, ScopeDeclaration,
@@ -284,7 +283,9 @@ fn diff_actors(
                     patch.actors.push((key, Replaced(after.clone())));
                     continue;
                 }
-                if before.domain().config() != after.domain().config() {
+                if before.domain().config() != after.domain().config()
+                    || before.config_refs() != after.config_refs()
+                {
                     patch.actors.push((
                         key.clone(),
                         ConfigTransition {

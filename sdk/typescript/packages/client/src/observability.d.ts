@@ -1,4 +1,4 @@
-/** @packageDocumentation Typed observation descriptors without a client-owned observation-name enumeration. */
+/** @packageDocumentation Typed descriptors for observations. Each feature registers its own observation names. */
 
 import type {
   CircularValue,
@@ -12,7 +12,7 @@ import type {
   TargetName,
 } from "@circular/protocol";
 
-/** The two and only two observation value families. */
+/** The two families of observation values. */
 export type ObservationFamily = "Occurrence" | "Fact";
 
 /** A registered observation kind together with its canonical first-order arguments. */
@@ -43,7 +43,7 @@ export interface FactKey<Subject> {
   readonly subject: Subject;
 }
 
-/** A typed fact transition that replaces, rather than appends to, current fact state. */
+/** A typed transition that replaces the current fact value for its key. */
 export interface Fact<Subject, Value> {
   /** The fact-family discriminant. */
   readonly family: "Fact";
@@ -53,7 +53,7 @@ export interface Fact<Subject, Value> {
   readonly value: Value;
   /** Incarnation or registry generation that owns this transition lineage. */
   readonly generation: Generation;
-  /** Monotonic sequence within that one key and generation lineage. */
+  /** A monotonic sequence for this key and generation. */
   readonly sequence: NonNegativeInteger;
 }
 
@@ -78,7 +78,7 @@ export type FactSubscriptionDescriptor<Args, Subject, Value, Anchor> = Subscript
   "conflated"
 >;
 
-/** A feature-owned observation scan descriptor; the client does not enumerate scan kinds. */
+/** An observation scan descriptor defined by a feature. The client keeps no list of scan kinds. */
 export type ObservationQueryDescriptor<Args, Item, Anchor, Paging extends "none" | "cursor"> = QueryDescriptor<
   Args,
   Item,
@@ -86,9 +86,9 @@ export type ObservationQueryDescriptor<Args, Item, Anchor, Paging extends "none"
   Paging
 >;
 
-/** A registration row projected by an observation feature owner for generic GUI tooling. */
+/** An observation registration that a feature exposes to general-purpose GUI tools. */
 export interface ObservationDescriptor<Args, Payload, Anchor, Discipline extends DeliveryDiscipline> {
-  /** Whether payload values are immutable occurrences or replacing facts. */
+  /** Whether the payload carries an immutable occurrence or a fact that replaces its previous value. */
   readonly family: ObservationFamily;
   /** The feature-owned subscription descriptor containing the actual flat target name. */
   readonly subscription: SubscriptionDescriptor<Args, Payload, Anchor, Discipline>;

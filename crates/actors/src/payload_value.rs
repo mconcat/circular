@@ -1,10 +1,10 @@
-//! The existing [port shape, value] payload representation, shared by recorded Source inputs and notify checkpoints.
+//! The existing [port shape, value] payload representation, shared by actor checkpoints.
 use crate::{Flow, GroundShape, ProductPayload, ProductValue};
-use circular_protocol::port_type::{decode_port_shape, encode_port_shape};
-pub fn encode_payload(payload: &ProductPayload) -> ProductValue {
+use circular_protocol::port_type::{PortTypeCodecError, decode_port_shape, encode_port_shape};
+pub fn encode_payload(payload: &ProductPayload) -> Result<ProductValue, PortTypeCodecError> {
     let flow = crate::port_type_from_flow(&Flow::Stream(payload.shape().as_shape().clone()));
-    let shape = encode_port_shape(flow.item()).expect("shape of the accepted payload");
-    ProductValue::array([shape, payload.value().clone()])
+    let shape = encode_port_shape(flow.item())?;
+    Ok(ProductValue::array([shape, payload.value().clone()]))
 }
 
 pub fn decode_payload(value: ProductValue) -> Option<ProductPayload> {

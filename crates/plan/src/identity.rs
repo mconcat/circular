@@ -213,6 +213,7 @@ pub enum SystemActor {
     Stream,
     Heartbeat,
     Pipeline,
+    Edit,
 }
 
 #[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
@@ -236,7 +237,7 @@ impl ProducerIdentity for ActorId {
 /// use plan::{ActorId, SystemActor};
 /// let stamp: Stamp<ActorId> = Stamp::from_record_producer_at(
 ///     Hlc::from_physical(Tick::ZERO), Sequence::new(0).unwrap(),
-///     RevisionEpochId::new(1).unwrap(),
+///     RevisionEpochId::new(1),
 /// );
 /// assert_eq!(stamp.producer(), &ActorId::System(SystemActor::Stream));
 /// ```
@@ -246,14 +247,14 @@ impl ProducerIdentity for ActorId {
 /// use plan::{ActorId, SystemActor};
 /// let _: Stamp<ActorId> = Stamp::from_event_producer(
 ///     Tick::ZERO, ActorId::System(SystemActor::Stream),
-///     Sequence::new(0).unwrap(), RevisionEpochId::new(1).unwrap(),
+///     Sequence::new(0).unwrap(), RevisionEpochId::new(1),
 /// );
 /// ```
 impl RecordProducerIdentity for ActorId {
     fn is_record_producer(&self) -> bool {
         matches!(
             self,
-            Self::System(SystemActor::Stream | SystemActor::Pipeline)
+            Self::System(SystemActor::Stream | SystemActor::Pipeline | SystemActor::Edit)
         )
     }
 

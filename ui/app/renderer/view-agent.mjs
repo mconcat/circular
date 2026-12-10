@@ -1,13 +1,50 @@
-import { escape, spark, formatRate, kicker } from './view-registry.mjs';
+import { timeRows } from './recorded-time.mjs';
+import { escape, spark, formatRate, kicker, formatTime } from './view-registry.mjs';
 import { reasonText } from './reasons.mjs';
 import { viewRecords, distribute, isReceived } from './arrivals.mjs';
 import { rowText } from './value-text.mjs';
 import { readActorEvents } from './session.mjs';
-import { RATE_SECONDS, RATE_UNIT } from './activity.mjs';
+import { RATE_UNIT } from './activity.mjs';
+import transcriptFace from '../float/faces/transcript.mjs';
+import { transcriptRows } from './view-transcript.mjs';
 
+export function agentRecords(node) {
+  return viewRecords(node).filter(isReceived);
+}
 export function agentInput(node) {
-  return {agentArrivals: viewRecords(node).filter(isReceived).map(r => ({at: Number(r.observed_at_ms) / 1000,
-    index: r.index, body: rowText(node, r, 'arrivals').text}))};
+  const agentArrivals = agentRecords(node).map(r => {
+    const { text, whole } = rowText(node, r, 'arrivals');
+    return { at: Number(r.observed_at_ms) / 1000, index: r.index, body: text, whole };
+  });
+  agentReadings(agentArrivals);
+  return {agentArrivals};
+}
+
+export function agentFaceData(node) {
+  return {
+    sub: node.viewConfig?.heading ?? null, k: transcriptRows,
+    declared: node.presentation?.size != null,
+    rows: agentRecords(node).toReversed().map(r => {
+      const { text, whole, code } = rowText(node, r, 'arrivals');
+      return { index: r.index ?? null, at: r.observed_at_ms ?? null, time: formatTime(r.observed_at_ms)?.text ?? null,
+        port: r.port ?? null, side: 'in', kind: null, title: null, value: text, whole, code: null, valueCode: code, fail: null };
+    }),
+  };
+}
+
+const readings = new WeakMap();
+const noArrivals = [];
+function agentReadings(arrivals = noArrivals) {
+  let held = readings.get(arrivals);
+  if (held) return held;
+  let latest = null;
+  const points = timeRows(arrivals).through().map(row => {
+    if (!latest || row.index > latest.index) latest = row;
+    return {at:row.at, latest};
+  });
+  held = timeRows(points);
+  readings.set(arrivals, held);
+  return held;
 }
 
 export async function readAgentArrivals(session, graph, observedPage, mine) {
@@ -16,23 +53,18 @@ export async function readAgentArrivals(session, graph, observedPage, mine) {
   return distribute(graph, await readActorEvents(session), drawn);
 }
 
-export function updateAgentView(element, node, t = globalThis.window?.StudyApp?.displayTime?.() ?? globalThis.window?.StudySource?.head ?? 0,
-  source = globalThis.window?.StudySource) {
+export function updateAgentView(element, node, t = 0) {
   if (!element) return;
-  const set = (selector, text, diagnostic, title = '', code) => {
+  const set = (selector, text, title = '', code) => {
     const target = element.querySelector(selector);
     if (!target) return;
     target.textContent = text;
-    target.setAttribute('aria-disabled', String(Boolean(diagnostic)));
-    target.title = diagnostic ?? title;
+    target.setAttribute('aria-disabled', 'false');
+    target.title = title;
     if (code) target.setAttribute('data-reason', code); else target.removeAttribute?.('data-reason');
   };
-  const counted = source?.arrivalsIn?.(node.id, t - RATE_SECONDS, t);
-  const rate = formatRate(counted, counted ? null : 'READ_UNAVAILABLE');
-  set('[data-live="rate"]', rate.text, rate.code ? rate.title : null, rate.title, rate.code);
-  const latest = (node.agentArrivals ?? []).filter(r => r.at <= t)
-    .reduce((last, r) => !last || r.index > last.index ? r : last, null);
-  set('.viewer-message', latest?.body ?? reasonText('ARRIVAL_UNOBSERVED'), null, latest?.body ?? '', latest ? undefined : 'ARRIVAL_UNOBSERVED');
+  const latest = agentReadings(node.agentArrivals).latest(t)?.latest;
+  set('.viewer-message', latest?.body ?? reasonText('ARRIVAL_UNOBSERVED'), latest?.whole ?? latest?.body ?? '', latest ? undefined : 'ARRIVAL_UNOBSERVED');
   element.querySelector('.viewer-message')?.toggleAttribute?.('data-recorded', Boolean(latest));
   const canvas = element.querySelector('.viewer-spark');
   if (canvas) {
@@ -54,10 +86,9 @@ export default {
     names: ['rate'],
   },
   defaultFor: [],
-  reads: [],
   size: { height: 318, min: 244 },
   input: agentInput,
   update: updateAgentView,
-  tick: 'paced',
   read: readAgentArrivals,
+  floating: { face: transcriptFace, data: agentFaceData },
 };

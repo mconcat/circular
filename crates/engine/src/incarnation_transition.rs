@@ -288,6 +288,25 @@ pub(crate) fn standing_incarnation(
     Ok(Some((NamedActorId::new(scope, name), identity.generation)))
 }
 
+pub(crate) fn terminated_incarnation(record: &Record<ProductStore>) -> Result<Option<u64>, String> {
+    let circular_store::ClassKey::Observation(circular_store::ObservationKey::StreamItem(
+        _,
+        _,
+        item,
+    )) = record.header().key()
+    else {
+        return Ok(None);
+    };
+    if item.kind() != &BuiltinObservationName::IncarnationTransition {
+        return Ok(None);
+    }
+    Ok(
+        decode_lifecycle_record(*item.identity(), record)?.and_then(|(identity, _)| {
+            (identity.phase == LifecyclePhase::Terminated).then_some(identity.generation)
+        }),
+    )
+}
+
 fn lifecycle_value(
     identity: &LifecycleIdentity,
     projection: &LifecycleProjection,
@@ -432,7 +451,7 @@ mod tests {
                     circular_core::Hlc::from_physical(Tick::new(3)),
                     circular_plan::ActorId::System(circular_plan::SystemActor::Pipeline),
                     Sequence::new(1).unwrap(),
-                    circular_core::RevisionEpochId::new(2).unwrap(),
+                    circular_core::RevisionEpochId::new(2),
                 )
                 .unwrap(),
                 ObservationBucket::from_millis(3),

@@ -29,7 +29,7 @@ pub fn record_stamp_from_value(value: &Value) -> Result<Stamp<ActorId>, String> 
         Hlc::new(Tick::new(*l), LogicalCounter::new(*c)),
         crate::record_actor_from_value(producer).map_err(|e| e.to_string())?,
         Sequence::new(*sequence).map_err(|e| e.to_string())?,
-        RevisionEpochId::new(*revision).ok_or("zero record stamp revision")?,
+        RevisionEpochId::new(*revision),
     )
     .map_err(|e| e.to_string())
 }

@@ -214,6 +214,7 @@ impl Parser {
             parse_errors: parse_errors.clone(),
         }));
 
+        // todo! might want to avoid this cloning here...
         self.helper.source_info.source = source.into();
 
         let mut prsr = gen::CELParser::new(CommonTokenStream::new(lexer));
@@ -409,6 +410,10 @@ impl Parser {
 struct RecursionListener {
     max: u16,
     depth: u16,
+    // Completed child contexts remain alive in the parse tree. The address of
+    // their start-token slot is stable across enum/inner-context dispatch. It
+    // is a per-parse identity, never a wire value. Count only left-recursive AST
+    // operators: sibling width and qualified message names do not add depth.
     left_depths: HashMap<usize, u16>,
 }
 
@@ -597,6 +602,7 @@ impl ParseTreeVisitorCompat<'_> for Parser {
     }
 
     fn visit(&mut self, node: &<Self::Node as ParserNodeType<'_>>::Type) -> Self::Return {
+        //println!("{node:?}");
         self.visit_node(node);
         mem::take(self.temp_result())
     }
@@ -671,6 +677,7 @@ impl gen::CELVisitorCompat<'_> for Parser {
             let mut l = self.new_logic_manager(operators::LOGICAL_OR, result);
             let rest = &ctx.e1;
             if ctx.ops.len() > rest.len() {
+                // why is >= not ok?
                 self.report_error::<ParseError, _>(
                     &ctx.start(),
                     None,
@@ -702,6 +709,7 @@ impl gen::CELVisitorCompat<'_> for Parser {
             let mut l = self.new_logic_manager(operators::LOGICAL_AND, result);
             let rest = &ctx.e1;
             if ctx.ops.len() > rest.len() {
+                // why is >= not ok?
                 self.report_error::<ParseError, _>(
                     &ctx.start(),
                     None,
@@ -1286,12 +1294,21 @@ mod tests {
 
     #[derive(Default)]
     struct TestInfo {
+        // I contains the input expression to be parsed.
         i: &'static str,
 
+        // P contains the type/id adorned debug output of the expression tree.
         p: &'static str,
 
+        // E contains the expected error output for a failed parse, or "" if the parse is expected to be successful.
         e: &'static str,
+        // L contains the expected source adorned debug output of the expression tree.
+        // l: String,
 
+        // M contains the expected adorned debug output of the macro calls map
+        // m: String,
+
+        // Options to be configured with the parser before parsing the expression.
         enable_optional_syntax: bool,
     }
 
@@ -1401,6 +1418,7 @@ mod tests {
 
     #[test]
     fn recovery_limit_permits_healthy_parses() {
+        // Well-formed expressions never invoke recovery, so a tiny limit is fine.
         assert!(Parser::new()
             .error_recovery_limit(0)
             .parse("1 + 2 * 3")
@@ -2047,6 +2065,7 @@ _?_:_(
                 e: "",
                 ..Default::default()
             },
+            // Parse error tests
             TestInfo {
                 i: "0xFFFFFFFFFFFFFFFFF",
                 p: "",

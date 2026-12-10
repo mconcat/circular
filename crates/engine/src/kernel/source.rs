@@ -6,12 +6,12 @@ use crate::otlp_ingress::edge::{OtlpDelivery, OtlpRefusal};
 use crate::otlp_ingress::mount::OtlpMount;
 use crate::otlp_ingress::state::{DropReason, OtlpSignal};
 use crate::peer_bridges::transcript::{
-    FileTail, Glob, TRANSCRIPT_LINE_OFFSET, TRANSCRIPT_LINE_PATH, TailDiagnostic, TailedLine,
-    tail_path_allowed, transcript_payload,
+    FileIdentity, FilePosition, FileTail, Glob, TRANSCRIPT_LINE_OFFSET, TRANSCRIPT_LINE_PATH,
+    TailDiagnostic, TailedLine, tail_path_allowed, transcript_payload,
 };
 use circular_actors::{FieldMap, GroundShape, ProductPayload, Shape};
 use circular_core::Value;
-use circular_plan::{ActorDecl, NamedActorId, PortId};
+use circular_plan::{NamedActorId, PortId};
 use circular_runtime::{Capability, DeadLetterReason, ExternalOrigin, PathScopes};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -21,88 +21,183 @@ use std::time::Duration;
 pub(crate) enum Plan {
     Listener(ListenerPlan),
     Otlp(OtlpPlan),
+    Webhook(WebhookPlan),
 }
 
 pub(crate) struct ListenerPlan {
-    path: circular_runtime::NormalizedPath,
     glob: Glob,
     poll: Duration,
     roots: PathScopes,
     rewind: Arc<AtomicBool>,
 }
 
+#[derive(Clone, Default)]
+pub(crate) struct ListenerPositions(std::collections::BTreeMap<PathBuf, FilePosition>);
+
+impl ListenerPositions {
+    pub(crate) fn recorded(&mut self, inlet: &PortId, origin: &super::turn::InputOrigin) {
+        let circular_runtime::ArrivalOrigin::ExternalInject { origin } = origin else {
+            return;
+        };
+        if inlet.as_str() != "line" {
+            return;
+        }
+        let Some((path, position)) = read_line_key(origin) else {
+            return;
+        };
+        let stored = self.0.entry(path).or_insert(position);
+        if stored.file != position.file
+            || stored.generation < position.generation
+            || (stored.generation == position.generation && stored.read_end < position.read_end)
+        {
+            *stored = position;
+        }
+    }
+
+    pub(crate) fn to_value(&self) -> Value {
+        #[cfg(unix)]
+        use std::os::unix::ffi::OsStrExt as _;
+        Value::Array(
+            self.0
+                .iter()
+                .map(|(path, pos)| {
+                    #[cfg(unix)]
+                    let path_bytes = path.as_os_str().as_bytes().to_vec();
+                    #[cfg(not(unix))]
+                    let path_bytes = path.to_string_lossy().as_bytes().to_vec();
+                    Value::array([
+                        Value::bytes(path_bytes),
+                        Value::UInt(pos.file.device),
+                        Value::UInt(pos.file.inode),
+                        Value::UInt(pos.generation),
+                        Value::UInt(pos.read_end),
+                        Value::UInt(pos.read_start),
+                        Value::UInt(pos.fingerprint),
+                    ])
+                })
+                .collect(),
+        )
+    }
+
+    pub(crate) fn from_value(value: &Value) -> Option<Self> {
+        #[cfg(unix)]
+        use std::os::unix::ffi::OsStrExt as _;
+        let rows = value.as_array()?;
+        let mut map = std::collections::BTreeMap::new();
+        for row in rows {
+            let [
+                Value::Bytes(path_bytes),
+                Value::UInt(device),
+                Value::UInt(inode),
+                Value::UInt(generation),
+                Value::UInt(read_end),
+                Value::UInt(read_start),
+                Value::UInt(fingerprint),
+            ] = row.as_array()?
+            else {
+                return None;
+            };
+            #[cfg(unix)]
+            let path = PathBuf::from(std::ffi::OsStr::from_bytes(path_bytes));
+            #[cfg(not(unix))]
+            let path = PathBuf::from(std::str::from_utf8(path_bytes).ok()?);
+            map.insert(
+                path,
+                FilePosition {
+                    file: FileIdentity {
+                        device: *device,
+                        inode: *inode,
+                    },
+                    generation: *generation,
+                    read_end: *read_end,
+                    read_start: *read_start,
+                    fingerprint: *fingerprint,
+                },
+            );
+        }
+        Some(Self(map))
+    }
+}
+
 pub(crate) struct OtlpPlan {
     config: Value,
 }
 
+pub(crate) struct WebhookPlan {
+    listen_addr: std::net::SocketAddr,
+    config: circular_actors::webhook::WebhookConfig,
+    secrets: crate::webhook_ingress::SecretSource,
+}
+
 impl Plan {
     pub(crate) fn of(
-        declaration: &ActorDecl,
+        config: &circular_runtime::FoldedConfig,
         actor: &super::turn::ProductActor,
+        listen_grant: Option<&circular_runtime::NetworkListenGrant>,
+        execution: Option<&crate::execution_profile::ProductExecutionProfile>,
     ) -> Result<Option<Self>, RegistrationFailure> {
         use crate::activation_detail::activation;
-        let actor_type = *declaration.domain().actor_type();
+        let actor_type = config.actor_type();
         if !matches!(
             actor_type,
-            circular_core::ActorType::Listener | circular_core::ActorType::Otlp
+            circular_core::ActorType::File
+                | circular_core::ActorType::Otlp
+                | circular_core::ActorType::Webhook
         ) {
             return Ok(None);
         }
-        let value =
-            crate::activation_config::fold_config(actor_type, declaration.domain().config())
-                .map_err(|error| {
-                    RegistrationFailure::new(activation::CONFIG_FOLD, error.to_string())
-                })?
-                .for_type(actor_type)
-                .cloned()
-                .map_err(|error| {
-                    RegistrationFailure::new(
-                        activation::UNEXPECTED_ACTOR_TYPE,
-                        format!("{error:?}"),
-                    )
-                })?;
+        let value = config.value();
         if actor_type == circular_core::ActorType::Otlp {
-            return Ok(Some(Self::Otlp(OtlpPlan { config: value })));
+            return Ok(Some(Self::Otlp(OtlpPlan {
+                config: value.clone(),
+            })));
         }
-        let circular_actors::ProductActor::Listener(listener) = actor else {
-            return Err(RegistrationFailure::new(
-                activation::UNEXPECTED_ACTOR_TYPE,
-                "a listener declaration stood another actor",
-            ));
-        };
-        let config =
-            circular_actors::listener::ListenerConfig::from_value(&value).map_err(|error| {
-                let message = error.to_string();
+        if actor_type == circular_core::ActorType::Webhook {
+            let circular_actors::ProductActor::Webhook(webhook) = actor else {
+                return Err(RegistrationFailure::new(
+                    activation::UNEXPECTED_ACTOR_TYPE,
+                    "the webhook declaration started a different actor",
+                ));
+            };
+            let config = webhook.config();
+            let listen_addr = config.granted_listen(listen_grant).map_err(|error| {
                 RegistrationFailure::new(
-                    circular_actors::ProductFactoryError::Listener(error).detail(),
-                    message,
+                    circular_actors::ProductFactoryError::Webhook(error).detail(),
+                    error.to_string(),
                 )
             })?;
-        let circular_actors::listener::ListenerSource::FileTail { glob, poll } = config.source();
-        let unnormalized = |message: String| {
-            RegistrationFailure::new(
-                circular_actors::ProductFactoryError::Listener(
-                    circular_actors::listener::ListenerConfigError::EmptyGlob,
-                )
-                .detail(),
-                message,
-            )
+            return Ok(Some(Self::Webhook(WebhookPlan {
+                listen_addr,
+                config: config.clone(),
+                secrets: execution
+                    .map(crate::execution_profile::ProductExecutionProfile::secret_source)
+                    .unwrap_or_default(),
+            })));
+        }
+        let circular_actors::ProductActor::File(file_actor) = actor else {
+            return Err(RegistrationFailure::new(
+                activation::UNEXPECTED_ACTOR_TYPE,
+                "the file declaration started a different actor",
+            ));
         };
-        let path = circular_runtime::NormalizedPath::new(glob.as_ref())
-            .map_err(|error| unnormalized(format!("glob {error:?}")))?;
+        let Some((glob, poll, rewind)) = file_actor.tail_spec() else {
+            return Ok(None);
+        };
         let glob = Glob::parse(glob).map_err(|error| match source::glob(&error) {
             Some(detail) => RegistrationFailure::new(detail, format!("glob {error:?}")),
-            None => unnormalized(format!("glob {error:?}")),
+            None => RegistrationFailure::new(
+                circular_actors::FailureDetail::new("file.invalid_path", Some("path")),
+                format!("glob {error:?}"),
+            ),
         })?;
-        let roots = circular_actors::capability_config::roots(&value, Capability::FsRead).map_err(
+        let roots = circular_actors::capability_config::roots(value, Capability::FsRead).map_err(
             |error| RegistrationFailure::new(activation::CAPABILITIES_ADMISSION, error.to_string()),
         )?;
         Ok(Some(Self::Listener(ListenerPlan {
-            path,
             glob,
             poll: Duration::from_millis(poll.get().get()),
             roots,
-            rewind: listener.rewind_handle(),
+            rewind,
         })))
     }
 }
@@ -122,9 +217,21 @@ impl OtlpPlan {
             move |failure: RegistrationFailure| entrance.fall(failure)
         };
         let mount = if custody.exists() {
-            OtlpMount::resume(&self.config, &custody, delivery, fallen)
+            OtlpMount::resume(
+                &self.config,
+                &custody,
+                delivery,
+                fallen,
+                entrance.diagnostics(),
+            )
         } else {
-            OtlpMount::activate(&self.config, &custody, delivery, fallen)
+            OtlpMount::activate(
+                &self.config,
+                &custody,
+                delivery,
+                fallen,
+                entrance.diagnostics(),
+            )
         }?;
         let refusals = entrance.clone();
         mount
@@ -134,26 +241,112 @@ impl OtlpPlan {
                 let _ = refusals.refuse(inlet, subject, reason);
             }))
             .map_err(|message| RegistrationFailure::new(source::REFUSAL_DRAIN_FAILED, message))?;
-        Ok(Worker(Some(mount)))
+        Ok(Worker {
+            mount: Some(RunningSource::Otlp(mount)),
+            diagnostics: entrance.diagnostics(),
+        })
     }
 }
 
-pub(crate) struct Worker(Option<OtlpMount>);
+impl WebhookPlan {
+    pub(crate) fn start(
+        &self,
+        entrance: Entrance,
+        paused: bool,
+    ) -> Result<Worker, RegistrationFailure> {
+        let delivery = webhook_delivery(entrance.clone());
+        let fallen = {
+            let entrance = entrance.clone();
+            move |failure: RegistrationFailure| entrance.fall(failure)
+        };
+        let mount = crate::webhook_ingress::WebhookMount::activate_granted(
+            self.listen_addr,
+            &self.config,
+            self.secrets.clone(),
+            paused,
+            delivery,
+            fallen,
+            entrance.diagnostics(),
+        )?;
+        Ok(Worker {
+            mount: Some(RunningSource::Webhook(mount)),
+            diagnostics: entrance.diagnostics(),
+        })
+    }
+}
+
+enum RunningSource {
+    Otlp(OtlpMount),
+    Webhook(crate::webhook_ingress::WebhookMount),
+}
+
+/// Closing the standing source's receiver retires its callback token.
+pub(crate) type ListenerToken = tokio::sync::mpsc::UnboundedSender<super::Message>;
+pub(crate) type Notices = tokio::sync::mpsc::UnboundedReceiver<super::Message>;
+
+pub(crate) struct Worker {
+    mount: Option<RunningSource>,
+    diagnostics: crate::diagnostics::Diagnostics,
+}
 
 impl Worker {
     pub(crate) fn pause(&self, paused: bool) {
-        if let Some(mount) = &self.0 {
-            mount.edge().pause_input(paused);
+        match &self.mount {
+            Some(RunningSource::Otlp(mount)) => mount.edge().pause_input(paused),
+            Some(RunningSource::Webhook(mount)) => mount.pause_input(paused),
+            None => {}
         }
     }
 
     pub(crate) fn stop(mut self) -> impl FnOnce() + Send + 'static {
-        let mount = self.0.take();
-        move || {
-            if let Some(mount) = mount
-                && let Err(error) = mount.shutdown()
-            {
-                eprintln!("circular-kernel: an OTLP receiver stopped with: {error}");
+        let mount = self.mount.take();
+        move || match mount {
+            Some(RunningSource::Otlp(mount)) => {
+                if let Err(error) = mount.shutdown() {
+                    self.diagnostics.send(format!(
+                        "circular-kernel: an OTLP receiver stopped with: {error}"
+                    ));
+                }
+            }
+            Some(RunningSource::Webhook(mount)) => {
+                if let Err(error) = mount.shutdown() {
+                    self.diagnostics.send(format!(
+                        "circular-kernel: a webhook receiver stopped with: {error}"
+                    ));
+                }
+            }
+            None => {}
+        }
+    }
+}
+
+fn webhook_delivery(
+    entrance: Entrance,
+) -> impl Fn(String, ExternalOrigin) -> crate::webhook_ingress::WebhookDelivery + Send + Sync + 'static
+{
+    use crate::webhook_ingress::WebhookDelivery;
+    use circular_actors::{BaseShape, Name};
+    let port = PortId::try_new("event").expect("webhook primary port");
+    let shape = GroundShape::try_new(Shape::Object {
+        fields: FieldMap::try_new(vec![(
+            Name::from_static("body"),
+            Shape::Base(BaseShape::String),
+        )])
+        .expect("single body field"),
+        open: false,
+    })
+    .expect("closed body object shape");
+    move |body, origin| {
+        let value = Value::object([("body", Value::String(body))]).expect("single body field");
+        let payload = ProductPayload::new(shape.clone(), value);
+        match entrance.inject_if_open(port.clone(), payload, origin) {
+            Ok(_) => WebhookDelivery::Accepted,
+            Err(Refusal::NotAccepting(_) | Refusal::BackedUp) => WebhookDelivery::NotAccepting,
+            Err(Refusal::Rejected(message)) => {
+                entrance.diagnostics().send(format!(
+                    "circular-kernel: webhook request injection rejected: {message}"
+                ));
+                WebhookDelivery::Failed
             }
         }
     }
@@ -161,6 +354,7 @@ impl Worker {
 
 pub(crate) struct ListenerInterpreter {
     plan: ListenerPlan,
+    positions: ListenerPositions,
     entrance: Entrance,
     control: Arc<Control>,
     submitted: Option<circular_runtime::EffectId>,
@@ -173,10 +367,16 @@ pub(crate) struct ListenerInterpreter {
 }
 
 impl ListenerInterpreter {
-    pub(crate) fn new(plan: ListenerPlan, entrance: Entrance, paused: bool) -> Self {
+    pub(crate) fn new(
+        plan: ListenerPlan,
+        entrance: Entrance,
+        paused: bool,
+        positions: ListenerPositions,
+    ) -> Self {
         let (sender, outcomes) = std::sync::mpsc::channel();
         Self {
             plan,
+            positions,
             entrance,
             control: Arc::new(Control {
                 state: Mutex::new(State {
@@ -225,9 +425,8 @@ impl circular_runtime::Interpreter<circular_runtime::EffectId> for ListenerInter
             _ if self.control.stopped() => Some(EffectFailure::InterpreterFault(
                 InterpreterFault::Interrupted,
             )),
-            Effect::FileRead { spec, .. }
-                if spec.path() == &self.plan.path
-                    && tail_path_allowed(&self.plan.roots, &self.plan.glob.root()) =>
+            Effect::FileRead { .. }
+                if tail_path_allowed(&self.plan.roots, &self.plan.glob.root()) =>
             {
                 None
             }
@@ -243,7 +442,11 @@ impl circular_runtime::Interpreter<circular_runtime::EffectId> for ListenerInter
             return Ok(());
         }
         self.plan.rewind.store(false, Ordering::Release);
-        let tail = FileTail::new(self.plan.glob.clone(), self.plan.roots.clone());
+        let tail = FileTail::resume(
+            self.plan.glob.clone(),
+            self.plan.roots.clone(),
+            std::mem::take(&mut self.positions).0,
+        );
         let poll = self.plan.poll;
         let rewind = self.plan.rewind.clone();
         let entrance = self.entrance.clone();
@@ -257,7 +460,9 @@ impl circular_runtime::Interpreter<circular_runtime::EffectId> for ListenerInter
             });
             let failure = match result {
                 Err(message) => {
-                    eprintln!("circular-kernel: listener effect failed: {message}");
+                    entrance.diagnostics().send(format!(
+                        "circular-kernel: listener effect failed: {message}"
+                    ));
                     EffectFailure::InterpreterFault(InterpreterFault::Other)
                 }
                 Ok(()) if control.stopped() => {
@@ -291,10 +496,13 @@ impl circular_runtime::Interpreter<circular_runtime::EffectId> for ListenerInter
         Ok(())
     }
 
-    fn next_outcome(
+    fn next_outcome_with_detail(
         &mut self,
-    ) -> Option<circular_runtime::EffectOutcome<circular_runtime::EffectId>> {
-        self.outcomes.try_recv().ok()
+    ) -> Option<(
+        circular_runtime::EffectOutcome<circular_runtime::EffectId>,
+        Option<String>,
+    )> {
+        self.outcomes.try_recv().ok().map(|outcome| (outcome, None))
     }
 
     fn set_outcome_waker(&mut self, waker: std::task::Waker) {
@@ -402,12 +610,7 @@ fn listen(
             }
         }
         for line in lines {
-            let Some(payload) = transcript_payload(&line) else {
-                continue;
-            };
-            let origin = ExternalOrigin::try_new(line_key(&line).into_bytes())
-                .expect("a line key is never empty");
-            if !deliver(entrance, control, poll, &line_port, payload, origin) {
+            if !deliver(entrance, control, poll, &line_port, &line) {
                 return;
             }
         }
@@ -422,45 +625,106 @@ fn deliver(
     control: &Control,
     poll: Duration,
     port: &PortId,
-    payload: ProductPayload,
-    origin: ExternalOrigin,
+    line: &TailedLine,
 ) -> bool {
+    let Some(payload) = transcript_payload(line) else {
+        return true;
+    };
+    let origin =
+        ExternalOrigin::try_new(line_key(line).into_bytes()).expect("a line key is never empty");
     loop {
         if control.stopped() {
             return false;
         }
         match entrance.inject_patiently(port.clone(), payload.clone(), origin.clone()) {
             Ok(_) => return true,
-            Err(Refusal::NotAccepting) => {
+            Err(Refusal::NotAccepting(_) | Refusal::BackedUp) => {
                 if !control.wait(poll) {
                     return false;
                 }
             }
-            Err(Refusal::Rejected(_)) => return false,
+            Err(Refusal::Rejected(message)) => {
+                if control.stopped() {
+                    return false;
+                }
+                entrance.diagnostics().send(format!(
+                    "circular-kernel: listener line injection rejected: {message}"
+                ));
+                let reason = circular_actors::file_actor::TailRefusal::InjectionRejected;
+                return entrance
+                    .refuse(
+                        Some(port.clone()),
+                        listener_refusal_subject(&line.path, Some(line.offset)),
+                        DeadLetterReason::ActorDeclared(reason.declared()),
+                    )
+                    .is_ok();
+            }
         }
     }
 }
 
 fn line_key(line: &TailedLine) -> String {
     format!(
-        "{}#{}:{}#{}",
+        "{}#{}:{}#{}#{}:{}#{:016x}",
         line.path.display(),
         line.file.device,
         line.file.inode,
-        line.offset
+        line.generation,
+        line.offset,
+        line.end_offset,
+        line.fingerprint,
     )
+}
+
+fn read_line_key(origin: &ExternalOrigin) -> Option<(PathBuf, FilePosition)> {
+    let text = std::str::from_utf8(origin.as_bytes()).ok()?;
+    let mut fields = text.rsplitn(5, '#');
+    let fingerprint = fields.next()?;
+    if fingerprint.len() != 16 {
+        return None;
+    }
+    let fingerprint = u64::from_str_radix(fingerprint, 16).ok()?;
+    let (start, end) = fields.next()?.split_once(':')?;
+    let start: u64 = start.parse().ok()?;
+    let read_end: u64 = end.parse().ok()?;
+    if read_end <= start {
+        return None;
+    }
+    let generation = fields.next()?.parse().ok()?;
+    let (device, inode) = fields.next()?.split_once(':')?;
+    let path = PathBuf::from(fields.next()?);
+    if !path.is_absolute() {
+        return None;
+    }
+    Some((
+        path,
+        FilePosition {
+            file: FileIdentity {
+                device: device.parse().ok()?,
+                inode: inode.parse().ok()?,
+            },
+            generation,
+            read_end,
+            read_start: start,
+            fingerprint,
+        },
+    ))
 }
 
 fn listener_refusal(
     diagnostic: TailDiagnostic,
-) -> (circular_actors::listener::ListenerRefusal, ProductPayload) {
-    use circular_actors::listener::ListenerRefusal;
-    use circular_actors::{BaseShape, Name};
+) -> (circular_actors::file_actor::TailRefusal, ProductPayload) {
+    use circular_actors::file_actor::TailRefusal;
     let (reason, path, offset) = match diagnostic {
-        TailDiagnostic::NotUtf8 { path, offset } => (ListenerRefusal::NotUtf8, path, Some(offset)),
-        TailDiagnostic::FileUnreadable { path } => (ListenerRefusal::FileUnreadable, path, None),
-        TailDiagnostic::RootUnreadable { root } => (ListenerRefusal::RootUnreadable, root, None),
+        TailDiagnostic::NotUtf8 { path, offset } => (TailRefusal::NotUtf8, path, Some(offset)),
+        TailDiagnostic::FileUnreadable { path } => (TailRefusal::FileUnreadable, path, None),
+        TailDiagnostic::RootUnreadable { root } => (TailRefusal::RootUnreadable, root, None),
     };
+    (reason, listener_refusal_subject(&path, offset))
+}
+
+fn listener_refusal_subject(path: &Path, offset: Option<u64>) -> ProductPayload {
+    use circular_actors::{BaseShape, Name};
     let mut fields = vec![(
         Name::from_static(TRANSCRIPT_LINE_PATH),
         Shape::Base(BaseShape::String),
@@ -485,7 +749,7 @@ fn listener_refusal(
     })
     .expect("a closed object of base fields is ground");
     let value = Value::object(value).expect("distinct refusal fields");
-    (reason, ProductPayload::new(shape, value))
+    ProductPayload::new(shape, value)
 }
 
 fn otlp_custody(
@@ -530,9 +794,12 @@ fn otlp_delivery(
             .expect("an OTLP split key is never empty");
         match entrance.inject_patiently(port, payload, origin) {
             Ok(_) => OtlpDelivery::Recorded,
-            Err(Refusal::NotAccepting) => OtlpDelivery::Held,
+            Err(Refusal::NotAccepting(_) | Refusal::BackedUp) => OtlpDelivery::Held,
             Err(Refusal::Rejected(message)) => {
-                entrance.fall(RegistrationFailure::new(source::SUBMIT_REJECTED, message));
+                entrance.fall(RegistrationFailure::new(
+                    source::SUBMIT_REJECTED,
+                    message.to_string(),
+                ));
                 OtlpDelivery::Held
             }
         }
@@ -612,3 +879,4 @@ pub(crate) struct Refused {
     pub(crate) subject: ProductPayload,
     pub(crate) reason: DeadLetterReason,
 }
+

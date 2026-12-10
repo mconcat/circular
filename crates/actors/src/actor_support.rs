@@ -1,5 +1,5 @@
 
-use crate::{BaseShape, GroundShape, ProductPayload, ProductValue, Shape};
+use crate::{GroundShape, ProductPayload, ProductValue, Shape};
 use circular_core::{Event, EventPayload, OperationIdentity, ProducerIdentity, StreamIdentity};
 
 /// Recorded envelope time visible to actor mechanisms, never a body binding.
@@ -19,12 +19,26 @@ impl<R: StreamIdentity, P: ProducerIdentity, D: EventPayload, O: OperationIdenti
 
 impl StampedEvent for ProductPayload {}
 
-pub(crate) fn error_payload(message: impl Into<String>) -> ProductPayload {
+pub(crate) fn outcome_subject() -> ProductPayload {
     ProductPayload::new(
-        GroundShape::try_new(Shape::Base(BaseShape::String))
-            .expect("actor error shape has no variables"),
-        ProductValue::String(message.into()),
+        GroundShape::try_new(Shape::Any).expect("Any is ground"),
+        ProductValue::Null,
     )
+}
+
+pub(crate) fn answer_err(
+    outlet: &str,
+    subject: ProductPayload,
+    cause: circular_runtime::ProcessingCause,
+) -> circular_runtime::ActorEffects<ProductPayload> {
+    circular_runtime::ActorEffects::singleton(circular_runtime::ActorEffect::emit_result(
+        circular_core::PortId::try_new(outlet).expect("answer outlet is a fixed port"),
+        subject,
+        circular_runtime::EnvelopeResult::Err {
+            reason: circular_runtime::DeadLetterReason::Processing(cause),
+            failure_point: None,
+        },
+    ))
 }
 
 pub(crate) enum ConfigUnsigned {

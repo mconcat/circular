@@ -14,7 +14,6 @@ pub enum CommandResult {
 #[derive(Clone, Debug, PartialEq)]
 pub enum Accepted {
     Nothing,
-    Epoch(Vec<u8>),
     Transition(Value),
 }
 
@@ -68,13 +67,27 @@ impl Accepted {
     fn to_value(&self) -> Value {
         match self {
             Self::Nothing => unit_arm(1),
-            Self::Epoch(epoch) => arm(1, Value::bytes(epoch.clone())),
             Self::Transition(metadata) => arm(1, metadata.clone()),
         }
     }
 }
 
 impl CommandResult {
+    /// Read the same result value used by wire replies and recorded member answers.
+    pub fn from_value(value: Value) -> Result<Self, PayloadRejection> {
+        let (tag, mut arguments) = crate::wire_value::decode_arm(value, "result")?;
+        match (tag, arguments.len()) {
+            (1, 0) => Ok(Self::Accepted(Accepted::Nothing)),
+            (1, 1) => Ok(Self::Accepted(Accepted::Transition(
+                arguments.pop().expect("one argument"),
+            ))),
+            (2, 1) => Ok(Self::Rejected(Rejected::from_value(
+                arguments.pop().expect("one argument"),
+            )?)),
+            _ => Err(PayloadRejection::WrongCarrier { key: "result" }),
+        }
+    }
+
     #[must_use]
     pub fn to_value(&self) -> Value {
         match self {
@@ -110,9 +123,30 @@ mod command_result_tests {
     #[test]
     fn an_acceptance_with_a_fact_leads_with_its_tag() {
         assert_eq!(
-            decoded(&CommandResult::Accepted(Accepted::Epoch(vec![7, 8]))),
+            decoded(&CommandResult::Accepted(Accepted::Transition(
+                Value::Bytes(vec![7, 8])
+            ))),
             Value::Array(vec![Value::Int(1), Value::Bytes(vec![7, 8])])
         );
+    }
+
+    #[test]
+    fn a_rejection_carries_no_reason_field() {
+        let value = decoded(&CommandResult::Rejected(Rejected {
+            code: 3501,
+            message: "no such scope".to_owned(),
+            hint: None,
+            at: None,
+        }));
+        let Value::Array(parts) = value else {
+            panic!("the refusal must be an array");
+        };
+        assert_eq!(parts[0], Value::Int(2), "tag of the refusal");
+        let Value::Object(object) = &parts[1] else {
+            panic!("the refusal envelope must be an object");
+        };
+        let keys = object.clone().into_map().into_keys().collect::<Vec<_>>();
+        assert_eq!(keys, ["code", "message"], "the refusal must omit reason");
     }
 
     #[test]

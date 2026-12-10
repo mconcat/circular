@@ -1,19 +1,70 @@
-#
-
-#
 
 name = "pi"
 
 [detect]
 candidates = ["~/.local/bin/pi", "/opt/homebrew/bin/pi", "/usr/local/bin/pi"]
 
+[version]
+args = ["--version"]
+minimum = "0.83.0"
+update = "npm install -g @mariozechner/pi-coding-agent@latest"
+
 [invoke]
-new = ["-p", "{prompt}"]
-resume = ["-p", "--continue", "{prompt}"]
-prompt = "argument"
+new = [
+  "-p", "--no-extensions", "--no-skills", "--no-prompt-templates", "--no-context-files",
+  "--session-dir", ".pi-sessions",
+]
+resume = [
+  "-p", "--no-extensions", "--no-skills", "--no-prompt-templates", "--no-context-files",
+  "--session-dir", ".pi-sessions", "--continue",
+]
+prompt = "stdin"
 
 [output]
 format = "text"
 session = { constant = "continue" }
 
 [boundary]
+egress = ["openrouter.ai", "chatgpt.com", "auth.openai.com"]
+write = ["~/.pi/agent/auth.json.lock", "~/.pi/agent/settings.json.lock"]
+
+[model]
+args = ["--model", "{model}"]
+transports = ["pty"]
+
+[session]
+default = "pty"
+
+[session.pty]
+bridge = "hooks"
+args = [
+  "--no-extensions", "--no-skills", "--no-prompt-templates", "--no-context-files", "--no-approve",
+  "--session-dir", ".pi-sessions", "-e", ".circular/extension.ts",
+]
+paste_prefix = "\u001b[200~"
+paste_suffix = "\u001b[201~"
+submit = "\r"
+interrupt = "\u001b"
+ready = "title"
+event = "/type"
+session = "/session"
+files = { ".circular/extension.ts" = "extension.ts" }
+
+[session.pty.new]
+mint = "uuid"
+args = ["--session-id", "{session}"]
+resume_args = ["--session", "{session}"]
+refused = "No session found matching '{session}'"
+
+[session.pty.events]
+session_start = { kind = "session_started" }
+input = { kind = "prompt_submitted", callback = true, prompt = "/text" }
+tool_call = { kind = "progress", callback = true, tool = "/toolName", phase = "start", item = "/toolCallId", summary = "/input/command", ask_mapped = true }
+tool_execution_end = { kind = "progress", tool = "/toolName", phase = "end", item = "/toolCallId" }
+agent_settled = { kind = "turn_stopped", answer = "/answer", status = "/stopReason", statuses = { aborted = "interrupted", error = "failed" } }
+
+[session.pty.permissions]
+tools = { bash = "command", write = "file_change", edit = "file_change" }
+allow = '{"block":false}'
+deny = '{"block":true,"reason":{reason}}'
+pass = '{"action":"continue"}'

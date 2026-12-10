@@ -54,12 +54,12 @@ import {
 } from "./canonical-frame.js";
 
 /**
- * How many complete frames may wait before the transport stops reading.
+ * The default queue limit, in complete envelopes, at which the socket pauses reading.
  *
- * A default rather than a required value, unlike the frame size and the codec ceilings: those
- * bound what one peer can make this side allocate, and a caller who did not choose them would
- * inherit a limit against a hostile sender. This one bounds a backlog the *caller* creates by
- * not reading, so a default is a reasonable place to start and the caller can raise it.
+ * Envelopes accumulate when the caller leaves them unread. The caller can raise the
+ * queue limit to allow a larger backlog. The profile sets the frame size limit, and
+ * `maximumMessageBytes` defaults to its `OWNER_LOCAL_MAX_MESSAGE_BYTES` bound.
+ * The caller must supply the decoded value ceilings.
  */
 export const DEFAULT_MAXIMUM_PENDING_FRAMES = 1024;
 

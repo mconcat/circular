@@ -31,19 +31,54 @@ pub enum RejectionReason {
     ClosedByClient,
     RecoveryFailed,
     EndedBeforeAnswering,
+    BypassUnsupported,
+    /// The engine can no longer provide this subscription.
+    SubscriptionFailed,
+    /// The source owner is stopping this incarnation.
+    InputStopping,
+    /// The source owner has been retired from the graph.
+    InputRetired,
+    /// The selected harness does not declare this session transport.
+    HarnessTransportUnsupported,
+    /// The selected transport does not support this config key.
+    HarnessConfigUnsupported,
     UnknownHarness,
     InvalidProgramPath,
     ProgramNotExecutable,
-    AuthoringUnavailable,
-    AuthoringRevisionMismatch,
+    InvalidAccountId,
+    InvalidAccountHome,
+    DuplicateAccount,
+    AccountHomeUnavailable,
+    AccountSessionPathConflict,
+    AccountPoolUnsupported,
+    AccountHomeSettingMissing,
+    EmptyAccountPool,
+    TerminalDeclarationRefused,
+    HarnessPathReadFailed,
+    HarnessVersionUnsupported,
+
     AlreadyRunning,
     RuntimeOpenFailed,
     LifecyclePersistenceFailed,
     DesiredRunningUnavailable,
+    /// The root has lost its recording or System owner, or was retired; reads remain available.
+    PipelineUnavailable,
+    PipelineNotCreated,
+    CreationOutcomeUnknown,
+    QueryUnanswered,
+    ForeignPipeline,
+    IdempotencyConflict,
+    /// An edit whose commit, if accepted, could not be read back in one value by its readers.
+    CommitFrameTooLarge,
+    ApprovalDenied,
+    UnknownQuestion,
+    TargetMismatch,
+    /// An edge's output flow cannot connect directly to its destination inlet without preprocessing.
+    IncompatibleConnection,
 }
 
 impl RejectionReason {
-    pub const ALL: [Self; 34] = [
+    pub const ALL: [Self; 60] = [
         Self::Malformed,
         Self::Unresolved,
         Self::MalformedPayload,
@@ -69,15 +104,41 @@ impl RejectionReason {
         Self::ClosedByClient,
         Self::RecoveryFailed,
         Self::EndedBeforeAnswering,
+        Self::BypassUnsupported,
+        Self::SubscriptionFailed,
+        Self::InputStopping,
+        Self::InputRetired,
+        Self::HarnessTransportUnsupported,
+        Self::HarnessConfigUnsupported,
         Self::UnknownHarness,
         Self::InvalidProgramPath,
         Self::ProgramNotExecutable,
-        Self::AuthoringUnavailable,
-        Self::AuthoringRevisionMismatch,
+        Self::InvalidAccountId,
+        Self::InvalidAccountHome,
+        Self::DuplicateAccount,
+        Self::AccountHomeUnavailable,
+        Self::AccountSessionPathConflict,
+        Self::AccountPoolUnsupported,
+        Self::AccountHomeSettingMissing,
+        Self::EmptyAccountPool,
+        Self::TerminalDeclarationRefused,
+        Self::HarnessPathReadFailed,
+        Self::HarnessVersionUnsupported,
         Self::AlreadyRunning,
         Self::RuntimeOpenFailed,
         Self::LifecyclePersistenceFailed,
         Self::DesiredRunningUnavailable,
+        Self::PipelineUnavailable,
+        Self::PipelineNotCreated,
+        Self::CreationOutcomeUnknown,
+        Self::QueryUnanswered,
+        Self::ForeignPipeline,
+        Self::IdempotencyConflict,
+        Self::CommitFrameTooLarge,
+        Self::ApprovalDenied,
+        Self::UnknownQuestion,
+        Self::TargetMismatch,
+        Self::IncompatibleConnection,
     ];
 
     pub const RETIRED_OUTSIDE_LIFECYCLE: [u32; 4] = [12, 13, 14, 18];
@@ -98,8 +159,8 @@ impl RejectionReason {
             Self::EntropyUnavailable => (Some(15), None),
             Self::GrantedUnrequestedRole => (Some(16), None),
             Self::LiveCorrelationUnavailable => (Some(17), Some(14)),
-            Self::QueryResultEncodingFailed => (Some(19), None),
-            Self::NoStandingPipeline => (Some(20), Some(5)),
+            Self::QueryResultEncodingFailed => (Some(19), Some(15)),
+            Self::NoStandingPipeline => (Some(20), None),
             Self::InputNotAccepted => (Some(21), None),
             Self::ActivationFailed => (Some(22), None),
             Self::ArrivalRecorderStopped => (Some(23), None),
@@ -109,15 +170,42 @@ impl RejectionReason {
             Self::ClosedByClient => (Some(29), None),
             Self::RecoveryFailed => (Some(30), None),
             Self::EndedBeforeAnswering => (Some(31), None),
+            Self::BypassUnsupported => (Some(32), None),
+            Self::SubscriptionFailed => (Some(33), None),
+            Self::InputStopping => (Some(34), None),
+            Self::InputRetired => (Some(35), None),
+            Self::HarnessTransportUnsupported => (Some(36), None),
+            Self::HarnessConfigUnsupported => (Some(37), None),
             Self::UnknownHarness => (Some(6_401), None),
             Self::InvalidProgramPath => (Some(6_402), None),
             Self::ProgramNotExecutable => (Some(6_403), None),
-            Self::AuthoringUnavailable => (None, Some(2)),
-            Self::AuthoringRevisionMismatch => (None, Some(3)),
+            Self::InvalidAccountId => (Some(6404), None),
+            Self::InvalidAccountHome => (Some(6405), None),
+            Self::DuplicateAccount => (Some(6406), None),
+            Self::AccountHomeUnavailable => (Some(6407), None),
+            Self::AccountSessionPathConflict => (Some(6408), None),
+            Self::AccountPoolUnsupported => (Some(6409), None),
+            Self::AccountHomeSettingMissing => (Some(6410), None),
+            Self::EmptyAccountPool => (Some(6411), None),
+            Self::TerminalDeclarationRefused => (Some(6412), None),
+            Self::HarnessPathReadFailed => (Some(6413), None),
+            Self::HarnessVersionUnsupported => (Some(6414), None),
+
             Self::AlreadyRunning => (None, Some(4)),
             Self::RuntimeOpenFailed => (None, Some(7)),
             Self::LifecyclePersistenceFailed => (None, Some(8)),
             Self::DesiredRunningUnavailable => (None, Some(9)),
+            Self::PipelineUnavailable => (Some(38), Some(16)),
+            Self::PipelineNotCreated => (Some(39), None),
+            Self::CreationOutcomeUnknown => (Some(40), None),
+            Self::QueryUnanswered => (Some(41), None),
+            Self::ForeignPipeline => (Some(42), None),
+            Self::IdempotencyConflict => (Some(43), None),
+            Self::CommitFrameTooLarge => (Some(44), None),
+            Self::ApprovalDenied => (Some(46), None),
+            Self::UnknownQuestion => (Some(47), None),
+            Self::TargetMismatch => (Some(48), Some(17)),
+            Self::IncompatibleConnection => (Some(49), None),
         }
     }
 
@@ -141,31 +229,31 @@ impl RejectionReason {
     pub const fn message(self) -> &'static str {
         match self {
             Self::Malformed => "malformed command payload",
-            Self::Unresolved => "the command names nothing that resolves",
+            Self::Unresolved => "the command's target could not be found",
             Self::MalformedPayload => "malformed session command payload",
-            Self::HelloRequired => "Hello must establish the session before commands",
+            Self::HelloRequired => "establish a session with Hello before sending commands",
             Self::SessionClosed => "the session is closed",
-            Self::UnexpectedHello => "Hello may occur only once per session",
+            Self::UnexpectedHello => "Hello can be sent only once per session",
             Self::OutboundOnly => "the verb is outbound-only",
-            Self::RoleInsufficient => "the established roles do not admit this command",
+            Self::RoleInsufficient => "the session's roles do not allow this command",
             Self::ProtocolVersionMismatch => "the Hello protocol version does not match",
             Self::IncompleteFeatures => "Hello must declare every partition feature",
             Self::OwnerLocalRequired => "the owner-local transport identity is required",
             Self::EntropyUnavailable => "the OS session token source is unavailable",
             Self::GrantedUnrequestedRole => "the establishment policy granted an unrequested role",
             Self::LiveCorrelationUnavailable => {
-                "live correlation is already in use or the session limit of 4096 is reached"
+                "the correlation is already in use or the session has reached its limit of 4096 live correlations"
             }
             Self::QueryResultEncodingFailed => "query result encoding failed",
-            Self::NoStandingPipeline => "no pipeline is standing — commit an epoch first",
+            Self::NoStandingPipeline => "no pipeline is standing — commit an edit first",
             Self::InputNotAccepted => {
                 "the source owner has recorded a pause and is not accepting input"
             }
             Self::ActivationFailed => {
-                "the committed epoch stands, but its pipeline could not be activated"
+                "the edit was committed, but its pipeline could not be activated"
             }
             Self::ArrivalRecorderStopped => {
-                "this daemon's arrival recorder stopped; nothing further is recorded"
+                "this pipeline's arrival recorder has stopped recording new arrivals"
             }
             Self::RevisionAdoptionFailed => {
                 "the pipeline stands, but it could not adopt the committed revision"
@@ -176,20 +264,66 @@ impl RejectionReason {
             Self::JournalFormatRejected => "the stored journal format is not supported",
             Self::ClosedByClient => "the client closed the page sequence before its end",
             Self::RecoveryFailed => {
-                "the retained stream could not be recovered after restart; Resume retries it"
+                "the stream could not be recovered after restart. Resume retries recovery for the retained stream"
             }
             Self::EndedBeforeAnswering => "the actor ended before it answered",
+            Self::BypassUnsupported => "the actor does not support bypass",
+            Self::SubscriptionFailed => "the engine can no longer provide this subscription",
+            Self::InputStopping => "the source owner is stopping and is not accepting input",
+            Self::InputRetired => "the source owner is retired and is not accepting input",
+            Self::HarnessTransportUnsupported => {
+                "the harness does not declare this session transport"
+            }
+            Self::HarnessConfigUnsupported => {
+                "the selected transport does not support this config key"
+            }
             Self::UnknownHarness => "unknown agent harness",
             Self::InvalidProgramPath => "agent program path is not an absolute normalized path",
             Self::ProgramNotExecutable => {
                 "agent program does not exist or is not an executable file"
             }
-            Self::AuthoringUnavailable => "Resume requires a committed authored plan",
-            Self::AuthoringRevisionMismatch => "Resume expected authoring revision is stale",
+            Self::InvalidAccountId => "invalid_account_id",
+            Self::InvalidAccountHome => "invalid_account_home",
+            Self::DuplicateAccount => "duplicate_account",
+            Self::AccountHomeUnavailable => "account_home_unavailable",
+            Self::AccountSessionPathConflict => "account_session_path_conflict",
+            Self::AccountPoolUnsupported => "account_pool_unsupported",
+            Self::AccountHomeSettingMissing => "account_home_setting_missing",
+            Self::EmptyAccountPool => "empty_account_pool",
+            Self::TerminalDeclarationRefused => "terminal declaration was refused",
+            Self::HarnessPathReadFailed => "could not read the login shell PATH",
+            Self::HarnessVersionUnsupported => {
+                "installed agent harness version is older than the minimum supported version"
+            }
             Self::AlreadyRunning => "a pipeline is already standing",
             Self::RuntimeOpenFailed => "the runtime could not be opened",
             Self::LifecyclePersistenceFailed => "the pipeline lifecycle could not be recorded",
             Self::DesiredRunningUnavailable => "the desired running state is unavailable",
+            Self::PipelineUnavailable => {
+                "the pipeline is unavailable. Its retained records are still readable"
+            }
+            Self::PipelineNotCreated => {
+                "the pipeline was not created and nothing was recorded. You can send the request again"
+            }
+            Self::CreationOutcomeUnknown => {
+                "the pipeline may have been created. Check for its site in pipeline.roots before sending the request again"
+            }
+            Self::QueryUnanswered => "the daemon did not return an answer for this query",
+            Self::ForeignPipeline => {
+                "the value belongs to another pipeline. Read it again in this pipeline's session"
+            }
+            Self::IdempotencyConflict => {
+                "this idempotency key already identifies a recorded arrival with different details"
+            }
+            Self::CommitFrameTooLarge => {
+                "this edit is too large for its commit to be read back in one value"
+            }
+            Self::ApprovalDenied => "approval was denied for this edit request",
+            Self::TargetMismatch => "the session's target does not support this command",
+            Self::UnknownQuestion => "the edit actor has no request that matches this question",
+            Self::IncompatibleConnection => {
+                "the wire's output type is incompatible with the destination inlet"
+            }
         }
     }
 
@@ -254,7 +388,7 @@ mod tests {
     const OUTSIDE: Partition = Partition::Declaration;
     const LIFECYCLE: Partition = Partition::Lifecycle;
 
-    const OUTSIDE_TABLE: [(RejectionReason, u32); 28] = [
+    const OUTSIDE_TABLE: [(RejectionReason, u32); 56] = [
         (RejectionReason::Malformed, 1),
         (RejectionReason::Unresolved, 2),
         (RejectionReason::MalformedPayload, 3),
@@ -280,17 +414,42 @@ mod tests {
         (RejectionReason::ClosedByClient, 29),
         (RejectionReason::RecoveryFailed, 30),
         (RejectionReason::EndedBeforeAnswering, 31),
+        (RejectionReason::BypassUnsupported, 32),
+        (RejectionReason::SubscriptionFailed, 33),
+        (RejectionReason::InputStopping, 34),
+        (RejectionReason::InputRetired, 35),
+        (RejectionReason::HarnessTransportUnsupported, 36),
+        (RejectionReason::HarnessConfigUnsupported, 37),
+        (RejectionReason::PipelineUnavailable, 38),
+        (RejectionReason::PipelineNotCreated, 39),
+        (RejectionReason::CreationOutcomeUnknown, 40),
+        (RejectionReason::QueryUnanswered, 41),
+        (RejectionReason::ForeignPipeline, 42),
+        (RejectionReason::IdempotencyConflict, 43),
+        (RejectionReason::CommitFrameTooLarge, 44),
+        (RejectionReason::ApprovalDenied, 46),
+        (RejectionReason::UnknownQuestion, 47),
+        (RejectionReason::TargetMismatch, 48),
+        (RejectionReason::IncompatibleConnection, 49),
         (RejectionReason::UnknownHarness, 6_401),
         (RejectionReason::InvalidProgramPath, 6_402),
         (RejectionReason::ProgramNotExecutable, 6_403),
+        (RejectionReason::InvalidAccountId, 6404),
+        (RejectionReason::InvalidAccountHome, 6405),
+        (RejectionReason::DuplicateAccount, 6406),
+        (RejectionReason::AccountHomeUnavailable, 6407),
+        (RejectionReason::AccountSessionPathConflict, 6408),
+        (RejectionReason::AccountPoolUnsupported, 6409),
+        (RejectionReason::AccountHomeSettingMissing, 6410),
+        (RejectionReason::EmptyAccountPool, 6411),
+        (RejectionReason::TerminalDeclarationRefused, 6412),
+        (RejectionReason::HarnessPathReadFailed, 6413),
+        (RejectionReason::HarnessVersionUnsupported, 6414),
     ];
     const LIFECYCLE_TABLE: [(RejectionReason, u32); 14] = [
         (RejectionReason::Malformed, 1),
         (RejectionReason::MalformedPayload, 1),
-        (RejectionReason::AuthoringUnavailable, 2),
-        (RejectionReason::AuthoringRevisionMismatch, 3),
         (RejectionReason::AlreadyRunning, 4),
-        (RejectionReason::NoStandingPipeline, 5),
         (RejectionReason::RuntimeOpenFailed, 7),
         (RejectionReason::LifecyclePersistenceFailed, 8),
         (RejectionReason::DesiredRunningUnavailable, 9),
@@ -299,6 +458,9 @@ mod tests {
         (RejectionReason::OutboundOnly, 12),
         (RejectionReason::RoleInsufficient, 13),
         (RejectionReason::LiveCorrelationUnavailable, 14),
+        (RejectionReason::QueryResultEncodingFailed, 15),
+        (RejectionReason::PipelineUnavailable, 16),
+        (RejectionReason::TargetMismatch, 17),
     ];
 
     fn expected(table: &[(RejectionReason, u32)], reason: RejectionReason) -> Option<u32> {
@@ -361,10 +523,10 @@ mod tests {
 
     #[test]
     fn a_number_outside_the_tables_does_not_resolve() {
-        for code in [0_u32, 12, 13, 14, 18, 32, u32::MAX] {
+        for code in [0_u32, 12, 13, 14, 18, 50, u32::MAX] {
             assert_eq!(RejectionReason::from_code(OUTSIDE, code), None, "{code}");
         }
-        for code in [0_u32, 15, 26, u32::MAX] {
+        for code in [0_u32, 3, 18, 26, u32::MAX] {
             assert_eq!(RejectionReason::from_code(LIFECYCLE, code), None, "{code}");
         }
         for code in RejectionReason::RETIRED_OUTSIDE_LIFECYCLE {
@@ -381,19 +543,19 @@ mod tests {
 
     #[test]
     fn a_rejection_carries_the_number_of_its_partition_and_its_builders() {
-        let rejected = RejectionReason::NoStandingPipeline
+        let rejected = RejectionReason::PipelineUnavailable
             .reject(LIFECYCLE, "none")
-            .hint("commit first")
+            .hint("reopen the pipeline")
             .at(Value::string("lifecycle"));
-        assert_eq!(rejected.code, 5);
+        assert_eq!(rejected.code, 16);
         assert_eq!(rejected.message, "none");
-        assert_eq!(rejected.hint.as_deref(), Some("commit first"));
+        assert_eq!(rejected.hint.as_deref(), Some("reopen the pipeline"));
         assert_eq!(rejected.at, Some(Value::string("lifecycle")));
         assert_eq!(
-            RejectionReason::NoStandingPipeline
+            RejectionReason::PipelineUnavailable
                 .reject(OUTSIDE, "none")
                 .code,
-            20
+            38
         );
     }
 }

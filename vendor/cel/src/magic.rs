@@ -274,6 +274,9 @@ impl_handler!(C1, C2, C3, C4, C5, C6, C7);
 impl_handler!(C1, C2, C3, C4, C5, C6, C7, C8);
 impl_handler!(C1, C2, C3, C4, C5, C6, C7, C8, C9);
 
+// Heavily inspired by https://users.rust-lang.org/t/common-data-type-for-functions-with-different-parameters-e-g-axum-route-handlers/90207/6
+// and https://play.rust-lang.org/?version=stable&mode=debug&edition=2021&gist=c6744c27c2358ec1d1196033a0ec11e4
+
 #[derive(Default)]
 pub struct FunctionRegistry {
     functions: BTreeMap<String, Function>,

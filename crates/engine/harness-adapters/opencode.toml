@@ -1,0 +1,76 @@
+name = "opencode"
+
+[detect]
+candidates = [
+  "~/.opencode/bin/opencode", "~/.local/bin/opencode", "/opt/homebrew/bin/opencode", "/usr/local/bin/opencode",
+]
+
+[version]
+args = ["--version"]
+minimum = "1.19.0"
+update = "opencode upgrade"
+
+[instructions]
+file = "AGENTS.md"
+
+[model]
+args = ["--model", "{model}"]
+transports = ["pty"]
+
+[skills]
+root = ".agents"
+
+[working_folder]
+transports = ["pipe"]
+
+[env]
+set = { OPENCODE_DISABLE_AUTOUPDATE = "1", OPENCODE_DISABLE_CLAUDE_CODE = "1", OPENCODE_PERMISSION = '{"bash":"ask","edit":"ask"}' }
+
+[sign_in]
+args = ["auth", "login"]
+
+[session.pipe]
+bridge = "acp"
+args = ["acp", "--port", "{port}"]
+resume_refused = [{ code = -32603, data = { service = "session" } }]
+
+[boundary]
+egress = ["opencode.ai", "models.opencode.ai", "registry.npmjs.org"]
+write = [
+  "~/.local/share/opencode", "~/.local/state/opencode", "~/.cache/opencode", "~/.config/opencode/.gitignore",
+  "~/.opencode/.gitignore",
+]
+loopback = "own_port"
+
+[session]
+default = "pty"
+
+[session.pty]
+bridge = "hooks"
+args = ["--session", "{session}"]
+paste_prefix = "\u001b[200~"
+paste_suffix = "\u001b[201~"
+submit = "\r"
+interrupt = "\u000f\u000f"
+ready = "title"
+event = "/type"
+files = { ".opencode/plugins/circular.js" = "circular.js", "opencode.json" = "opencode.json", "tui.json" = "tui.json" }
+
+[session.pty.new]
+bridge = "acp"
+resume = "load"
+
+[session.pty.events]
+"chat.message" = { kind = "prompt_submitted", callback = true, session = "/input/sessionID", prompt = "/prompt", message = "/output/message/id" }
+"tool.execute.before" = { kind = "progress", callback = true, session = "/input/sessionID", tool = "/input/tool", item = "/input/callID", phase = "start" }
+"tool.execute.after" = { kind = "progress", callback = true, session = "/input/sessionID", tool = "/input/tool", item = "/input/callID", phase = "end" }
+"session.idle" = { kind = "turn_stopped", session = "/properties/sessionID", answer = "/answer", message = "/parent", status = "/errorName", statuses = { MessageAbortedError = "interrupted" } }
+"session.error" = { kind = "turn_stopped", session = "/properties/sessionID", status = "/properties/error/name", statuses = { MessageAbortedError = "interrupted" }, fallback = "failed" }
+"permission.asked" = { kind = "permission", session = "/properties/sessionID", request = "/properties/id", tool = "/properties/permission", summary = "/properties/patterns/0" }
+"permission.replied" = { kind = "withdraw", session = "/properties/sessionID", request = "/properties/requestID" }
+
+[session.pty.permissions]
+tools = { bash = "command", edit = "file_change" }
+allow = '{"response":"once"}'
+deny = '{"response":"reject"}'
+pass = '{}'

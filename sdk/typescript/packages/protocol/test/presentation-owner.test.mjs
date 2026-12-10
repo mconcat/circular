@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { declarationPayloadValue, declarationCommandFromValue } from '../src/declaration.js';
 
 test('presentation owners round trip both existing address kinds and refuse the old array', () => {
-  for (const [context, arm, tag] of [['mutation','absolute',1n], ['mutation','epochLocal',2n], ['snapshot','relative',3n]]) {
+  for (const [context, arm, tag] of [['mutation','absolute',1n], ['snapshot','relative',3n]]) {
     for (const kind of ['actor','annotation']) {
       const value={scope:[],local:'same'};
       const command={kind:'SetPresentation',owner:{[kind]:{arm,value}},presentation:{collapsed:false,fixed:{x:40n,y:20n},size:{w:240n,h:120n}}};

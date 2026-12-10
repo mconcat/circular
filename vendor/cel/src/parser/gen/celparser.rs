@@ -1,3 +1,4 @@
+// Generated from CEL.g4 by ANTLR 4.13.2
 #![allow(dead_code)]
 #![allow(non_snake_case)]
 #![allow(non_upper_case_globals)]
@@ -424,6 +425,7 @@ where
         }
     }
 }
+//------------------- start ----------------
 pub type StartContextAll<'input> = StartContext<'input>;
 
 pub type StartContext<'input> = BaseParserRuleContext<'input, StartContextExt<'input>>;
@@ -461,6 +463,7 @@ impl<'input> CustomRuleContext<'input> for StartContextExt<'input> {
     fn get_rule_index(&self) -> usize {
         RULE_start
     }
+    //fn type_rule_index() -> usize where Self: Sized { RULE_start }
 }
 antlr4rust::tid! {StartContextExt<'a>}
 
@@ -513,8 +516,10 @@ where
         recog.base.enter_rule(_localctx.clone(), 0, RULE_start);
         let mut _localctx: Rc<StartContextAll> = _localctx;
         let result: Result<(), ANTLRError> = (|| {
+            //recog.base.enter_outer_alt(_localctx.clone(), 1)?;
             recog.base.enter_outer_alt(None, 1)?;
             {
+                /*InvokeRule expr*/
                 recog.base.set_state(34);
                 let tmp = recog.expr()?;
                 cast_mut::<_, StartContext>(&mut _localctx).e = Some(tmp.clone());
@@ -528,6 +533,7 @@ where
             Ok(_) => {}
             Err(e @ ANTLRError::FallThrough(_)) => return Err(e),
             Err(ref re) => {
+                //_localctx.exception = re;
                 recog.err_handler.report_error(&mut recog.base, re);
                 recog.err_handler.recover(&mut recog.base, re)?;
             }
@@ -537,6 +543,7 @@ where
         Ok(_localctx)
     }
 }
+//------------------- expr ----------------
 pub type ExprContextAll<'input> = ExprContext<'input>;
 
 pub type ExprContext<'input> = BaseParserRuleContext<'input, ExprContextExt<'input>>;
@@ -577,6 +584,7 @@ impl<'input> CustomRuleContext<'input> for ExprContextExt<'input> {
     fn get_rule_index(&self) -> usize {
         RULE_expr
     }
+    //fn type_rule_index() -> usize where Self: Sized { RULE_expr }
 }
 antlr4rust::tid! {ExprContextExt<'a>}
 
@@ -653,8 +661,10 @@ where
         let mut _localctx: Rc<ExprContextAll> = _localctx;
         let mut _la: i32 = -1;
         let result: Result<(), ANTLRError> = (|| {
+            //recog.base.enter_outer_alt(_localctx.clone(), 1)?;
             recog.base.enter_outer_alt(None, 1)?;
             {
+                /*InvokeRule conditionalOr*/
                 recog.base.set_state(37);
                 let tmp = recog.conditionalOr()?;
                 cast_mut::<_, ExprContext>(&mut _localctx).e = Some(tmp.clone());
@@ -670,6 +680,7 @@ where
                             .match_token(CEL_QUESTIONMARK, &mut recog.err_handler)?;
                         cast_mut::<_, ExprContext>(&mut _localctx).op = Some(tmp.clone());
 
+                        /*InvokeRule conditionalOr*/
                         recog.base.set_state(39);
                         let tmp = recog.conditionalOr()?;
                         cast_mut::<_, ExprContext>(&mut _localctx).e1 = Some(tmp.clone());
@@ -677,6 +688,7 @@ where
                         recog.base.set_state(40);
                         recog.base.match_token(CEL_COLON, &mut recog.err_handler)?;
 
+                        /*InvokeRule expr*/
                         recog.base.set_state(41);
                         let tmp = recog.expr()?;
                         cast_mut::<_, ExprContext>(&mut _localctx).e2 = Some(tmp.clone());
@@ -689,6 +701,7 @@ where
             Ok(_) => {}
             Err(e @ ANTLRError::FallThrough(_)) => return Err(e),
             Err(ref re) => {
+                //_localctx.exception = re;
                 recog.err_handler.report_error(&mut recog.base, re);
                 recog.err_handler.recover(&mut recog.base, re)?;
             }
@@ -698,6 +711,7 @@ where
         Ok(_localctx)
     }
 }
+//------------------- conditionalOr ----------------
 pub type ConditionalOrContextAll<'input> = ConditionalOrContext<'input>;
 
 pub type ConditionalOrContext<'input> =
@@ -740,6 +754,7 @@ impl<'input> CustomRuleContext<'input> for ConditionalOrContextExt<'input> {
     fn get_rule_index(&self) -> usize {
         RULE_conditionalOr
     }
+    //fn type_rule_index() -> usize where Self: Sized { RULE_conditionalOr }
 }
 antlr4rust::tid! {ConditionalOrContextExt<'a>}
 
@@ -813,8 +828,10 @@ where
         let mut _localctx: Rc<ConditionalOrContextAll> = _localctx;
         let mut _la: i32 = -1;
         let result: Result<(), ANTLRError> = (|| {
+            //recog.base.enter_outer_alt(_localctx.clone(), 1)?;
             recog.base.enter_outer_alt(None, 1)?;
             {
+                /*InvokeRule conditionalAnd*/
                 recog.base.set_state(45);
                 let tmp = recog.conditionalAnd()?;
                 cast_mut::<_, ConditionalOrContext>(&mut _localctx).e = Some(tmp.clone());
@@ -840,6 +857,7 @@ where
                                 .ops
                                 .push(temp);
 
+                            /*InvokeRule conditionalAnd*/
                             recog.base.set_state(47);
                             let tmp = recog.conditionalAnd()?;
                             cast_mut::<_, ConditionalOrContext>(&mut _localctx).conditionalAnd =
@@ -865,6 +883,7 @@ where
             Ok(_) => {}
             Err(e @ ANTLRError::FallThrough(_)) => return Err(e),
             Err(ref re) => {
+                //_localctx.exception = re;
                 recog.err_handler.report_error(&mut recog.base, re);
                 recog.err_handler.recover(&mut recog.base, re)?;
             }
@@ -874,6 +893,7 @@ where
         Ok(_localctx)
     }
 }
+//------------------- conditionalAnd ----------------
 pub type ConditionalAndContextAll<'input> = ConditionalAndContext<'input>;
 
 pub type ConditionalAndContext<'input> =
@@ -916,6 +936,7 @@ impl<'input> CustomRuleContext<'input> for ConditionalAndContextExt<'input> {
     fn get_rule_index(&self) -> usize {
         RULE_conditionalAnd
     }
+    //fn type_rule_index() -> usize where Self: Sized { RULE_conditionalAnd }
 }
 antlr4rust::tid! {ConditionalAndContextExt<'a>}
 
@@ -989,8 +1010,10 @@ where
         let mut _localctx: Rc<ConditionalAndContextAll> = _localctx;
         let mut _la: i32 = -1;
         let result: Result<(), ANTLRError> = (|| {
+            //recog.base.enter_outer_alt(_localctx.clone(), 1)?;
             recog.base.enter_outer_alt(None, 1)?;
             {
+                /*InvokeRule relation*/
                 recog.base.set_state(53);
                 let tmp = recog.relation_rec(0)?;
                 cast_mut::<_, ConditionalAndContext>(&mut _localctx).e = Some(tmp.clone());
@@ -1016,6 +1039,7 @@ where
                                 .ops
                                 .push(temp);
 
+                            /*InvokeRule relation*/
                             recog.base.set_state(55);
                             let tmp = recog.relation_rec(0)?;
                             cast_mut::<_, ConditionalAndContext>(&mut _localctx).relation =
@@ -1041,6 +1065,7 @@ where
             Ok(_) => {}
             Err(e @ ANTLRError::FallThrough(_)) => return Err(e),
             Err(ref re) => {
+                //_localctx.exception = re;
                 recog.err_handler.report_error(&mut recog.base, re);
                 recog.err_handler.recover(&mut recog.base, re)?;
             }
@@ -1050,6 +1075,7 @@ where
         Ok(_localctx)
     }
 }
+//------------------- relation ----------------
 pub type RelationContextAll<'input> = RelationContext<'input>;
 
 pub type RelationContext<'input> = BaseParserRuleContext<'input, RelationContextExt<'input>>;
@@ -1087,6 +1113,7 @@ impl<'input> CustomRuleContext<'input> for RelationContextExt<'input> {
     fn get_rule_index(&self) -> usize {
         RULE_relation
     }
+    //fn type_rule_index() -> usize where Self: Sized { RULE_relation }
 }
 antlr4rust::tid! {RelationContextExt<'a>}
 
@@ -1210,9 +1237,11 @@ where
         let mut _la: i32 = -1;
         let result: Result<(), ANTLRError> = (|| {
             let mut _alt: i32;
+            //recog.base.enter_outer_alt(_localctx.clone(), 1)?;
             recog.base.enter_outer_alt(None, 1)?;
             {
                 {
+                    /*InvokeRule calc*/
                     recog.base.set_state(62);
                     recog.calc_rec(0)?;
                 }
@@ -1227,6 +1256,7 @@ where
                         _prevctx = _localctx.clone();
                         {
                             {
+                                /*recRuleAltStartAction*/
                                 let mut tmp =
                                     RelationContextExt::new(_parentctx.clone(), _parentState);
                                 recog.push_new_recursion_context(
@@ -1262,6 +1292,7 @@ where
                                     recog.err_handler.report_match(&mut recog.base);
                                     recog.base.consume(&mut recog.err_handler);
                                 }
+                                /*InvokeRule relation*/
                                 recog.base.set_state(66);
                                 recog.relation_rec(2)?;
                             }
@@ -1278,6 +1309,7 @@ where
             Ok(_) => {}
             Err(e @ ANTLRError::FallThrough(_)) => return Err(e),
             Err(ref re) => {
+                //_localctx.exception = re;
                 recog.err_handler.report_error(&mut recog.base, re);
                 recog.err_handler.recover(&mut recog.base, re)?;
             }
@@ -1287,6 +1319,7 @@ where
         Ok(_localctx)
     }
 }
+//------------------- calc ----------------
 pub type CalcContextAll<'input> = CalcContext<'input>;
 
 pub type CalcContext<'input> = BaseParserRuleContext<'input, CalcContextExt<'input>>;
@@ -1324,6 +1357,7 @@ impl<'input> CustomRuleContext<'input> for CalcContextExt<'input> {
     fn get_rule_index(&self) -> usize {
         RULE_calc
     }
+    //fn type_rule_index() -> usize where Self: Sized { RULE_calc }
 }
 antlr4rust::tid! {CalcContextExt<'a>}
 
@@ -1431,9 +1465,11 @@ where
         let mut _la: i32 = -1;
         let result: Result<(), ANTLRError> = (|| {
             let mut _alt: i32;
+            //recog.base.enter_outer_alt(_localctx.clone(), 1)?;
             recog.base.enter_outer_alt(None, 1)?;
             {
                 {
+                    /*InvokeRule unary*/
                     recog.base.set_state(73);
                     recog.unary()?;
                 }
@@ -1452,6 +1488,7 @@ where
                             match recog.interpreter.adaptive_predict(4, &mut recog.base)? {
                                 1 => {
                                     {
+                                        /*recRuleAltStartAction*/
                                         let mut tmp =
                                             CalcContextExt::new(_parentctx.clone(), _parentState);
                                         recog.push_new_recursion_context(
@@ -1492,12 +1529,14 @@ where
                                             recog.err_handler.report_match(&mut recog.base);
                                             recog.base.consume(&mut recog.err_handler);
                                         }
+                                        /*InvokeRule calc*/
                                         recog.base.set_state(77);
                                         recog.calc_rec(3)?;
                                     }
                                 }
                                 2 => {
                                     {
+                                        /*recRuleAltStartAction*/
                                         let mut tmp =
                                             CalcContextExt::new(_parentctx.clone(), _parentState);
                                         recog.push_new_recursion_context(
@@ -1535,6 +1574,7 @@ where
                                             recog.err_handler.report_match(&mut recog.base);
                                             recog.base.consume(&mut recog.err_handler);
                                         }
+                                        /*InvokeRule calc*/
                                         recog.base.set_state(80);
                                         recog.calc_rec(2)?;
                                     }
@@ -1555,6 +1595,7 @@ where
             Ok(_) => {}
             Err(e @ ANTLRError::FallThrough(_)) => return Err(e),
             Err(ref re) => {
+                //_localctx.exception = re;
                 recog.err_handler.report_error(&mut recog.base, re);
                 recog.err_handler.recover(&mut recog.base, re)?;
             }
@@ -1564,6 +1605,7 @@ where
         Ok(_localctx)
     }
 }
+//------------------- unary ----------------
 #[derive(Debug)]
 pub enum UnaryContextAll<'input> {
     LogicalNotContext(LogicalNotContext<'input>),
@@ -1622,6 +1664,7 @@ impl<'input> CustomRuleContext<'input> for UnaryContextExt<'input> {
     fn get_rule_index(&self) -> usize {
         RULE_unary
     }
+    //fn type_rule_index() -> usize where Self: Sized { RULE_unary }
 }
 antlr4rust::tid! {UnaryContextExt<'a>}
 
@@ -1711,6 +1754,7 @@ impl<'input> CustomRuleContext<'input> for LogicalNotContextExt<'input> {
     fn get_rule_index(&self) -> usize {
         RULE_unary
     }
+    //fn type_rule_index() -> usize where Self: Sized { RULE_unary }
 }
 
 impl<'input> Borrow<UnaryContextExt<'input>> for LogicalNotContext<'input> {
@@ -1789,6 +1833,7 @@ impl<'input> CustomRuleContext<'input> for MemberExprContextExt<'input> {
     fn get_rule_index(&self) -> usize {
         RULE_unary
     }
+    //fn type_rule_index() -> usize where Self: Sized { RULE_unary }
 }
 
 impl<'input> Borrow<UnaryContextExt<'input>> for MemberExprContext<'input> {
@@ -1882,6 +1927,7 @@ impl<'input> CustomRuleContext<'input> for NegateContextExt<'input> {
     fn get_rule_index(&self) -> usize {
         RULE_unary
     }
+    //fn type_rule_index() -> usize where Self: Sized { RULE_unary }
 }
 
 impl<'input> Borrow<UnaryContextExt<'input>> for NegateContext<'input> {
@@ -1934,6 +1980,7 @@ where
                     recog.base.enter_outer_alt(Some(tmp.clone()), 1)?;
                     _localctx = tmp;
                     {
+                        /*InvokeRule member*/
                         recog.base.set_state(86);
                         recog.member_rec(0)?;
                     }
@@ -1984,6 +2031,7 @@ where
                                 break;
                             }
                         }
+                        /*InvokeRule member*/
                         recog.base.set_state(92);
                         recog.member_rec(0)?;
                     }
@@ -2038,6 +2086,7 @@ where
                                 break;
                             }
                         }
+                        /*InvokeRule member*/
                         recog.base.set_state(98);
                         recog.member_rec(0)?;
                     }
@@ -2051,6 +2100,7 @@ where
             Ok(_) => {}
             Err(e @ ANTLRError::FallThrough(_)) => return Err(e),
             Err(ref re) => {
+                //_localctx.exception = re;
                 recog.err_handler.report_error(&mut recog.base, re);
                 recog.err_handler.recover(&mut recog.base, re)?;
             }
@@ -2060,6 +2110,7 @@ where
         Ok(_localctx)
     }
 }
+//------------------- member ----------------
 #[derive(Debug)]
 pub enum MemberContextAll<'input> {
     MemberCallContext(MemberCallContext<'input>),
@@ -2120,6 +2171,7 @@ impl<'input> CustomRuleContext<'input> for MemberContextExt<'input> {
     fn get_rule_index(&self) -> usize {
         RULE_member
     }
+    //fn type_rule_index() -> usize where Self: Sized { RULE_member }
 }
 antlr4rust::tid! {MemberContextExt<'a>}
 
@@ -2234,6 +2286,7 @@ impl<'input> CustomRuleContext<'input> for MemberCallContextExt<'input> {
     fn get_rule_index(&self) -> usize {
         RULE_member
     }
+    //fn type_rule_index() -> usize where Self: Sized { RULE_member }
 }
 
 impl<'input> Borrow<MemberContextExt<'input>> for MemberCallContext<'input> {
@@ -2339,6 +2392,7 @@ impl<'input> CustomRuleContext<'input> for SelectContextExt<'input> {
     fn get_rule_index(&self) -> usize {
         RULE_member
     }
+    //fn type_rule_index() -> usize where Self: Sized { RULE_member }
 }
 
 impl<'input> Borrow<MemberContextExt<'input>> for SelectContext<'input> {
@@ -2418,6 +2472,7 @@ impl<'input> CustomRuleContext<'input> for PrimaryExprContextExt<'input> {
     fn get_rule_index(&self) -> usize {
         RULE_member
     }
+    //fn type_rule_index() -> usize where Self: Sized { RULE_member }
 }
 
 impl<'input> Borrow<MemberContextExt<'input>> for PrimaryExprContext<'input> {
@@ -2527,6 +2582,7 @@ impl<'input> CustomRuleContext<'input> for IndexContextExt<'input> {
     fn get_rule_index(&self) -> usize {
         RULE_member
     }
+    //fn type_rule_index() -> usize where Self: Sized { RULE_member }
 }
 
 impl<'input> Borrow<MemberContextExt<'input>> for IndexContext<'input> {
@@ -2581,6 +2637,7 @@ where
         let mut _la: i32 = -1;
         let result: Result<(), ANTLRError> = (|| {
             let mut _alt: i32;
+            //recog.base.enter_outer_alt(_localctx.clone(), 1)?;
             recog.base.enter_outer_alt(None, 1)?;
             {
                 {
@@ -2589,6 +2646,7 @@ where
                     _localctx = tmp;
                     _prevctx = _localctx.clone();
 
+                    /*InvokeRule primary*/
                     recog.base.set_state(102);
                     recog.primary()?;
                 }
@@ -2607,6 +2665,7 @@ where
                             match recog.interpreter.adaptive_predict(12, &mut recog.base)? {
                                 1 => {
                                     {
+                                        /*recRuleLabeledAltStartAction*/
                                         let mut tmp =
                                             SelectContextExt::new(&**MemberContextExt::new(
                                                 _parentctx.clone(),
@@ -2661,6 +2720,7 @@ where
                                             }
                                         }
 
+                                        /*InvokeRule escapeIdent*/
                                         recog.base.set_state(109);
                                         let tmp = recog.escapeIdent()?;
                                         if let MemberContextAll::SelectContext(ctx) =
@@ -2674,6 +2734,7 @@ where
                                 }
                                 2 => {
                                     {
+                                        /*recRuleLabeledAltStartAction*/
                                         let mut tmp =
                                             MemberCallContextExt::new(&**MemberContextExt::new(
                                                 _parentctx.clone(),
@@ -2739,6 +2800,7 @@ where
                                             && ((1usize << (_la - 10)) & 132580181) != 0
                                         {
                                             {
+                                                /*InvokeRule exprList*/
                                                 recog.base.set_state(114);
                                                 let tmp = recog.exprList()?;
                                                 if let MemberContextAll::MemberCallContext(ctx) =
@@ -2759,6 +2821,7 @@ where
                                 }
                                 3 => {
                                     {
+                                        /*recRuleLabeledAltStartAction*/
                                         let mut tmp =
                                             IndexContextExt::new(&**MemberContextExt::new(
                                                 _parentctx.clone(),
@@ -2813,6 +2876,7 @@ where
                                             }
                                         }
 
+                                        /*InvokeRule expr*/
                                         recog.base.set_state(123);
                                         let tmp = recog.expr()?;
                                         if let MemberContextAll::IndexContext(ctx) =
@@ -2845,6 +2909,7 @@ where
             Ok(_) => {}
             Err(e @ ANTLRError::FallThrough(_)) => return Err(e),
             Err(ref re) => {
+                //_localctx.exception = re;
                 recog.err_handler.report_error(&mut recog.base, re);
                 recog.err_handler.recover(&mut recog.base, re)?;
             }
@@ -2854,6 +2919,7 @@ where
         Ok(_localctx)
     }
 }
+//------------------- primary ----------------
 #[derive(Debug)]
 pub enum PrimaryContextAll<'input> {
     CreateListContext(CreateListContext<'input>),
@@ -2920,6 +2986,7 @@ impl<'input> CustomRuleContext<'input> for PrimaryContextExt<'input> {
     fn get_rule_index(&self) -> usize {
         RULE_primary
     }
+    //fn type_rule_index() -> usize where Self: Sized { RULE_primary }
 }
 antlr4rust::tid! {PrimaryContextExt<'a>}
 
@@ -3018,6 +3085,7 @@ impl<'input> CustomRuleContext<'input> for CreateListContextExt<'input> {
     fn get_rule_index(&self) -> usize {
         RULE_primary
     }
+    //fn type_rule_index() -> usize where Self: Sized { RULE_primary }
 }
 
 impl<'input> Borrow<PrimaryContextExt<'input>> for CreateListContext<'input> {
@@ -3108,6 +3176,7 @@ impl<'input> CustomRuleContext<'input> for IdentContextExt<'input> {
     fn get_rule_index(&self) -> usize {
         RULE_primary
     }
+    //fn type_rule_index() -> usize where Self: Sized { RULE_primary }
 }
 
 impl<'input> Borrow<PrimaryContextExt<'input>> for IdentContext<'input> {
@@ -3213,6 +3282,7 @@ impl<'input> CustomRuleContext<'input> for CreateStructContextExt<'input> {
     fn get_rule_index(&self) -> usize {
         RULE_primary
     }
+    //fn type_rule_index() -> usize where Self: Sized { RULE_primary }
 }
 
 impl<'input> Borrow<PrimaryContextExt<'input>> for CreateStructContext<'input> {
@@ -3292,6 +3362,7 @@ impl<'input> CustomRuleContext<'input> for ConstantLiteralContextExt<'input> {
     fn get_rule_index(&self) -> usize {
         RULE_primary
     }
+    //fn type_rule_index() -> usize where Self: Sized { RULE_primary }
 }
 
 impl<'input> Borrow<PrimaryContextExt<'input>> for ConstantLiteralContext<'input> {
@@ -3385,6 +3456,7 @@ impl<'input> CustomRuleContext<'input> for NestedContextExt<'input> {
     fn get_rule_index(&self) -> usize {
         RULE_primary
     }
+    //fn type_rule_index() -> usize where Self: Sized { RULE_primary }
 }
 
 impl<'input> Borrow<PrimaryContextExt<'input>> for NestedContext<'input> {
@@ -3524,6 +3596,7 @@ impl<'input> CustomRuleContext<'input> for CreateMessageContextExt<'input> {
     fn get_rule_index(&self) -> usize {
         RULE_primary
     }
+    //fn type_rule_index() -> usize where Self: Sized { RULE_primary }
 }
 
 impl<'input> Borrow<PrimaryContextExt<'input>> for CreateMessageContext<'input> {
@@ -3643,6 +3716,7 @@ impl<'input> CustomRuleContext<'input> for GlobalCallContextExt<'input> {
     fn get_rule_index(&self) -> usize {
         RULE_primary
     }
+    //fn type_rule_index() -> usize where Self: Sized { RULE_primary }
 }
 
 impl<'input> Borrow<PrimaryContextExt<'input>> for GlobalCallContext<'input> {
@@ -3780,6 +3854,7 @@ where
                                 && ((1usize << (_la - 10)) & 132580181) != 0
                             {
                                 {
+                                    /*InvokeRule exprList*/
                                     recog.base.set_state(140);
                                     let tmp = recog.exprList()?;
                                     if let PrimaryContextAll::GlobalCallContext(ctx) =
@@ -3805,6 +3880,7 @@ where
                         recog.base.set_state(144);
                         recog.base.match_token(CEL_LPAREN, &mut recog.err_handler)?;
 
+                        /*InvokeRule expr*/
                         recog.base.set_state(145);
                         let tmp = recog.expr()?;
                         if let PrimaryContextAll::NestedContext(ctx) =
@@ -3841,6 +3917,7 @@ where
                         _la = recog.base.input.la(1);
                         if ((_la - 10) & !0x3f) == 0 && ((1usize << (_la - 10)) & 132581205) != 0 {
                             {
+                                /*InvokeRule listInit*/
                                 recog.base.set_state(149);
                                 let tmp = recog.listInit()?;
                                 if let PrimaryContextAll::CreateListContext(ctx) =
@@ -3889,6 +3966,7 @@ where
                         _la = recog.base.input.la(1);
                         if ((_la - 10) & !0x3f) == 0 && ((1usize << (_la - 10)) & 132581205) != 0 {
                             {
+                                /*InvokeRule mapInitializerList*/
                                 recog.base.set_state(157);
                                 let tmp = recog.mapInitializerList()?;
                                 if let PrimaryContextAll::CreateStructContext(ctx) =
@@ -4042,6 +4120,7 @@ where
                         _la = recog.base.input.la(1);
                         if ((_la - 20) & !0x3f) == 0 && ((1usize << (_la - 20)) & 196609) != 0 {
                             {
+                                /*InvokeRule field_initializer_list*/
                                 recog.base.set_state(176);
                                 let tmp = recog.field_initializer_list()?;
                                 if let PrimaryContextAll::CreateMessageContext(ctx) =
@@ -4073,6 +4152,7 @@ where
                     recog.base.enter_outer_alt(Some(tmp.clone()), 7)?;
                     _localctx = tmp;
                     {
+                        /*InvokeRule literal*/
                         recog.base.set_state(183);
                         recog.literal()?;
                     }
@@ -4086,6 +4166,7 @@ where
             Ok(_) => {}
             Err(e @ ANTLRError::FallThrough(_)) => return Err(e),
             Err(ref re) => {
+                //_localctx.exception = re;
                 recog.err_handler.report_error(&mut recog.base, re);
                 recog.err_handler.recover(&mut recog.base, re)?;
             }
@@ -4095,6 +4176,7 @@ where
         Ok(_localctx)
     }
 }
+//------------------- exprList ----------------
 pub type ExprListContextAll<'input> = ExprListContext<'input>;
 
 pub type ExprListContext<'input> = BaseParserRuleContext<'input, ExprListContextExt<'input>>;
@@ -4133,6 +4215,7 @@ impl<'input> CustomRuleContext<'input> for ExprListContextExt<'input> {
     fn get_rule_index(&self) -> usize {
         RULE_exprList
     }
+    //fn type_rule_index() -> usize where Self: Sized { RULE_exprList }
 }
 antlr4rust::tid! {ExprListContextExt<'a>}
 
@@ -4200,8 +4283,10 @@ where
         let mut _localctx: Rc<ExprListContextAll> = _localctx;
         let mut _la: i32 = -1;
         let result: Result<(), ANTLRError> = (|| {
+            //recog.base.enter_outer_alt(_localctx.clone(), 1)?;
             recog.base.enter_outer_alt(None, 1)?;
             {
+                /*InvokeRule expr*/
                 recog.base.set_state(186);
                 let tmp = recog.expr()?;
                 cast_mut::<_, ExprListContext>(&mut _localctx).expr = Some(tmp.clone());
@@ -4221,6 +4306,7 @@ where
                             recog.base.set_state(187);
                             recog.base.match_token(CEL_COMMA, &mut recog.err_handler)?;
 
+                            /*InvokeRule expr*/
                             recog.base.set_state(188);
                             let tmp = recog.expr()?;
                             cast_mut::<_, ExprListContext>(&mut _localctx).expr = Some(tmp.clone());
@@ -4243,6 +4329,7 @@ where
             Ok(_) => {}
             Err(e @ ANTLRError::FallThrough(_)) => return Err(e),
             Err(ref re) => {
+                //_localctx.exception = re;
                 recog.err_handler.report_error(&mut recog.base, re);
                 recog.err_handler.recover(&mut recog.base, re)?;
             }
@@ -4252,6 +4339,7 @@ where
         Ok(_localctx)
     }
 }
+//------------------- listInit ----------------
 pub type ListInitContextAll<'input> = ListInitContext<'input>;
 
 pub type ListInitContext<'input> = BaseParserRuleContext<'input, ListInitContextExt<'input>>;
@@ -4290,6 +4378,7 @@ impl<'input> CustomRuleContext<'input> for ListInitContextExt<'input> {
     fn get_rule_index(&self) -> usize {
         RULE_listInit
     }
+    //fn type_rule_index() -> usize where Self: Sized { RULE_listInit }
 }
 antlr4rust::tid! {ListInitContextExt<'a>}
 
@@ -4357,8 +4446,10 @@ where
         let mut _localctx: Rc<ListInitContextAll> = _localctx;
         let result: Result<(), ANTLRError> = (|| {
             let mut _alt: i32;
+            //recog.base.enter_outer_alt(_localctx.clone(), 1)?;
             recog.base.enter_outer_alt(None, 1)?;
             {
+                /*InvokeRule optExpr*/
                 recog.base.set_state(194);
                 let tmp = recog.optExpr()?;
                 cast_mut::<_, ListInitContext>(&mut _localctx).optExpr = Some(tmp.clone());
@@ -4381,6 +4472,7 @@ where
                                 recog.base.set_state(195);
                                 recog.base.match_token(CEL_COMMA, &mut recog.err_handler)?;
 
+                                /*InvokeRule optExpr*/
                                 recog.base.set_state(196);
                                 let tmp = recog.optExpr()?;
                                 cast_mut::<_, ListInitContext>(&mut _localctx).optExpr =
@@ -4407,6 +4499,7 @@ where
             Ok(_) => {}
             Err(e @ ANTLRError::FallThrough(_)) => return Err(e),
             Err(ref re) => {
+                //_localctx.exception = re;
                 recog.err_handler.report_error(&mut recog.base, re);
                 recog.err_handler.recover(&mut recog.base, re)?;
             }
@@ -4416,6 +4509,7 @@ where
         Ok(_localctx)
     }
 }
+//------------------- field_initializer_list ----------------
 pub type Field_initializer_listContextAll<'input> = Field_initializer_listContext<'input>;
 
 pub type Field_initializer_listContext<'input> =
@@ -4461,6 +4555,7 @@ impl<'input> CustomRuleContext<'input> for Field_initializer_listContextExt<'inp
     fn get_rule_index(&self) -> usize {
         RULE_field_initializer_list
     }
+    //fn type_rule_index() -> usize where Self: Sized { RULE_field_initializer_list }
 }
 antlr4rust::tid! {Field_initializer_listContextExt<'a>}
 
@@ -4564,8 +4659,10 @@ where
         let mut _localctx: Rc<Field_initializer_listContextAll> = _localctx;
         let result: Result<(), ANTLRError> = (|| {
             let mut _alt: i32;
+            //recog.base.enter_outer_alt(_localctx.clone(), 1)?;
             recog.base.enter_outer_alt(None, 1)?;
             {
+                /*InvokeRule optField*/
                 recog.base.set_state(202);
                 let tmp = recog.optField()?;
                 cast_mut::<_, Field_initializer_listContext>(&mut _localctx).optField =
@@ -4592,6 +4689,7 @@ where
                     .cols
                     .push(temp);
 
+                /*InvokeRule expr*/
                 recog.base.set_state(204);
                 let tmp = recog.expr()?;
                 cast_mut::<_, Field_initializer_listContext>(&mut _localctx).expr =
@@ -4615,6 +4713,7 @@ where
                                 recog.base.set_state(205);
                                 recog.base.match_token(CEL_COMMA, &mut recog.err_handler)?;
 
+                                /*InvokeRule optField*/
                                 recog.base.set_state(206);
                                 let tmp = recog.optField()?;
                                 cast_mut::<_, Field_initializer_listContext>(&mut _localctx)
@@ -4644,6 +4743,7 @@ where
                                     .cols
                                     .push(temp);
 
+                                /*InvokeRule expr*/
                                 recog.base.set_state(208);
                                 let tmp = recog.expr()?;
                                 cast_mut::<_, Field_initializer_listContext>(&mut _localctx).expr =
@@ -4671,6 +4771,7 @@ where
             Ok(_) => {}
             Err(e @ ANTLRError::FallThrough(_)) => return Err(e),
             Err(ref re) => {
+                //_localctx.exception = re;
                 recog.err_handler.report_error(&mut recog.base, re);
                 recog.err_handler.recover(&mut recog.base, re)?;
             }
@@ -4680,6 +4781,7 @@ where
         Ok(_localctx)
     }
 }
+//------------------- optField ----------------
 pub type OptFieldContextAll<'input> = OptFieldContext<'input>;
 
 pub type OptFieldContext<'input> = BaseParserRuleContext<'input, OptFieldContextExt<'input>>;
@@ -4717,6 +4819,7 @@ impl<'input> CustomRuleContext<'input> for OptFieldContextExt<'input> {
     fn get_rule_index(&self) -> usize {
         RULE_optField
     }
+    //fn type_rule_index() -> usize where Self: Sized { RULE_optField }
 }
 antlr4rust::tid! {OptFieldContextExt<'a>}
 
@@ -4770,6 +4873,7 @@ where
         let mut _localctx: Rc<OptFieldContextAll> = _localctx;
         let mut _la: i32 = -1;
         let result: Result<(), ANTLRError> = (|| {
+            //recog.base.enter_outer_alt(_localctx.clone(), 1)?;
             recog.base.enter_outer_alt(None, 1)?;
             {
                 recog.base.set_state(216);
@@ -4785,6 +4889,7 @@ where
                     }
                 }
 
+                /*InvokeRule escapeIdent*/
                 recog.base.set_state(218);
                 recog.escapeIdent()?;
             }
@@ -4794,6 +4899,7 @@ where
             Ok(_) => {}
             Err(e @ ANTLRError::FallThrough(_)) => return Err(e),
             Err(ref re) => {
+                //_localctx.exception = re;
                 recog.err_handler.report_error(&mut recog.base, re);
                 recog.err_handler.recover(&mut recog.base, re)?;
             }
@@ -4803,6 +4909,7 @@ where
         Ok(_localctx)
     }
 }
+//------------------- mapInitializerList ----------------
 pub type MapInitializerListContextAll<'input> = MapInitializerListContext<'input>;
 
 pub type MapInitializerListContext<'input> =
@@ -4846,6 +4953,7 @@ impl<'input> CustomRuleContext<'input> for MapInitializerListContextExt<'input> 
     fn get_rule_index(&self) -> usize {
         RULE_mapInitializerList
     }
+    //fn type_rule_index() -> usize where Self: Sized { RULE_mapInitializerList }
 }
 antlr4rust::tid! {MapInitializerListContextExt<'a>}
 
@@ -4949,8 +5057,10 @@ where
         let mut _localctx: Rc<MapInitializerListContextAll> = _localctx;
         let result: Result<(), ANTLRError> = (|| {
             let mut _alt: i32;
+            //recog.base.enter_outer_alt(_localctx.clone(), 1)?;
             recog.base.enter_outer_alt(None, 1)?;
             {
+                /*InvokeRule optExpr*/
                 recog.base.set_state(220);
                 let tmp = recog.optExpr()?;
                 cast_mut::<_, MapInitializerListContext>(&mut _localctx).optExpr =
@@ -4976,6 +5086,7 @@ where
                     .cols
                     .push(temp);
 
+                /*InvokeRule expr*/
                 recog.base.set_state(222);
                 let tmp = recog.expr()?;
                 cast_mut::<_, MapInitializerListContext>(&mut _localctx).expr = Some(tmp.clone());
@@ -4998,6 +5109,7 @@ where
                                 recog.base.set_state(223);
                                 recog.base.match_token(CEL_COMMA, &mut recog.err_handler)?;
 
+                                /*InvokeRule optExpr*/
                                 recog.base.set_state(224);
                                 let tmp = recog.optExpr()?;
                                 cast_mut::<_, MapInitializerListContext>(&mut _localctx).optExpr =
@@ -5025,6 +5137,7 @@ where
                                     .cols
                                     .push(temp);
 
+                                /*InvokeRule expr*/
                                 recog.base.set_state(226);
                                 let tmp = recog.expr()?;
                                 cast_mut::<_, MapInitializerListContext>(&mut _localctx).expr =
@@ -5051,6 +5164,7 @@ where
             Ok(_) => {}
             Err(e @ ANTLRError::FallThrough(_)) => return Err(e),
             Err(ref re) => {
+                //_localctx.exception = re;
                 recog.err_handler.report_error(&mut recog.base, re);
                 recog.err_handler.recover(&mut recog.base, re)?;
             }
@@ -5060,6 +5174,7 @@ where
         Ok(_localctx)
     }
 }
+//------------------- escapeIdent ----------------
 #[derive(Debug)]
 pub enum EscapeIdentContextAll<'input> {
     EscapedIdentifierContext(EscapedIdentifierContext<'input>),
@@ -5116,6 +5231,7 @@ impl<'input> CustomRuleContext<'input> for EscapeIdentContextExt<'input> {
     fn get_rule_index(&self) -> usize {
         RULE_escapeIdent
     }
+    //fn type_rule_index() -> usize where Self: Sized { RULE_escapeIdent }
 }
 antlr4rust::tid! {EscapeIdentContextExt<'a>}
 
@@ -5192,6 +5308,7 @@ impl<'input> CustomRuleContext<'input> for EscapedIdentifierContextExt<'input> {
     fn get_rule_index(&self) -> usize {
         RULE_escapeIdent
     }
+    //fn type_rule_index() -> usize where Self: Sized { RULE_escapeIdent }
 }
 
 impl<'input> Borrow<EscapeIdentContextExt<'input>> for EscapedIdentifierContext<'input> {
@@ -5273,6 +5390,7 @@ impl<'input> CustomRuleContext<'input> for SimpleIdentifierContextExt<'input> {
     fn get_rule_index(&self) -> usize {
         RULE_escapeIdent
     }
+    //fn type_rule_index() -> usize where Self: Sized { RULE_escapeIdent }
 }
 
 impl<'input> Borrow<EscapeIdentContextExt<'input>> for SimpleIdentifierContext<'input> {
@@ -5367,6 +5485,7 @@ where
             Ok(_) => {}
             Err(e @ ANTLRError::FallThrough(_)) => return Err(e),
             Err(ref re) => {
+                //_localctx.exception = re;
                 recog.err_handler.report_error(&mut recog.base, re);
                 recog.err_handler.recover(&mut recog.base, re)?;
             }
@@ -5376,6 +5495,7 @@ where
         Ok(_localctx)
     }
 }
+//------------------- optExpr ----------------
 pub type OptExprContextAll<'input> = OptExprContext<'input>;
 
 pub type OptExprContext<'input> = BaseParserRuleContext<'input, OptExprContextExt<'input>>;
@@ -5414,6 +5534,7 @@ impl<'input> CustomRuleContext<'input> for OptExprContextExt<'input> {
     fn get_rule_index(&self) -> usize {
         RULE_optExpr
     }
+    //fn type_rule_index() -> usize where Self: Sized { RULE_optExpr }
 }
 antlr4rust::tid! {OptExprContextExt<'a>}
 
@@ -5468,6 +5589,7 @@ where
         let mut _localctx: Rc<OptExprContextAll> = _localctx;
         let mut _la: i32 = -1;
         let result: Result<(), ANTLRError> = (|| {
+            //recog.base.enter_outer_alt(_localctx.clone(), 1)?;
             recog.base.enter_outer_alt(None, 1)?;
             {
                 recog.base.set_state(238);
@@ -5483,6 +5605,7 @@ where
                     }
                 }
 
+                /*InvokeRule expr*/
                 recog.base.set_state(240);
                 let tmp = recog.expr()?;
                 cast_mut::<_, OptExprContext>(&mut _localctx).e = Some(tmp.clone());
@@ -5493,6 +5616,7 @@ where
             Ok(_) => {}
             Err(e @ ANTLRError::FallThrough(_)) => return Err(e),
             Err(ref re) => {
+                //_localctx.exception = re;
                 recog.err_handler.report_error(&mut recog.base, re);
                 recog.err_handler.recover(&mut recog.base, re)?;
             }
@@ -5502,6 +5626,7 @@ where
         Ok(_localctx)
     }
 }
+//------------------- literal ----------------
 #[derive(Debug)]
 pub enum LiteralContextAll<'input> {
     BytesContext(BytesContext<'input>),
@@ -5570,6 +5695,7 @@ impl<'input> CustomRuleContext<'input> for LiteralContextExt<'input> {
     fn get_rule_index(&self) -> usize {
         RULE_literal
     }
+    //fn type_rule_index() -> usize where Self: Sized { RULE_literal }
 }
 antlr4rust::tid! {LiteralContextExt<'a>}
 
@@ -5645,6 +5771,7 @@ impl<'input> CustomRuleContext<'input> for BytesContextExt<'input> {
     fn get_rule_index(&self) -> usize {
         RULE_literal
     }
+    //fn type_rule_index() -> usize where Self: Sized { RULE_literal }
 }
 
 impl<'input> Borrow<LiteralContextExt<'input>> for BytesContext<'input> {
@@ -5725,6 +5852,7 @@ impl<'input> CustomRuleContext<'input> for UintContextExt<'input> {
     fn get_rule_index(&self) -> usize {
         RULE_literal
     }
+    //fn type_rule_index() -> usize where Self: Sized { RULE_literal }
 }
 
 impl<'input> Borrow<LiteralContextExt<'input>> for UintContext<'input> {
@@ -5805,6 +5933,7 @@ impl<'input> CustomRuleContext<'input> for NullContextExt<'input> {
     fn get_rule_index(&self) -> usize {
         RULE_literal
     }
+    //fn type_rule_index() -> usize where Self: Sized { RULE_literal }
 }
 
 impl<'input> Borrow<LiteralContextExt<'input>> for NullContext<'input> {
@@ -5885,6 +6014,7 @@ impl<'input> CustomRuleContext<'input> for BoolFalseContextExt<'input> {
     fn get_rule_index(&self) -> usize {
         RULE_literal
     }
+    //fn type_rule_index() -> usize where Self: Sized { RULE_literal }
 }
 
 impl<'input> Borrow<LiteralContextExt<'input>> for BoolFalseContext<'input> {
@@ -5965,6 +6095,7 @@ impl<'input> CustomRuleContext<'input> for StringContextExt<'input> {
     fn get_rule_index(&self) -> usize {
         RULE_literal
     }
+    //fn type_rule_index() -> usize where Self: Sized { RULE_literal }
 }
 
 impl<'input> Borrow<LiteralContextExt<'input>> for StringContext<'input> {
@@ -6054,6 +6185,7 @@ impl<'input> CustomRuleContext<'input> for DoubleContextExt<'input> {
     fn get_rule_index(&self) -> usize {
         RULE_literal
     }
+    //fn type_rule_index() -> usize where Self: Sized { RULE_literal }
 }
 
 impl<'input> Borrow<LiteralContextExt<'input>> for DoubleContext<'input> {
@@ -6135,6 +6267,7 @@ impl<'input> CustomRuleContext<'input> for BoolTrueContextExt<'input> {
     fn get_rule_index(&self) -> usize {
         RULE_literal
     }
+    //fn type_rule_index() -> usize where Self: Sized { RULE_literal }
 }
 
 impl<'input> Borrow<LiteralContextExt<'input>> for BoolTrueContext<'input> {
@@ -6224,6 +6357,7 @@ impl<'input> CustomRuleContext<'input> for IntContextExt<'input> {
     fn get_rule_index(&self) -> usize {
         RULE_literal
     }
+    //fn type_rule_index() -> usize where Self: Sized { RULE_literal }
 }
 
 impl<'input> Borrow<LiteralContextExt<'input>> for IntContext<'input> {
@@ -6453,6 +6587,7 @@ where
             Ok(_) => {}
             Err(e @ ANTLRError::FallThrough(_)) => return Err(e),
             Err(ref re) => {
+                //_localctx.exception = re;
                 recog.err_handler.report_error(&mut recog.base, re);
                 recog.err_handler.recover(&mut recog.base, re)?;
             }

@@ -11,14 +11,15 @@ use crate::{
 pub fn exchange_owner_local_hello(
     stream: &mut impl LocalByteStream<Error = std::io::Error>,
     channel: OwnerLocalChannelId,
+    target: circular_protocol::SessionTarget,
     protocol_version: u16,
     minor: u8,
     roles: &[SessionRole],
     correlation: u32,
     ceilings: Ceilings,
 ) -> Result<Box<[u8]>, OwnerLocalHelloError> {
-    let body =
-        hello(protocol_version, minor, roles, ceilings).map_err(OwnerLocalHelloError::Body)?;
+    let body = hello(target, protocol_version, minor, roles, ceilings)
+        .map_err(OwnerLocalHelloError::Body)?;
     write_envelope(
         stream,
         channel,
@@ -126,6 +127,7 @@ mod tests {
         exchange_owner_local_hello(
             stream,
             OwnerLocalChannelId::new(1),
+            circular_protocol::SessionTarget::Daemon,
             INITIAL_PROTOCOL_VERSION,
             0,
             &[SessionRole::Reader],
@@ -159,6 +161,7 @@ mod tests {
         assert_eq!(
             request.payload(),
             hello(
+                circular_protocol::SessionTarget::Daemon,
                 INITIAL_PROTOCOL_VERSION,
                 0,
                 &[SessionRole::Reader],

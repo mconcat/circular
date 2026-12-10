@@ -1,4 +1,5 @@
 
+use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
@@ -8,7 +9,10 @@ use std::path::{Path, PathBuf};
 pub struct TailedLine {
     pub path: PathBuf,
     pub file: FileIdentity,
+    pub generation: u64,
     pub offset: u64,
+    pub end_offset: u64,
+    pub fingerprint: u64,
     pub line: String,
 }
 
@@ -32,6 +36,20 @@ struct Tracked {
     file: Option<File>,
     identity: FileIdentity,
     offset: u64,
+    read_end: u64,
+    read_start: u64,
+    fingerprint: Option<u64>,
+    last_seen: Option<(u64, std::time::SystemTime)>,
+    generation: u64,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct FilePosition {
+    pub(crate) file: FileIdentity,
+    pub(crate) generation: u64,
+    pub(crate) read_end: u64,
+    pub(crate) read_start: u64,
+    pub(crate) fingerprint: u64,
 }
 
 enum Unfollowed {
@@ -64,6 +82,17 @@ enum Piece {
 }
 
 impl Glob {
+    /// An exact file path. Metacharacters in directory names and session IDs are literal.
+    pub(crate) fn literal(path: &circular_runtime::NormalizedPath) -> Option<Self> {
+        let path = path.as_path().to_str()?;
+        let segments = path
+            .split('/')
+            .filter(|part| !part.is_empty())
+            .map(|part| Segment::Pattern(vec![Piece::Literal(part.to_owned())]))
+            .collect();
+        Some(Self { segments })
+    }
+
     pub fn parse(pattern: &str) -> Result<Self, GlobRejection> {
         if !pattern.starts_with('/') {
             return Err(GlobRejection::NotAbsolute);
@@ -202,6 +231,31 @@ impl FileTail {
         }
     }
 
+    pub(crate) fn resume(
+        glob: Glob,
+        roots: circular_runtime::PathScopes,
+        positions: impl IntoIterator<Item = (PathBuf, FilePosition)>,
+    ) -> Self {
+        let mut tail = Self::new(glob, roots);
+        tail.files
+            .extend(positions.into_iter().map(|(path, position)| {
+                (
+                    path,
+                    Tracked {
+                        file: None,
+                        identity: position.file,
+                        offset: position.read_end,
+                        read_end: position.read_end,
+                        read_start: position.read_start,
+                        fingerprint: Some(position.fingerprint),
+                        last_seen: None,
+                        generation: position.generation,
+                    },
+                )
+            }));
+        tail
+    }
+
     pub fn take_diagnostics(&mut self) -> Vec<TailDiagnostic> {
         std::mem::take(&mut self.diagnostics)
     }
@@ -214,6 +268,7 @@ impl FileTail {
     pub fn replay_from_start(&mut self) {
         for tracked in self.files.values_mut() {
             tracked.offset = 0;
+            tracked.last_seen = None;
         }
         self.primed = true;
     }
@@ -294,6 +349,7 @@ impl FileTail {
             return Err(Unfollowed::Unreadable);
         }
         let identity = FileIdentity::of(&current);
+        let primed = self.primed || self.files.contains_key(path);
         if self
             .files
             .get(path)
@@ -302,7 +358,6 @@ impl FileTail {
             let old = self.files.remove(path).expect("a tracked path");
             self.drain(path, old, produced);
         }
-        let primed = self.primed;
         let tracked = self
             .files
             .entry(path.to_path_buf())
@@ -310,6 +365,11 @@ impl FileTail {
                 file: None,
                 identity,
                 offset: if primed { 0 } else { current.len() },
+                read_end: if primed { 0 } else { current.len() },
+                read_start: 0,
+                fingerprint: None,
+                last_seen: None,
+                generation: 0,
             });
         if tracked.file.is_none() {
             let file = File::open(path).map_err(unfollowed)?;
@@ -317,6 +377,11 @@ impl FileTail {
             if opened != tracked.identity {
                 tracked.identity = opened;
                 tracked.offset = 0;
+                tracked.read_end = 0;
+                tracked.read_start = 0;
+                tracked.fingerprint = None;
+                tracked.last_seen = None;
+                tracked.generation = 0;
             }
             tracked.file = Some(file);
         }
@@ -352,14 +417,39 @@ fn read_lines(
     let Some(file) = tracked.file.as_mut() else {
         return Ok(Vec::new());
     };
-    let length = file.metadata().map_err(|_| ())?.len();
-    let start = if length < tracked.offset {
-        0
+    let metadata = file.metadata().map_err(|_| ())?;
+    let length = metadata.len();
+    let observed = metadata.modified().ok().map(|modified| (length, modified));
+    if observed.is_some() && observed == tracked.last_seen {
+        return Ok(Vec::new());
+    }
+    let rewritten = if length < tracked.read_end {
+        true
+    } else if let Some(expected) = tracked.fingerprint {
+        file.seek(SeekFrom::Start(tracked.read_start))
+            .map_err(|_| ())?;
+        let mut previous = Vec::new();
+        file.by_ref()
+            .take(tracked.read_end - tracked.read_start)
+            .read_to_end(&mut previous)
+            .map_err(|_| ())?;
+        line_fingerprint(&previous) != expected
     } else {
-        tracked.offset
+        false
     };
-    tracked.offset = start;
+    if rewritten {
+        tracked.generation = tracked
+            .generation
+            .checked_add(1)
+            .expect("file rewrite generation exhausted");
+        tracked.offset = 0;
+        tracked.read_end = 0;
+        tracked.read_start = 0;
+        tracked.fingerprint = None;
+    }
+    let start = tracked.offset;
     if length == start {
+        tracked.last_seen = observed;
         return Ok(Vec::new());
     }
     file.seek(SeekFrom::Start(start)).map_err(|_| ())?;
@@ -374,13 +464,23 @@ fn read_lines(
         }
         let line_offset = start + consumed as u64;
         consumed += chunk.len();
+        let end_offset = start + consumed as u64;
+        let fingerprint = line_fingerprint(chunk);
+        if end_offset >= tracked.read_end {
+            tracked.read_start = line_offset;
+            tracked.read_end = end_offset;
+            tracked.fingerprint = Some(fingerprint);
+        }
         let body = &chunk[..chunk.len() - 1];
         let body = body.strip_suffix(b"\r").unwrap_or(body);
         match std::str::from_utf8(body) {
             Ok(text) => lines.push(TailedLine {
                 path: path.to_path_buf(),
                 file: tracked.identity,
+                generation: tracked.generation,
                 offset: line_offset,
+                end_offset,
+                fingerprint,
                 line: text.to_owned(),
             }),
             Err(_) => diagnostics.push(TailDiagnostic::NotUtf8 {
@@ -390,7 +490,16 @@ fn read_lines(
         }
     }
     tracked.offset = start + consumed as u64;
+    tracked.last_seen = observed;
     Ok(lines)
+}
+
+fn line_fingerprint(bytes: &[u8]) -> u64 {
+    u64::from_be_bytes(
+        Sha256::digest(bytes)[..8]
+            .try_into()
+            .expect("the first eight digest bytes"),
+    )
 }
 
 #[cfg(test)]
@@ -517,6 +626,73 @@ mod tests {
 
         std::fs::write(&path, "short\n").expect("swap in place");
         assert_eq!(lines(&mut tail), vec!["short".to_owned()]);
+    }
+
+    fn line_coordinates(tail: &mut FileTail) -> Vec<(u64, u64, u64, String)> {
+        tail.poll()
+            .into_iter()
+            .map(|line| (line.generation, line.offset, line.end_offset, line.line))
+            .collect()
+    }
+
+    #[test]
+    fn a_same_length_rewrite_is_read_in_a_new_generation() {
+        let root = Root::new();
+        let mut tail = FileTail::new(root.glob(), root.roots());
+        assert!(tail.poll().is_empty());
+        let path = root.file("rewrite/session.jsonl");
+        append(&path, "old\nend\n");
+        assert_eq!(
+            line_coordinates(&mut tail),
+            vec![(0, 0, 4, "old".into()), (0, 4, 8, "end".into())]
+        );
+
+        std::fs::write(&path, "new\nnow\n").unwrap();
+        assert_eq!(
+            line_coordinates(&mut tail),
+            vec![(1, 0, 4, "new".into()), (1, 4, 8, "now".into())]
+        );
+        assert!(tail.poll().is_empty());
+    }
+
+    #[test]
+    fn a_longer_rewrite_is_read_in_a_new_generation() {
+        let root = Root::new();
+        let mut tail = FileTail::new(root.glob(), root.roots());
+        assert!(tail.poll().is_empty());
+        let path = root.file("rewrite/session.jsonl");
+        append(&path, "old\nend\n");
+        assert_eq!(
+            line_coordinates(&mut tail),
+            vec![(0, 0, 4, "old".into()), (0, 4, 8, "end".into())]
+        );
+
+        std::fs::write(&path, "new\nlonger\n").unwrap();
+        assert_eq!(
+            line_coordinates(&mut tail),
+            vec![(1, 0, 4, "new".into()), (1, 4, 11, "longer".into())]
+        );
+        assert!(tail.poll().is_empty());
+    }
+
+    #[test]
+    fn appending_keeps_the_generation_without_repeating_lines() {
+        let root = Root::new();
+        let mut tail = FileTail::new(root.glob(), root.roots());
+        assert!(tail.poll().is_empty());
+        let path = root.file("append/session.jsonl");
+        append(&path, "old\nend\n");
+        assert_eq!(
+            line_coordinates(&mut tail),
+            vec![(0, 0, 4, "old".into()), (0, 4, 8, "end".into())]
+        );
+
+        append(&path, "new\nlonger\n");
+        assert_eq!(
+            line_coordinates(&mut tail),
+            vec![(0, 8, 12, "new".into()), (0, 12, 19, "longer".into())]
+        );
+        assert!(tail.poll().is_empty());
     }
 
     #[test]
@@ -838,19 +1014,28 @@ mod capture_integration_tests {
             TailedLine {
                 path: path.clone(),
                 file,
+                generation: 0,
                 offset: 0,
+                end_offset: 8,
+                fingerprint: 0xe346432021b04179,
                 line: "{\"a\":1}".into(),
             },
             TailedLine {
                 path: path.clone(),
                 file,
+                generation: 0,
                 offset: 8,
+                end_offset: 16,
+                fingerprint: 0x0f117a2ab60ad469,
                 line: "{\"a\":2}".into(),
             },
             TailedLine {
                 path,
                 file,
+                generation: 0,
                 offset: 16,
+                end_offset: 24,
+                fingerprint: 0x8de03d7e7c2dc8c6,
                 line: "{\"a\":3}".into(),
             },
         ];

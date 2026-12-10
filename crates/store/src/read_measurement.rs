@@ -10,6 +10,8 @@ pub struct Timings {
     pub bytes: u64,
     /// In-memory record rows opened while the measurement is active.
     pub record_rows: u64,
+    /// Individual commit payload queries, including checksum verification.
+    pub point_payload_reads: u64,
 }
 thread_local! { static CURRENT: RefCell<Option<Timings>> = const { RefCell::new(None) }; }
 pub fn start() {
@@ -34,6 +36,14 @@ pub(crate) fn record_row() {
     CURRENT.with(|v| {
         if let Some(t) = v.borrow_mut().as_mut() {
             t.record_rows += 1;
+        }
+    });
+}
+
+pub(crate) fn point_payload_read() {
+    CURRENT.with(|v| {
+        if let Some(t) = v.borrow_mut().as_mut() {
+            t.point_payload_reads += 1;
         }
     });
 }

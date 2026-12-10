@@ -8,22 +8,23 @@ pub struct OtlpConfig {
 }
 
 impl OtlpConfig {
-    /// Preserve circular-catch config's numeric loopback, nonzero-port domain.
     pub fn from_value(value: &Value) -> Result<Self, OtlpConfigError> {
-        let Value::Object(object) = value else {
-            return Err(OtlpConfigError);
+        let mut fields =
+            circular_core::Fields::open(value).map_err(|_| OtlpConfigError { slot: None })?;
+        let listen = fields.take("listen");
+        fields
+            .finish()
+            .map_err(|_| OtlpConfigError { slot: None })?;
+        let invalid = OtlpConfigError {
+            slot: Some("listen"),
         };
-        if object.iter().count() != 1 {
-            return Err(OtlpConfigError);
-        }
-        let listen = object
-            .get("listen")
+        let listen = listen
             .and_then(Value::as_str)
-            .ok_or(OtlpConfigError)?
+            .ok_or(invalid)?
             .parse::<SocketAddr>()
-            .map_err(|_| OtlpConfigError)?;
+            .map_err(|_| invalid)?;
         if !listen.ip().is_loopback() || listen.port() == 0 {
-            return Err(OtlpConfigError);
+            return Err(invalid);
         }
         Ok(Self { listen })
     }
@@ -35,11 +36,13 @@ impl OtlpConfig {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct OtlpConfigError;
+pub struct OtlpConfigError {
+    pub(crate) slot: Option<&'static str>,
+}
 
 impl fmt::Display for OtlpConfigError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("OTLP config rejected: listen must be a numeric loopback socket address with a nonzero port, and no other fields are allowed")
+        f.write_str("OTLP config accepts only listen, which must be a numeric loopback address with a nonzero port")
     }
 }
 
@@ -94,7 +97,7 @@ impl<V, I> OtlpSource<V, I> {
 
 pub(crate) fn judge(config: &circular_runtime::FoldedConfig) -> Result<(), OtlpConfigError> {
     if config.actor_type() != crate::ActorType::Otlp {
-        return Err(OtlpConfigError);
+        return Err(OtlpConfigError { slot: None });
     }
     OtlpConfig::from_value(config.value()).map(drop)
 }
@@ -136,7 +139,7 @@ mod tests {
         assert_eq!(ActorType::from_str("otlp"), Some(ActorType::Otlp));
         assert_eq!(ActorType::Otlp.as_str(), "otlp");
         assert_eq!(ActorType::Otlp.tag(), 60);
-        assert_eq!(ActorType::Peer.tag(), 51);
+        assert_eq!(ActorType::from_tag(51), None);
         assert_eq!(row.factory(), crate::FactoryArm::Source);
         assert_eq!(spec.display().label().as_str(), "OTLP");
         assert!(spec.requires().is_empty());
@@ -155,7 +158,7 @@ mod tests {
                 })
             );
             assert_eq!(outlet.arity(), Arity::Many);
-            assert!(!outlet.primary());
+            assert_eq!(outlet.primary(), expected_name == "logs");
         }
         assert_eq!(spec.config().len(), 1);
         let slot = spec
@@ -202,7 +205,9 @@ mod tests {
         let admitted = admit_registered_create(ActorType::Otlp, &invalid_socket).unwrap();
         assert_eq!(
             OtlpConfig::from_value(admitted.config()),
-            Err(OtlpConfigError)
+            Err(OtlpConfigError {
+                slot: Some("listen")
+            })
         );
     }
 
@@ -239,7 +244,9 @@ mod tests {
             let config = Value::object([("listen", Value::string(input))]).unwrap();
             assert_eq!(
                 OtlpConfig::from_value(&config),
-                Err(OtlpConfigError),
+                Err(OtlpConfigError {
+                    slot: Some("listen")
+                }),
                 "{input}"
             );
         }
@@ -247,18 +254,33 @@ mod tests {
 
     #[test]
     fn listen_is_required_and_has_no_other_config_fields() {
-        for config in [
-            Value::Null,
-            Value::object([] as [(&str, Value); 0]).unwrap(),
-            Value::object([("listen", Value::Int(4318))]).unwrap(),
-            Value::object([("otlp_bind", Value::string("127.0.0.1:4318"))]).unwrap(),
-            Value::object([
-                ("listen", Value::string("127.0.0.1:4318")),
-                ("mount", Value::string("extra")),
-            ])
-            .unwrap(),
+        for (config, slot) in [
+            (Value::Null, None),
+            (
+                Value::object([] as [(&str, Value); 0]).unwrap(),
+                Some("listen"),
+            ),
+            (
+                Value::object([("listen", Value::Int(4318))]).unwrap(),
+                Some("listen"),
+            ),
+            (
+                Value::object([("otlp_bind", Value::string("127.0.0.1:4318"))]).unwrap(),
+                None,
+            ),
+            (
+                Value::object([
+                    ("listen", Value::string("127.0.0.1:4318")),
+                    ("mount", Value::string("extra")),
+                ])
+                .unwrap(),
+                None,
+            ),
         ] {
-            assert_eq!(OtlpConfig::from_value(&config), Err(OtlpConfigError));
+            assert_eq!(
+                OtlpConfig::from_value(&config),
+                Err(OtlpConfigError { slot })
+            );
         }
     }
 }

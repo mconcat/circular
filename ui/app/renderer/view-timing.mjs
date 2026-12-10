@@ -1,25 +1,44 @@
+import { timeRows, latestAt } from './recorded-time.mjs';
 import { configFieldList } from './config-fields.mjs';
 import { fieldName } from './config-form.mjs';
 import { reasonText } from './reasons.mjs';
 import { escape, kicker, formatReading, formatDuration, formatTime } from './view-registry.mjs';
-import { isReceived, primaryOutletReading, stampSequence, viewRecords } from './arrivals.mjs';
+import { isReceived, primaryOutlet, latestEmission, stampSequence, viewRecords } from './arrivals.mjs';
 import { rowText } from './value-text.mjs';
+import { identity } from './query.mjs';
+import timerFace from '../float/faces/timer.mjs';
 const numeric = ({ kind }) => kind === 'integer' || kind === 'number';
 const recorded = row => typeof row.observed_at_ms === 'bigint';
 const stamp = (row, count) => ({ at: Number(row.observed_at_ms) / 1000, ms: String(row.observed_at_ms), count });
+const countsByStamps = new WeakMap(), noStamps = [];
+function emissionCounts(stamps = noStamps) {
+  let reading = countsByStamps.get(stamps);
+  if (reading) return reading;
+  let count = null, ms = null;
+  const counts = timeRows(stamps).through().map(row => {
+    if (row.count !== null && !(count >= row.count)) count = row.count;
+    if (ms === null || BigInt(row.ms) > BigInt(ms)) ms = row.ms;
+    return {at:row.at, count, ms};
+  });
+  reading = timeRows(counts);
+  countsByStamps.set(stamps, reading);
+  return reading;
+}
 
-export function timingInput(node, ctx) {
-  const emitted = ctx.emitted(node), entry = ctx.configEntry(node), readCode = ctx.configCode;
+function timingDeclaration(node, ctx) {
+  const entry = ctx.configEntry(node), readCode = ctx.configCode;
   const config = node.declaration?.config;
   const list = configFieldList(config, true, entry, readCode);
   const durations = list.fields.filter(field => numeric(field) && field.duration);
   const field = durations.length === 1 ? durations[0] : null;
   const value = field ? formatReading(config?.[field.key])?.full ?? null : null;
-  const state = node.health?.state ?? 'unobserved';
-  const primary = primaryOutletReading(node, ctx.graph.edges);
-  return { timing: {
-    key: field?.key ?? null, name: field ? fieldName(field) : null, value,
-    code: list.code ?? (durations.length > 1 ? 'READ_UNAVAILABLE' : value === null ? 'UNDECLARED' : null),
+  return { key: field?.key ?? null, name: field ? fieldName(field) : null, value,
+    code: list.code ?? (durations.length > 1 ? 'READ_UNAVAILABLE' : value === null ? 'UNDECLARED' : null) };
+}
+export function timingInput(node, ctx) {
+  const emitted = ctx.emitted(node), state = node.health?.state ?? 'unobserved', port = primaryOutlet(node);
+  const timing = {
+    ...timingDeclaration(node, ctx),
     received: viewRecords(node, 'arrivals', { sided: true }).filter(row => recorded(row) && isReceived(row))
       .map(row => ({ at: Number(row.observed_at_ms) / 1000, ms: String(row.observed_at_ms) })),
     emitted: {
@@ -31,25 +50,23 @@ export function timingInput(node, ctx) {
     },
     ring: ctx.pause ? 'paused' : state === 'running' ? 'running' : state === 'waiting' ? 'idle' : 'unobserved',
     state, pause: ctx.pause?.label ?? null, pauseCode: ctx.pause?.code ?? null,
-    port: primary?.port ?? null,
-    emissions: primary === null ? [] : (emitted ?? [])
-      .filter(row => row.port === primary.port && recorded(row))
-      .map(row => ({ at: Number(row.observed_at_ms) / 1000, text: rowText(node, row, 'emitted').text })),
-  } };
+    port: port ?? null,
+    emissions: port === undefined ? [] : (emitted ?? [])
+      .filter(row => row.port === port && recorded(row))
+      .map(row => ({ at: Number(row.observed_at_ms) / 1000, ...rowText(node, row, 'emitted') })),
+  };
+  emissionCounts(timing.emitted.stamps);
+  for (const rows of [timing.received, timing.emissions]) timeRows(rows);
+  return {timing};
 }
 
 export function sideAt(side, t = Infinity) {
-  let count = null, ms = null;
-  for (const row of side?.stamps ?? []) {
-    if (row.at > t) continue;
-    if (row.count !== null && !(count >= row.count)) count = row.count;
-    if (ms === null || BigInt(row.ms) > BigInt(ms)) ms = row.ms;
-  }
-  return count === null ? { code: side?.code ?? 'READ_UNAVAILABLE' } : { count, ms };
+  const row = emissionCounts(side?.stamps).latest(t);
+  return row?.count != null ? {count:row.count, ms:row.ms} : { code: side?.code ?? 'READ_UNAVAILABLE' };
 }
 
 export function receivedLine(timing, t = Infinity) {
-  const latest = (timing?.received ?? []).reduce((best, row) => row.at <= t && !(best?.at > row.at) ? row : best, null);
+  const latest = latestAt(timing?.received, t);
   return latest ? formatTime(latest.ms) : null;
 }
 const receivedLead = 'Last received';
@@ -57,11 +74,11 @@ const receivedHTML = time => `<span data-fact>${escape(receivedLead)}</span><spa
 const receivedTitle = time => time ? `${receivedLead} ${time.detail}` : '';
 
 export function emittedLine(timing, t = Infinity) {
-  const latest = (timing?.emissions ?? []).reduce((best, row) => row.at <= t && !(best?.at > row.at) ? row : best, null);
-  return latest ? { port: timing.port, text: latest.text } : null;
+  const latest = latestAt(timing?.emissions, t);
+  return latest ? { port: timing.port, text: latest.whole ?? latest.text, code: latest.code } : null;
 }
 const emittedLead = line => line ? `Last emitted on ${line.port}` : '';
-const emittedHTML = line => `<span data-fact>${escape(emittedLead(line))}</span><span data-fact>${escape(line?.text ?? '')}</span>`;
+const emittedHTML = line => `<span data-fact>${escape(emittedLead(line))}</span><span data-fact${reasonAttribute(line?.code)}>${escape(line?.text ?? '')}</span>`;
 const emittedTitle = line => line ? `${emittedLead(line)}: ${line.text}` : '';
 
 const write = (element, text) => { if (element && element.textContent !== text) element.textContent = text; };
@@ -73,7 +90,7 @@ const attributed = (element, code) => {
 };
 const reasonAttribute = code => code ? ` data-reason="${escape(code)}"` : '';
 const durationCode = timing => timing?.code ?? (formatDuration(timing?.value) ? null : 'READ_UNAVAILABLE');
-const declared = timing => {
+export const declared = timing => {
   const duration = formatDuration(timing?.value), code = durationCode(timing);
   return { key: timing?.key ? timing.name : reasonText(code), text: duration?.text ?? '—', code,
     keyCode: timing?.key ? null : code, title: duration ? `${timing.key} · ${duration.title}` : reasonText(code) };
@@ -82,12 +99,13 @@ const ringCode = timing => timing?.ring === 'paused' ? timing.pauseCode : !timin
 const ringLabel = timing => !timing || timing.ring === 'unobserved' ? reasonText('unobserved')
   : timing.ring === 'paused' ? timing.pause : timing.state;
 const plural = (count, one, many) => count === 1n || count === 1 ? one : many;
-const head = (timing, t, label) => {
-  const read = sideAt(timing?.emitted, t), time = read.code ? null : formatTime(read.ms);
+export const head = (timing, t, label) => emissionHead(sideAt(timing?.emitted, t), label);
+function emissionHead(read, label) {
+  const time = read.code ? null : formatTime(read.ms);
   return { read, time, label: label ?? (read.code ? '' : 'emitted'),
     title: read.code ? reasonText(read.code)
       : `${read.count} ${plural(read.count, 'emission', 'emissions')} · newest recorded ${time?.detail ?? read.ms}` };
-};
+}
 const sideHTML = (name, side) => `<p class="timing-side" data-timing-side="${name}" title="${escape(side.title)}"${reasonAttribute(side.read.code)}>` +
   `<strong data-timing-count${side.read.code ? ' hidden' : ''}>${escape(side.read.code ? '—' : String(side.read.count))}</strong> ` +
   `<span data-timing-label${side.read.code ? ' hidden' : ''}>${escape(side.label)}</span>` +
@@ -108,7 +126,7 @@ function updateSide(row, side) {
   attributed(at, side.read.code);
 }
 
-export function updateTimingView(card, node, t = globalThis.window?.StudyApp?.displayTime?.() ?? Infinity) {
+export function updateTimingView(card, node, t = Infinity) {
   if (!node) return;
   const viewer = card?.querySelector('.node-viewer[data-viewer="timing"]');
   const timing = node.timing;
@@ -144,9 +162,37 @@ export function updateTimingView(card, node, t = globalThis.window?.StudyApp?.di
     const line = emittedLine(timing, t), [port, text] = [...(value.querySelectorAll?.('[data-fact]') ?? [])];
     write(port, emittedLead(line));
     write(text, line?.text ?? '');
+    attributed(text, line?.code);
     titled(value, emittedTitle(line));
     value.hidden = !line;
   }
+}
+
+export function timingFaceData(node, ctx) {
+  const { row, none } = latestEmission(node), sequence = stampSequence(row);
+  const read = sequence === null ? { code: none ?? 'READ_UNAVAILABLE' } : { count: sequence + 1n, ms: String(row.observed_at_ms) };
+  const byStamp = new Map();
+  for (const r of viewRecords(node, 'emitted')) {
+    if (recorded(r)) byStamp.set(identity(r.at), r);
+  }
+  if (row && recorded(row)) byStamp.set(identity(row.at), row);
+  const emittedRows = [...byStamp.values()].sort((a, b) => {
+    const left = stampSequence(a), right = stampSequence(b);
+    if (left === right) return 0;
+    if (left === null) return -1;
+    return right === null || left > right ? 1 : -1;
+  });
+  const em = emittedRows.slice(-12).map(r => {
+    const seq = stampSequence(r);
+    return { seq: seq === null ? null : String(seq + 1n), at: formatTime(r.observed_at_ms)?.text ?? '' };
+  });
+  const rec = viewRecords(node, 'arrivals', { sided: true }).filter(r => recorded(r) && isReceived(r)).at(-1);
+  const receivedAt = rec ? formatTime(rec.observed_at_ms)?.text ?? null : null;
+  const port = row?.port ?? primaryOutlet(node) ?? null;
+  const lastOut = row && row.body !== null && row.body !== undefined
+    ? { port, ...rowText(node, row, 'emitted') } : null;
+  return { type: node.type, decl: declared(timingDeclaration(node, ctx)), head: emissionHead(read, node.viewConfig?.count_label),
+    em, receivedAt, lastOut, sub: node.viewConfig?.heading ?? null };
 }
 
 export default {
@@ -169,5 +215,6 @@ export default {
   size: { height: 248, min: 174 },
   input: timingInput,
   update: updateTimingView,
-  tick: 'replace',
+  painter: false,
+  floating: { input: null, face: timerFace, data: timingFaceData },
 };

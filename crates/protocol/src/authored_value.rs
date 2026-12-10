@@ -180,7 +180,7 @@ impl fmt::Display for ConfigValueError {
         match self {
             Self::NotAnObject { kind } => write!(
                 formatter,
-                "config must be an object or absent; received: {kind}"
+                "config must be an object or be omitted. Received {kind}"
             ),
             Self::Record(error) => write!(formatter, "invalid config: {error:?}"),
             Self::ScalarDoesNotEncode => formatter.write_str("cannot encode config value"),

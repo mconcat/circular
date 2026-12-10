@@ -1,82 +1,121 @@
 import path from 'node:path';
 import fs from 'node:fs/promises';
-import { pathToFileURL } from 'node:url';
 import { app, BrowserWindow, ipcMain, Menu, dialog, shell } from 'electron';
-import { frameRelay } from './bridge/frames.mjs';
+import { readFailureCode, reasonText } from './renderer/reasons.mjs';
+import { documentSockets } from './bridge/sockets.mjs';
 
-import { readRecent, rememberState, chooseState, createState, installedCli, stopDaemon, RECENT_FILE } from './bridge/desktop.mjs';
+import { readRecent, rememberState, chooseState, createState, installedCli, daemonStatus, stopDaemon, setupOrGuide, stateFolder, RECENT_FILE } from './bridge/desktop.mjs';
 
 export const MINIMUM_WINDOW = Object.freeze({ width: 901, height: 609 });
 
-export async function runShell({ openTransport, initialState, args = process.argv }) {
+export async function runShell({ openTransport, args = process.argv }) {
+  if (args.some(arg => arg === '--fixture' || arg.startsWith('--fixture='))) {
+    console.error('The --fixture option has been retired. Use --state to select a project.');
+    app.exit(1);
+    return;
+  }
   const here = import.meta.dirname;
-  const brandRoot = pathToFileURL(path.resolve(here,
-    app.isPackaged ? '../assets/brand' : '../../assets/brand') + path.sep).href;
   const value = flag => args.includes(flag) ? args[args.indexOf(flag) + 1] : undefined;
-  const fixture = args.includes('--fixture');
   const shot = value('--capture');
-  let state = initialState ?? value('--state'), connectionCode, attaching = false;
-  const scene = value('--scene') ?? 'canvas';
+  let state = value('--state'), attaching = false;
   app.setName('Circular');
   const named = app.commandLine.getSwitchValue('user-data-dir') || undefined;
-  if (!named && (fixture || shot || state !== undefined)) {
-    console.error('profile', 'PROFILE_REQUIRED: a launch that names its state, a fixture or a capture must also name its profile with --user-data-dir');
+  if (!named && (shot || state !== undefined)) {
+    console.error('PROFILE_REQUIRED: Use --user-data-dir when specifying a state directory or capture.');
     app.exit(1);
     return;
   }
   app.setPath('userData', named ?? path.join(app.getPath('appData'), 'Circular'));
   if (named) app.setPath('sessionData', named);
+  let defaultState = state === undefined && !shot;
+  if (defaultState) {
+    state = path.join(app.getPath('home'), '.circular', 'state');
+    try { await fs.mkdir(state, { recursive: true, mode: 0o700 }); }
+    catch {   }
+  }
   if (shot) app.commandLine.appendSwitch('force-device-scale-factor', '1');
   const recentFile = path.join(app.getPath('userData'), RECENT_FILE);
   const cli = installedCli(app.getPath('exe'));
-  let connectionEvidence;
+  async function openGuide() {
+    const file = app.isPackaged ? path.resolve(path.dirname(cli), '../src/QUICKSTART.md')
+      : path.resolve(here, '../../docs/public/QUICKSTART.md');
+    const local = !app.isPackaged && !await fs.access(file).then(() => true, () => false)
+      ? path.resolve(here, '../../QUICKSTART.md') : file;
+    try {
+      const error = await shell.openPath(local);
+      return error ? { code: 'GUIDE_OPEN_FAILED' } : { opened: true };
+    } catch { return { code: 'GUIDE_OPEN_FAILED' }; }
+  }
   let recent = { paths: [] };
   try { recent = { paths: await readRecent(recentFile) }; }
   catch (error) { recent = { paths: [], code: error.code ?? 'RECENT_READ_FAILED' }; }
   let documentFrames;
-  const owner = frameRelay((attachment, bytes) => { if (documentFrames && !documentFrames.isDestroyed()) documentFrames.send('frames:incoming', attachment, bytes); });
+  const relayed = (attachment, bytes) => { if (documentFrames && !documentFrames.isDestroyed()) documentFrames.send('frames:incoming', attachment, bytes); };
+  const sockets = documentSockets({ deliver: relayed, open: async start => {
+    await stateFolder(state);
+    return openTransport({ state, cli, start, capture: Boolean(shot) });
+  } });
   let reattach = async () => {}, reopen = async () => {}, create = async () => ({ created: false }), open = async () => ({ opened: false });
   let attachment = Promise.resolve();
   ipcMain.handle('circular:connection', async (_event, request) => {
+    const answer = await setupOrGuide(request, { state, cli, openGuide });
+    if (answer !== undefined) return answer;
     if (request?.create === true) return create();
     if (request?.open === true) return open();
     if (request?.choose === 'program') {
       const name = typeof request.name === 'string' && /^[A-Za-z0-9._-]+$/.test(request.name) ? request.name : undefined;
       const chosen = await dialog.showOpenDialog({ title: name ? `Choose the ${name} program` : 'Choose a program',
-        message: name ? `In a terminal, command -v ${name} prints its path.` : undefined,
+        message: 'Choose the installed executable.',
         buttonLabel: 'Choose', properties: ['openFile', 'showHiddenFiles'] });
       return chosen.canceled ? null : chosen.filePaths[0] ?? null;
     }
+    if (request?.daemon === 'status') {
+      const chosen = request.state;
+      if (typeof chosen !== 'string' || (chosen !== state && !recent.paths.includes(chosen)))
+        return { code: 'STATE_REQUIRED' };
+      try { return await daemonStatus({ state: chosen, cli }); }
+      catch (error) { return { code: error.code ?? 'CLI_STATUS_UNAVAILABLE' }; }
+    }
     if (request?.daemon === 'stop') {
-      if (!state || fixture) return { code: 'STATE_REQUIRED' };
+      if (!state) return { code: 'STATE_REQUIRED' };
       if (attaching) return { code: 'ATTACHING' };
       try { return await stopDaemon({ state, cli }); }
       catch (error) { return { code: error.code ?? 'CLI_UNAVAILABLE', ...(error.evidence ? { evidence: error.evidence } : {}) }; }
     }
     if (request?.reveal === 'config') {
-      if (!state || fixture) return { code: 'STATE_REQUIRED' };
+      if (!state) return { code: 'STATE_REQUIRED' };
       const file = path.join(state, 'config.toml');
       const present = await fs.stat(file).then(entry => entry.isFile(), () => false);
       shell.showItemInFolder(present ? file : state);
       return { revealed: present ? 'config' : 'state' };
+    }
+    if (request?.open === 'config') {
+      if (!state) return { code: 'STATE_REQUIRED' };
+      const file = path.join(state, 'config.toml');
+      if (!await fs.stat(file).then(entry => entry.isFile(), () => false)) return { code: 'CONFIG_FILE_ABSENT' };
+      try { return await shell.openPath(file) ? { code: 'CONFIG_OPEN_FAILED' } : { opened: true }; }
+      catch { return { code: 'CONFIG_OPEN_FAILED' }; }
     }
     if (typeof request?.state === 'string') {
       if (!recent.paths.includes(request.state)) return { connection: 'STATE_REQUIRED' };
       void reopen(request.state);
       return { connection: 'ATTACHING' };
     }
+    if (request?.pipeline === true) {
+      if (!state) return { connection: 'STATE_REQUIRED' };
+      await attachment;
+      return sockets.pipeline();
+    }
     if (request?.attach === true) await reattach({ start: request.start === true });
     await attachment;
-    const answer = await owner.connection();
-    return answer.connection !== 'connected' && connectionEvidence ? { ...answer, evidence: connectionEvidence } : answer;
+    return sockets.connection();
   });
-  ipcMain.handle('frames:send', (_event, attachment, bytes) => owner.send(attachment, bytes));
-  ipcMain.handle('frames:close', (_event, attachment) => owner.close(attachment));
+  ipcMain.handle('frames:send', (_event, attachment, bytes) => sockets.send(attachment, bytes));
+  ipcMain.handle('frames:close', (_event, attachment) => sockets.close(attachment));
 
   app.on('will-quit', event => {
     event.preventDefault();
-    owner.end().catch(error => console.error('session-end', error?.code ?? 'READ_UNAVAILABLE'))
-      .finally(() => { app.exit(process.exitCode ?? 0); });
+    sockets.end().finally(() => { app.exit(process.exitCode ?? 0); });
   });
   for (const signal of ['SIGINT', 'SIGTERM']) process.on(signal, () => app.quit());
 
@@ -95,62 +134,58 @@ export async function runShell({ openTransport, initialState, args = process.arg
         nodeIntegration: false, sandbox: false, spellcheck: false, backgroundThrottling: !shot },
     });
     documentFrames = window.webContents;
+    let loaded = false;
+    window.webContents.on('render-process-gone', () => { loaded = false; });
     window.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
     window.webContents.on('will-navigate', event => event.preventDefault());
-    if (shot && fixture) {
-      window.webContents.debugger.attach('1.3');
-      await window.webContents.debugger.sendCommand('Page.enable');
-      await window.webContents.debugger.sendCommand('Page.addScriptToEvaluateOnNewDocument', {
-        source: 'performance.now = () => 0; Date.now = () => 0;',
-      });
+    async function handoff() {
+      if (!loaded) return {};
+      try {
+        const answer = await window.webContents.executeJavaScript('window.Product?.handoff?.()');
+        if (answer === null || typeof answer !== 'object') return {};
+        return { pipeline: typeof answer.pipeline === 'string' ? answer.pipeline : undefined };
+      } catch (error) { console.error('handoff', readFailureCode(error)); return {}; }
     }
-    async function loadCanvas({ created = false } = {}) {
-      await window.loadFile(path.join(here, 'index.html'), {
-        query: { scene, brandRoot, ...(fixture ? { fixture: '1' } : {}), ...(created ? { created: '1' } : {}),
-          ...(connectionCode ? { connectionCode } : {}), ...(state ? { state } : {}),
-          ...(fixture ? {} : { recent: JSON.stringify(recent.paths), ...(recent.code ? { recentCode: recent.code } : {}) }),
-          ...(value('--theme') ? { theme: value('--theme') } : {}) }, hash: state || fixture ? scene : 'projects',
-      });
-      await window.webContents.insertCSS(`
-      ${process.platform === 'darwin' ? ':root { --window-controls-inset: 88px; }' : ''}
-      :root .appbar { -webkit-app-region: drag; }
-      .appbar a, .appbar button, .appbar input, .appbar select { -webkit-app-region: no-drag; }
-      `);
+    async function loadCanvas({ pipeline } = {}) {
+      const query = { ...(state && !defaultState ? { state } : {}),
+        ...(value('--theme') ? { theme: value('--theme') } : {}),
+        ...(pipeline ? { pipeline } : {}), ...(recent.code ? { recentCode: recent.code } : {}) };
+      await window.loadFile(path.join(here, 'float.html'), { query });
+      loaded = true;
     }
-    async function changeState({ chosen, start = false, created = false } = {}) {
-      if (attaching || fixture) return;
+    async function changeState({ chosen, start = true, pipeline } = {}) {
+      if (attaching) return;
       attaching = true;
-      connectionEvidence = undefined;
       let settled;
       attachment = new Promise(resolve => { settled = resolve; });
       try {
+        const carried = !chosen || chosen === state ? await handoff() : {};
+        await sockets.endPipeline();
+        if (chosen && chosen !== state) defaultState = false;
         if (chosen) state = chosen;
         try { recent = { paths: await rememberState(recentFile, state) }; }
         catch (error) { recent = { paths: recent.paths, code: error.code ?? 'RECENT_WRITE_FAILED' }; }
         installMenu();
-        connectionCode = undefined;
-        await loadCanvas({ created });
+        await loadCanvas({ pipeline: carried.pipeline ?? pipeline });
         if (!shot) window.show();
-        const opening = owner.attach(() => openTransport({ state, cli, start, capture: Boolean(shot) }));
-        try { await opening; connectionCode = undefined; }
-        catch (error) { connectionCode = error.code ?? 'READ_UNAVAILABLE'; connectionEvidence = error.evidence; }
+        await sockets.attach(start);
       } finally { attaching = false; settled(); }
     }
     reopen = chosen => changeState({ chosen });
     create = async () => {
-      if (attaching || fixture) return { code: 'ATTACHING' };
+      if (attaching) return { code: 'ATTACHING' };
       let chosen;
       try { chosen = await createState(dialog, { recent: recent.paths, home: app.getPath('home') }); }
       catch (error) { return { code: error.code ?? 'PROJECT_CREATE_FAILED' }; }
       if (chosen === undefined) return { created: false };
-      void changeState({ chosen, start: true, created: true });
+      void changeState({ chosen });
       return { created: true };
     };
     open = async () => {
-      if (attaching || fixture) return { code: 'ATTACHING' };
+      if (attaching) return { code: 'ATTACHING' };
       const chosen = await chooseState(dialog);
       if (chosen === undefined) return { opened: false };
-      if (chosen === state) void sameState('connection');
+      if (chosen === state) void sameState('start-daemon', { start: true });
       else void changeState({ chosen });
       return { opened: true };
     };
@@ -159,78 +194,61 @@ export async function runShell({ openTransport, initialState, args = process.arg
       return window.webContents.executeJavaScript(
         `Boolean(window.Product?.actions?.[${name}]) && (window.Product.actions[${name}](), true)`).catch(() => false);
     };
-    const press = selector => window.webContents.executeJavaScript(
-      `(control => Boolean(control) && (control.click(), true))(document.querySelector(${JSON.stringify(selector)}))`).catch(() => false);
-    async function sameState(action, options) {
-      if (!state || fixture) return;
+    async function sameState(action, options = { start: false }) {
+      if (!state) return;
       if (!(await act(action))) await changeState(options);
     }
     function installMenu() {
-      const project = Boolean(state) && !fixture;
-      const named = recent.paths.map(at => [at, path.basename(at.replace(/\/+$/, '')) || at]);
-      const recentItems = named.map(([at, name]) => ({
-        label: named.filter(([, other]) => other === name).length > 1 ? `${name} — ${path.dirname(at)}` : name,
-        toolTip: at, click: () => at === state ? press('.view-switch [data-view="canvas"]') : reopen(at),
-      }));
+      const project = Boolean(state);
       Menu.setApplicationMenu(Menu.buildFromTemplate([
         { role: 'appMenu' },
         { label: 'File', submenu: [
-          { label: 'New Project…', accelerator: 'CmdOrCtrl+N', click: () => act('new-project') },
-          { label: 'Open Project…', accelerator: 'CmdOrCtrl+O', click: () => act('open-project') },
-          { label: 'Open Recent', enabled: recentItems.length > 0, submenu: recentItems },
-          { type: 'separator' },
           { label: 'Reconnect', enabled: project, click: () => sameState('connection') },
           { label: 'Start Daemon', enabled: project, click: () => sameState('start-daemon', { start: true }) },
+          { label: 'Project Settings…', click: () => act('settings') },
           { type: 'separator' },
           { role: 'close' },
         ] },
         { label: 'Edit', submenu: [
-          { label: 'Undo', accelerator: 'CmdOrCtrl+Z', click: (_item, focused, event) =>
+          { label: 'Undo', accelerator: 'CmdOrCtrl+Z', enabled: project, click: (_item, focused, event) =>
             event?.triggeredByAccelerator ? focused?.webContents.undo() : act('undo') },
-          { label: 'Redo', accelerator: 'Shift+CmdOrCtrl+Z', click: (_item, focused, event) =>
+          { label: 'Redo', accelerator: 'Shift+CmdOrCtrl+Z', enabled: project, click: (_item, focused, event) =>
             event?.triggeredByAccelerator ? focused?.webContents.redo() : act('redo') },
           { type: 'separator' },
           { role: 'cut' }, { role: 'copy' }, { role: 'paste' }, { role: 'selectAll' },
         ] },
         { label: 'View', submenu: [
-          ...[['projects', 'Projects', '1'], ['canvas', 'Canvas', '2'], ['outputs', 'Outputs', '3']].map(([view, label, key]) =>
-            ({ label, accelerator: `CmdOrCtrl+${key}`, enabled: project, click: () => press(`.view-switch [data-view="${view}"]`) })),
-          { type: 'separator' },
           { role: 'togglefullscreen' },
         ] },
         { role: 'windowMenu' },
         { role: 'help', submenu: [
-          { label: 'Keyboard Shortcuts', enabled: project, click: () => press('#help-button') },
+          { label: 'Getting Started', click: async () => {
+            if (await act('guide')) return;
+            const answer = await openGuide();
+            if (answer.code) {
+              console.error(answer.code);
+              dialog.showErrorBox('Getting Started Guide', reasonText(answer.code));
+            }
+          } },
         ] },
       ]));
     }
     async function reattachSession({ start = false } = {}) {
-      if (attaching || fixture || !state) return;
+      if (attaching || !state) return;
       attaching = true;
-      connectionEvidence = undefined;
-      try {
-        const opening = owner.attach(() => openTransport({ state, cli, start, capture: Boolean(shot) }));
-        try { await opening; connectionCode = undefined; }
-        catch (error) { connectionCode = error.code ?? 'READ_UNAVAILABLE'; connectionEvidence = error.evidence; }
-      } finally { attaching = false; }
+      try { await sockets.attach(start); }
+      finally { attaching = false; }
     }
     reattach = reattachSession;
     installMenu();
-    if (fixture) await loadCanvas();
-    else if (!state) {
-      connectionCode = 'STATE_REQUIRED';
+    if (!state) {
       await loadCanvas();
-    } else await changeState();
+    } else await changeState({ pipeline: value('--pipeline') });
     if (!shot) window.show();
     if (shot) {
       try {
-        const ready = await window.webContents.executeJavaScript('window.circularReady');
-        if (!fixture && ready !== true) throw new Error('Daemon scene did not connect; capture refused');
-        if (!fixture) {
-          const observed = await window.webContents.executeJavaScript("import('./renderer/adapter.mjs').then(adapter => adapter.observation)");
-          if (observed !== true) throw new Error('Daemon scene could not be read; capture refused');
-        }
-        if (fixture) await window.webContents.executeJavaScript(await fs.readFile(path.join(here, 'scripts/canvas-fixture.js'), 'utf8'));
+        const ready = await window.webContents.executeJavaScript('window.floatReady');
+        if (ready !== true) throw new Error('Capture failed because the pipeline did not load');
         await window.webContents.executeJavaScript(`(async () => {
           await document.fonts.ready;
           await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));

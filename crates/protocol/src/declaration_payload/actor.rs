@@ -1,7 +1,6 @@
 
-use circular_core::{Ceilings, Value, decode};
+use circular_core::{Ceilings, FieldPath, Value, decode};
 
-use super::flags::{ActorFlags, decode_flags};
 #[cfg(test)]
 use crate::scope_identity::ScopeSegment;
 use crate::scope_identity::{
@@ -15,7 +14,24 @@ use crate::wire_value::{
 pub struct ActorDeclaration {
     pub actor_type: String,
     pub config: Value,
-    pub flags: ActorFlags,
+    pub config_refs: Vec<ConfigReference<PlanActorKey>>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ConfigReference<A> {
+    pub slot: FieldPath,
+    pub from: (A, String),
+}
+
+pub(crate) fn decode_reference_slot(value: Value) -> Result<FieldPath, PayloadRejection> {
+    let Value::Array(path) = value else {
+        return Err(PayloadRejection::WrongCarrier { key: "slot" });
+    };
+    let mut slot = FieldPath::root();
+    for segment in path {
+        slot = slot.key(text_of(segment, "slot")?);
+    }
+    Ok(slot)
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -27,7 +43,20 @@ pub struct UpsertActor {
 fn decode_actor_declaration(value: Value) -> Result<ActorDeclaration, PayloadRejection> {
     let mut parts = object_fields(value, "declaration")?;
     let domain = take(&mut parts, "domain")?;
-    let flags = decode_flags(take(&mut parts, "flags")?)?;
+    let config_refs = match crate::wire_value::optional(&mut parts, "config_refs") {
+        None => Vec::new(),
+        Some(Value::Array(references)) => references
+            .into_iter()
+            .map(|reference| {
+                let mut fields = object_fields(reference, "config_refs")?;
+                let slot = decode_reference_slot(take(&mut fields, "slot")?)?;
+                let from = super::edge::decode_endpoint(take(&mut fields, "from")?)?;
+                exhausted(fields)?;
+                Ok(ConfigReference { slot, from })
+            })
+            .collect::<Result<Vec<_>, PayloadRejection>>()?,
+        Some(_) => return Err(PayloadRejection::WrongCarrier { key: "config_refs" }),
+    };
     exhausted(parts)?;
 
     let mut domain_fields = object_fields(domain, "domain")?;
@@ -38,7 +67,7 @@ fn decode_actor_declaration(value: Value) -> Result<ActorDeclaration, PayloadRej
     Ok(ActorDeclaration {
         actor_type,
         config,
-        flags,
+        config_refs,
     })
 }
 
@@ -55,9 +84,7 @@ pub fn upsert_actor_from_value(
         return Err(PayloadRejection::ArmNotAdmitted);
     }
     let local = match &actor {
-        AddressRef::Absolute(key) | AddressRef::EpochLocal(key) | AddressRef::Relative(key) => {
-            &key.local
-        }
+        AddressRef::Absolute(key) | AddressRef::Relative(key) => &key.local,
     };
     if matches!(local, ActorLocal::Synth(_)) {
         return Err(PayloadRejection::ReservedLocalSpelling);
@@ -135,35 +162,21 @@ mod upsert_actor_tests {
         )
     }
 
-    fn flags(bypass: bool) -> Value {
-        Value::Object(
-            ObjectValue::try_from_entries([
-                ("bypass".to_owned(), Value::Bool(bypass)),
-                ("mute".to_owned(), Value::Bool(false)),
-                ("pause".to_owned(), Value::Bool(false)),
-            ])
-            .expect("three keys"),
-        )
-    }
-
     fn declaration(actor_type: &str, config: Value) -> Value {
         Value::Object(
-            ObjectValue::try_from_entries([
-                (
-                    "domain".to_owned(),
-                    Value::Object(
-                        ObjectValue::try_from_entries([
-                            ("config".to_owned(), config),
-                            (
-                                "actor_type".to_owned(),
-                                Value::String(actor_type.to_owned()),
-                            ),
-                        ])
-                        .expect("two keys"),
-                    ),
+            ObjectValue::try_from_entries([(
+                "domain".to_owned(),
+                Value::Object(
+                    ObjectValue::try_from_entries([
+                        ("config".to_owned(), config),
+                        (
+                            "actor_type".to_owned(),
+                            Value::String(actor_type.to_owned()),
+                        ),
+                    ])
+                    .expect("two keys"),
                 ),
-                ("flags".to_owned(), flags(false)),
-            ])
+            )])
             .expect("two parts"),
         )
     }
@@ -195,7 +208,6 @@ mod upsert_actor_tests {
             })
         );
         assert_eq!(decoded.declaration.actor_type, "bang");
-        assert!(!decoded.declaration.flags.bypass);
     }
 
     #[test]
@@ -210,6 +222,38 @@ mod upsert_actor_tests {
         assert_eq!(
             decode_upsert_actor(&bytes, AddressContext::Mutation, CEILINGS),
             Err(PayloadRejection::ReservedLocalSpelling)
+        );
+    }
+
+    #[test]
+    fn a_flat_declaration_is_refused() {
+        let flat = Value::Object(
+            ObjectValue::try_from_entries([
+                ("actor_type".to_owned(), Value::String("bang".to_owned())),
+                ("provider".to_owned(), Value::String("core".to_owned())),
+            ])
+            .expect("three keys"),
+        );
+        let bytes = body(
+            Value::Array(vec![Value::Int(1), actor_key(&["s"], "n")]),
+            flat,
+        );
+        assert_eq!(
+            decode_upsert_actor(&bytes, AddressContext::Mutation, CEILINGS),
+            Err(PayloadRejection::MissingKey("domain"))
+        );
+    }
+
+    #[test]
+    fn a_plan_actor_key_carries_no_arm_tag() {
+        let tagged = Value::Array(vec![Value::Int(1), actor_key(&["s"], "n")]);
+        let bytes = body(
+            Value::Array(vec![Value::Int(1), tagged]),
+            declaration("bang", Value::Null),
+        );
+        assert_eq!(
+            decode_upsert_actor(&bytes, AddressContext::Mutation, CEILINGS),
+            Err(PayloadRejection::WrongCarrier { key: "actor" })
         );
     }
 
@@ -229,7 +273,7 @@ mod upsert_actor_tests {
     }
 
     #[test]
-    fn the_flag_set_is_closed_at_three() {
+    fn the_retired_flags_field_is_unknown() {
         let two = Value::Object(
             ObjectValue::try_from_entries([
                 ("bypass".to_owned(), Value::Bool(false)),
@@ -259,7 +303,7 @@ mod upsert_actor_tests {
         );
         assert_eq!(
             decode_upsert_actor(&bytes, AddressContext::Mutation, CEILINGS),
-            Err(PayloadRejection::MissingKey("pause"))
+            Err(PayloadRejection::UnknownKey("flags".to_owned()))
         );
     }
 }

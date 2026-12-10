@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 
 mod approval;
+pub mod approval_codec;
 pub mod atomic_file;
 mod column_codec;
 pub use column_codec::{ColumnWriteContext, KeyframePolicy, ProductJournalReader};
@@ -54,15 +55,15 @@ pub use group_commit::{
     SettledSubmission, SubmissionId, SubmissionOutcome, UnsettledSubmissions,
 };
 pub use journal_fold::{JournalFoldHooks, ProductJournalFold};
-pub use journal_view::{JournalPrefix, JournalView, PREFIX_ORIGIN, PrefixHooks, ViewRow, ViewRows};
+pub use journal_view::{JournalView, PrefixSource, ViewRow, ViewRows};
 pub use live_feed::LiveFrame;
 pub use manifest::{
-    AuthoringCut, FailureParams, ManifestGroups, ManifestSchema, PlacementParams, RevisionContext,
-    RevisionContextError, RevisionStart, RunInputs, RunManifest, TimeParams, encode_run_inputs,
+    Creation, FailureParams, ManifestGroups, ManifestSchema, PlacementParams, RevisionContext,
+    RevisionContextError, RunInputs, RunManifest, TimeParams, encode_run_inputs,
 };
 pub use memory::{
     AppendBatch, AppendBatchError, AppendFailure, AppendRejectReason, AppendResult, MemoryStore,
-    PagePolicy, PagePolicyError, Receipt, RecordRef,
+    PagePolicy, PagePolicyError, PreparedAppend, Receipt, RecordRef,
 };
 pub use port::Store;
 pub use product_identity::{
@@ -73,12 +74,12 @@ pub use product_identity::{
 pub use product_journal::{
     ArrivalProjection, PositionedProjection, PositionedRecord, ProductJournalCodec,
     ProductRecordCodec, ProductRowCodec, ProductTransactionCodec, arrival_transaction,
-    authoring_cut_bytes, authoring_cut_from_bytes, display_key_bytes, display_key_from_bytes,
-    manifest_bytes, manifest_from_bytes, push_stamp, read_emission_body, reencodes_identically,
-    rehydrate_arrivals, rehydrate_published_arrivals, take_stamp,
+    creation_bytes, creation_from_bytes, display_key_bytes, display_key_from_bytes,
+    effect_outcome_arrival_owner, manifest_bytes, manifest_from_bytes, push_stamp,
+    reencodes_identically, rehydrate_arrivals, take_stamp,
 };
 pub use product_schema::{
-    DisplayKey, IncarnationId, OpaqueId, OperationId, ProductAuthoringCut, ProductStore,
+    DisplayKey, IncarnationId, OpaqueId, OperationId, ProductCreation, ProductStore,
     ProductTransaction, StreamId,
 };
 pub use query::{
@@ -88,37 +89,40 @@ pub use query::{
 pub use record::{
     ArrivalBody, ArrivalKey, ArrivalOrigin, BoundaryFact, BoundaryKey, BoundaryRecord, Class,
     ClassKey, DisplayRecord, EmissionFact, EncodedRow, ObservationBucket, ObservationFact,
-    ObservationItemKey, ObservationKey, ObservationRecord, OperationCoordinate, Record,
-    RecordHeader, RecordOrigin, RecordPosition, RecordRowCodec, StoreSchema, StructureFact,
-    StructureKey, StructureRecord,
+    ObservationItemKey, ObservationKey, ObservationRecord, Record, RecordHeader, RecordOrigin,
+    RecordRowCodec, StoreSchema, StructureFact, StructureKey, StructureRecord,
 };
 pub use record_codec::{
-    ACCOUNTING_FACT_TAG, CHECKPOINT_FACT_TAG, CHECKPOINT_KEY_TAG, DEAD_LETTER_FACT_TAG,
-    DIAGNOSTIC_FACT_TAG, EnvelopeOrigin, LIFECYCLE_FACT_TAG, OpaqueWitness, RECORD_VERSION,
+    ACCOUNTING_FACT_TAG, APPROVAL_OPENING_POSITION, ARRIVAL_KEY_TAG, CAPABILITY_ORIGIN_TAG,
+    CLASS_BOUNDARY, CLASS_OBSERVATION, DEAD_LETTER_FACT_TAG, DIAGNOSTIC_FACT_TAG,
+    EFFECT_OUTCOME_ORIGIN_TAG, EnvelopeOrigin, LIFECYCLE_FACT_TAG, OpaqueWitness, RECORD_VERSION,
     REPLAY_SESSION_FACT_TAG, RESTART_FACT_TAG, RecordCodecError, RecordEnvelope,
-    RecordIdentityCodec, decode_envelope, decode_many, encode_record, observation_fact_tag,
+    RecordIdentityCodec, STREAM_ITEM_KEY_TAG, decode_envelope, decode_many, encode_record,
+    observation_fact_tag,
 };
 pub use record_stamp_value::{record_stamp_from_value, record_stamp_value};
 pub use rehydrate::{JournalProjection, ProjectionRejection, RehydrateError, rehydrate};
 pub use sqlite::{
-    JOURNAL_FORMAT_VERSION, PreparedSqliteBatch, RecoveredSqliteTransactionStore,
-    RecoveringSqliteTransactionStore, SQLITE_FIXED_SCHEMA_VERSION, SqliteCommitError,
-    SqliteCommitGroupReceipt, SqliteCommitReceipt, SqliteCommitSequence,
+    ApprovalAddress, ApprovalOperationAddress, JOURNAL_FORMAT_VERSION, PendingAddresses,
+    PendingApproval, PendingOrdinal, PendingPortHead, PendingRecordKey, PendingSelection, PortKey,
+    PortSide, PreparedSqliteBatch, RecoveredSqliteTransactionStore,
+    RecoveringSqliteTransactionStore, SQLITE_FIXED_SCHEMA_VERSION, SelectionAddress,
+    SqliteCommitError, SqliteCommitGroupReceipt, SqliteCommitReceipt, SqliteCommitSequence,
     SqliteGroupCommitCandidate, SqliteJournal, SqliteJournalEntry, SqliteJournalError,
-    SqliteJournalSnapshot, SqlitePayloadChecksum, SqliteRecoveryError, SqliteRecoveryFailure,
-    SqliteRecoveryResult, SqliteTransactionCodec, SqliteTransactionGroupFailure,
-    SqliteTransactionGroupFailureReason, SqliteTransactionGroupReceipt, SqliteTransactionOpenError,
+    SqliteJournalErrorKind, SqliteJournalSnapshot, SqlitePayloadChecksum, SqliteRecoveryError,
+    SqliteRecoveryFailure, SqliteRecoveryResult, SqliteTransactionCodec,
+    SqliteTransactionGroupFailure, SqliteTransactionGroupFailureReason,
+    SqliteTransactionGroupReceipt, SqliteTransactionOpenError, surface_key_bytes,
 };
 pub use transaction::{
-    AtomicStoreTransactionPort, CheckpointOwnerConflict, CheckpointOwners, CommittedTransaction,
-    CrashDurableTransactionPort, EmptyTransaction, GroupCommitFailure, GroupTransactionPort,
-    RecordDigest, RecoveredTransactionModel, RecoveringTransactionModel, RecoveryTerminal,
-    StoreTransaction, StoreTransactionFailure, StoreTransactionFailureReason, StoreTransactionOp,
+    AtomicStoreTransactionPort, CommittedTransaction, CrashDurableTransactionPort,
+    EmptyTransaction, GroupCommitFailure, GroupTransactionPort, RecordDigest,
+    RecoveredTransactionModel, RecoveringTransactionModel, StoreTransaction,
+    StoreTransactionFailure, StoreTransactionFailureReason, StoreTransactionOp,
     StoreTransactionReceipt, StoreTransactionRef, StoreTransactionReject, TransactionAppend,
-    TransactionApproval, TransactionApprovalPhase, TransactionCheckpoint, TransactionObservation,
-    TransactionOutbox, TransactionOutboxPhase, TransactionRecoveryError,
-    TransactionRecoveryFailure, TransactionRecoveryPlan, TransactionRecoveryResult,
-    TransactionSchema,
+    TransactionApproval, TransactionApprovalPhase, TransactionObservation, TransactionOutbox,
+    TransactionOutboxPhase, TransactionRecoveryError, TransactionRecoveryFailure,
+    TransactionRecoveryPlan, TransactionRecoveryResult, TransactionSchema,
 };
 pub use transaction_codec::{
     APPEND_FRONTIER, TransactionCodecError, TransactionParts, TransactionValueCodec,
@@ -127,8 +131,8 @@ pub use transaction_codec::{
 
 pub use circular_core::EncodedPayload;
 
-pub use restart::{ProductRestartBody, RestartFacts, RestartReason, restart_facts, restart_record};
-pub use shutdown::{ProductShutdownBody, shutdown_record};
+pub use restart::{ProductRestartBody, RestartFacts, RestartReason, restart_record};
+pub use shutdown::{ProductShutdownBody, last_shutdown, shutdown_record};
 pub use stream_start::{ProductStreamStartBody, stream_start_record};
 
 mod record_segments;

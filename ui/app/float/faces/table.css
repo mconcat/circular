@@ -1,0 +1,86 @@
+.node .tp{padding:8px 12px 6px}
+
+/* One hero value (only when a total is declared): recessed meter well at top of table */
+.node .tp .hd{flex:none;display:flex;align-items:baseline;gap:8px;white-space:nowrap;min-width:0;overflow:hidden;margin:-8px -12px 0;padding:7px 12px 6px;background:var(--well);box-shadow:inset 0 1px 0 var(--well-hi)}
+.node .tp .hd .ins-hero{line-height:1;text-shadow:0 0 14px var(--em-halo)}
+.node[data-plate="paused"] .tp .hd .ins-hero,.node[data-plate="forced"] .tp .hd .ins-hero,
+.node[data-standing="sunken"] .tp .hd .ins-hero,.node[data-standing="outline"] .tp .hd .ins-hero{text-shadow:none}
+.node .tp .hd .ins-hero s{display:inline-block;text-decoration:none;white-space:pre;position:relative}
+/* Only the changed letters turn over. At the middle (90 ms) the new letter stands and the old one goes */
+.node .tp .hd .ins-hero s.f{animation:ins-flip .18s ease-in-out var(--d,0ms),tp-now .18s linear var(--d,0ms) backwards}
+.node .tp .hd .ins-hero s.f::after{content:attr(data-was);position:absolute;left:0;top:0;white-space:pre;color:var(--ink);animation:tp-was .18s linear var(--d,0ms) forwards}
+@keyframes tp-now{0%,49.9%{color:transparent}50%,100%{color:inherit}}
+@keyframes tp-was{0%,49.9%{opacity:1}50%,100%{opacity:0}}
+.node .tp .hd .vac{display:inline-block;flex:none;box-sizing:border-box;border:1px dashed var(--pr2);background:color-mix(in srgb,var(--panel) 50%,transparent);border-radius:2px}
+.node .tp .hd .pr{text-transform:uppercase;letter-spacing:.05em;padding:1px 5px;border-radius:2px;background:var(--bezel);box-shadow:inset 0 0 0 1px var(--well-rim)}
+.node .tp .rule{flex:none;height:1px;background:var(--well-rim);margin:0 -12px}
+
+/* The heads: machined bezel strip across the table width */
+.node .tp .heads{flex:none;position:relative;display:grid;column-gap:8px;align-items:end;margin:0 -12px;padding:4px 12px 4px;background:var(--bezel);border-bottom:1px solid var(--well-rim)}
+.node .tp:not(:has(.hd)):not(:has(.fx)):not(:has(.sv))>.heads:first-child{margin-top:-8px;padding-top:6px}
+.node .tp .rule+.heads,.node .tp .prev+.heads{padding-top:5px}
+.node .tp .heads>span{font:600 10px/12px var(--sans);color:var(--ink2);letter-spacing:.04em;text-transform:uppercase;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.node .tp .heads>span.n{text-align:right}
+/* Nested paths: one group head and a print bracket rule under it */
+.node .tp .heads>span.grp{grid-row:1;border-bottom:1px solid var(--well-rim);padding-bottom:2px;margin-bottom:2px;color:var(--pr3)}
+.node .tp .heads>.at{position:absolute;right:12px;bottom:4px;font:400 10.5px/12px var(--mono);letter-spacing:0;text-transform:none;color:var(--ink2);font-variant-numeric:tabular-nums;overflow:visible}
+.node .tp .heads>.mc{position:absolute;right:12px;bottom:4px;text-transform:none;overflow:visible}
+
+.node .tp .heads>.hidden-count{position:static;justify-self:end}
+
+/* Rows: ledger lines */
+.node .tp .rows{flex:1;min-height:0;overflow:hidden;position:relative}
+.node .tp .rec{position:relative;display:grid;column-gap:8px;height:20px;align-items:center;border-top:1px solid color-mix(in srgb,var(--well-rim) 65%,transparent);box-sizing:border-box}
+.node .tp .rec:first-child{border-top:none}
+.node .tp .rec.last{border-bottom:1px solid color-mix(in srgb,var(--well-rim) 65%,transparent)}
+.node .tp .rec:hover::after{content:"";position:absolute;inset:0 -12px;background:var(--rowh);pointer-events:none}
+/* A changed moment: emissive flash and 2px left accent bar */
+.node .tp .rec.fl::before{content:"";position:absolute;inset:0 -12px;pointer-events:none;border-left:2px solid var(--em-core);animation:tp-fl .5s ease-out both}
+@keyframes tp-fl{from{background:var(--em-fill)}to{background:transparent}}
+.node .tp .c.up{animation:ins-bump .5s;color:var(--ink);font-weight:500}
+.node .tp .c{white-space:nowrap;overflow:hidden;text-overflow:ellipsis;color:var(--ink)}
+.node .tp .c.k{font:500 11.5px/19px var(--mono);color:var(--ink)}
+.node .tp .c.n{font:500 11.5px/19px var(--mono);text-align:right;font-variant-numeric:tabular-nums;color:var(--ink)}
+.node .tp .c.m{font:400 11.5px/19px var(--mono);color:var(--em-core)}
+.node .tp .c.x{font:400 12px/19px var(--sans)}
+.node .tp .c.e{font:400 11.5px/19px var(--sans);color:var(--ink2)}
+.node .tp .c.nl{font:400 11.5px/19px var(--mono);color:var(--ink2)}
+.node .tp .c.na{font:400 11.5px/19px var(--mono);color:var(--pr2)}
+.node .tp .c.na.rn{text-align:right}
+.node .tp .one{grid-column:1/-1;display:flex;align-items:baseline;gap:6px;min-width:0;white-space:nowrap;overflow:hidden}
+.node .tp .one b{font:400 12px/19px var(--mono);color:var(--ink)}
+.node .tp .one span{font:400 12px/19px var(--sans);color:var(--ink2)}
+.node .tp .more{font:500 10px/18px var(--sans);color:var(--pr3);letter-spacing:.02em;border-top:1px solid var(--well-rim);margin:0 -12px;padding:0 12px;background:var(--bezel)}
+/* r3, a window not filled: the ledger lines that could stand, in print */
+.node .tp .rec.prt{background:color-mix(in srgb,var(--well) 35%,transparent)}
+.node .tp .rec.prt:hover::after{background:none}
+/* Under a failure or a value that is not a table, with no table before it, the declared columns' heads */
+.node .tp .fx+.heads,.node .tp .sv+.heads{margin-top:8px;border-top:1px solid var(--well-rim)}
+
+/* A failed emission: the record head's wall bar in the blocked colour */
+.node .tp .fx{flex:none;position:relative;padding-left:9px;display:grid;grid-template-columns:minmax(0,1fr) auto;grid-template-rows:16px 16px;min-width:0}
+.node .tp .rule+.fx,.node .tp .rule+.sv{margin-top:6px}
+.node .tp .fx::before{content:"";position:absolute;left:0;top:2px;bottom:2px;width:3px;border-radius:1px;background:var(--k-block)}
+.node .tp .fx .why{grid-column:1;grid-row:1/3;font:400 12px/16px var(--sans);color:var(--kt-block)}
+.node .tp .fx .at{grid-column:2;grid-row:2}
+.node .tp .fx .at,.node .tp .sv .at{margin-left:auto;flex:none;font:400 10.5px/16px var(--mono);color:var(--ink2);font-variant-numeric:tabular-nums}
+/* A value that is not a table: a print name and an ink value on one line */
+.node .tp .sv{flex:none;display:flex;align-items:baseline;gap:6px;white-space:nowrap;min-width:0;line-height:16px}
+.node .tp .sv .v{min-width:0;line-height:16px}
+.node .tp .sv .at{padding-left:4px}
+/* The previous record: under a failure or a value that is not a table */
+.node .tp .prev{flex:none;display:flex;align-items:baseline;gap:6px;margin-top:8px;line-height:12px}
+.node .tp .prev .at{font:400 10.5px/12px var(--mono);color:var(--ink2);font-variant-numeric:tabular-nums}
+.node .tp .sunk .c,.node .tp .sunk .c.k{color:var(--ink2)}
+/* No emission yet */
+.node .tp .nx{font:400 12px/19px var(--sans);color:var(--ink2)}
+/* assembly: machined recessed correlation slot gauge cells */
+.node .tp .slots{display:flex!important;gap:3px;align-items:center}
+.node .tp .slots b{width:9px;height:11px;box-sizing:border-box;border:1px solid var(--well-rim);border-radius:1.5px;background:var(--well);box-shadow:inset 0 1px 0 var(--well-hi);flex:none}
+.node .tp .slots em{font-style:normal;font:400 11.5px/19px var(--sans);color:var(--ink2);margin-left:6px;overflow:hidden;text-overflow:ellipsis}
+/* The far scale: a cropping window stands whole only at CROP_FAR and under */
+.node.ins-far .tp .heads>span,.node.ins-far .tp .hd .pr,.node.ins-far .tp .prev,.node.ins-far .tp .c,.node.ins-far .tp .one,
+.node.ins-far .tp .more,.node.ins-far .tp .fx span,.node.ins-far .tp .sv,.node.ins-far .tp .slots em{visibility:hidden}
+.node.ins-far .tp .slots b{visibility:visible}
+/* Reduced motion */
+@media (prefers-reduced-motion:reduce){.node .tp .rec.fl::before,.node .tp .c.up,.node .tp .hd .ins-hero s.f,.node .tp .hd .ins-hero s.f::after{animation:none}}

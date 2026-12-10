@@ -2,7 +2,7 @@ import { logCutFromValue } from '../../../protocol/src/replay-values.js';
 import { sameValue } from '@circular/protocol';
 import { recordRegistrations, recordQueryPageFromValue } from '../../../protocol/src/internal/record-values.js';
 
-export async function completeQuery(session, name, args, pageLimit, timeoutMs = 5000, since, lens) {
+export async function completeQuery(session, name, args, pageLimit, timeoutMs, since, lens) {
   if (!Number.isSafeInteger(pageLimit) || pageLimit <= 0) throw new Error('query page limit must be positive');
   const registration=Object.hasOwn(recordRegistrations,name) ? recordRegistrations[name] : undefined;
   if (registration) registration.args(args);

@@ -13,8 +13,9 @@ import { pathToFileURL } from "node:url";
 import { connectOwnerLocal } from "@circular/client/owner-local";
 import { establish } from "@circular/client";
 import { openSubscription } from "@circular/client/subscription";
-import { CLASSIFICATIONS, OBSERVATION_MOUNTS } from "./graph.mjs";
-import { INGRESS_MOUNTS, SIGNALS } from "./source-adapter.mjs";
+import { standingRow, siteOf } from "../../cli/session.mjs";
+import { CLASSIFICATIONS, OBSERVATION_MOUNTS } from "./prepare.mjs";
+import { SIGNAL_PATHS, SIGNALS } from "./source-adapter.mjs";
 
 const CEILINGS = Object.freeze({
   maximumBytes: 1 << 20,
@@ -24,10 +25,12 @@ const CEILINGS = Object.freeze({
 });
 
 function parseArguments(argv) {
-  const options = { timeoutMs: 15000 };
+  const options = { timeoutMs: 15000, scope: "agent-session-monitor" };
   for (let index = 0; index < argv.length; index += 1) {
     const argument = argv[index];
     if (argument === "--state") options.state = argv[(index += 1)];
+    else if (argument === "--pipeline") options.pipeline = argv[(index += 1)];
+    else if (argument === "--scope") options.scope = argv[(index += 1)];
     else if (argument === "--signal") options.signal = argv[(index += 1)];
     else if (argument === "--expect") options.expect = argv[(index += 1)];
     else if (argument === "--sample") options.sample = argv[(index += 1)];
@@ -38,8 +41,9 @@ function parseArguments(argv) {
     else return null;
   }
   if (!options.state || !SIGNALS.includes(options.signal) || !CLASSIFICATIONS.includes(options.expect)) return null;
+  if (typeof options.pipeline !== "string" || !/^[0-9a-f]{64}$/.test(options.pipeline)) return null;
   if (!Number.isSafeInteger(options.timeoutMs) || options.timeoutMs <= 0) return null;
-  if (options.sample && (!options.bind || !options.bearerFile)) return null;
+  if (options.sample && !options.bind) return null;
   return options;
 }
 
@@ -47,17 +51,20 @@ const jsonable = (_key, item) => typeof item === "bigint" ? `${item}` : item;
 const textOf = (value) => JSON.stringify(value, jsonable);
 
 async function injectSample(options) {
-  let token = fs.readFileSync(path.resolve(options.bearerFile), "utf8");
-  if (token.endsWith("\n")) token = token.slice(0, -1);
-  if (!token) throw new Error("--bearer-file must name a nonempty UTF-8 bearer value");
+  const headers = {
+    "Content-Type": "application/json",
+    "Idempotency-Key": `agent-session-monitor-${randomUUID()}`,
+  };
+  if (options.bearerFile !== undefined) {
+    let token = fs.readFileSync(path.resolve(options.bearerFile), "utf8");
+    if (token.endsWith("\n")) token = token.slice(0, -1);
+    if (!token) throw new Error("--bearer-file must point to a file containing a nonempty UTF-8 bearer value");
+    headers.Authorization = `Bearer ${token}`;
+  }
   const body = fs.readFileSync(path.resolve(options.sample));
-  const response = await fetch(`http://${options.bind}/v1/ingress/${INGRESS_MOUNTS[options.signal]}`, {
+  const response = await fetch(`http://${options.bind}${SIGNAL_PATHS[options.signal]}`, {
     method: "POST",
-    headers: {
-      Authorization: `Bearer ${token}`,
-      "Content-Type": "application/json",
-      "Idempotency-Key": `agent-session-monitor-${randomUUID()}`,
-    },
+    headers,
     body,
   });
   if (response.status !== 202) {
@@ -66,9 +73,30 @@ async function injectSample(options) {
   }
 }
 
+/**
+ * The `--pipeline` row of the daemon session's `pipeline.roots`, read once it has left `opening`: the socket
+ * opens before the root does, so the Hello that follows is answered at once. A value no row carries, and a
+ * row with no identity, throw with what the list says.
+ */
+async function pipelineRow(options) {
+  const daemon = await establish(await connectOwnerLocal({ root: options.state, socketName: "daemon.sock" }),
+    { hello: { target: { kind: "Daemon" }, requestedRoles: [1n] }, resourceCeilings: CEILINGS, requestTimeoutMs: 5000 });
+  let row;
+  try { row = await standingRow(daemon, (rows) => rows.find((candidate) => siteOf(candidate) === options.pipeline) ?? null); }
+  finally { await daemon.goodbye().catch(() => daemon.close()); }
+  if (row === null) throw new Error(`pipeline ${options.pipeline} was not found on this daemon (circular pipeline list --state ${options.state})`);
+  if (row.project === null) {
+    throw Object.assign(new Error(`site ${row.site} did not open: code ${row.failure.value}, ${row.failure_detail.code}`),
+      { code: row.failure.value });
+  }
+  return row;
+}
+
 export async function liveSmoke(options) {
+  const { project } = await pipelineRow(options);
   const transport = await connectOwnerLocal({ root: options.state, socketName: "daemon.sock" });
-  const session = await establish(transport, { hello: { requestedRoles: [1n, 4n, [2n, []]] },
+  const session = await establish(transport, { hello: { target: { kind: "Pipeline", project },
+    requestedRoles: [1n, 4n, [2n, []]] },
     resourceCeilings: CEILINGS,
     requestTimeoutMs: 5000,
   });
@@ -79,7 +107,6 @@ export async function liveSmoke(options) {
     if (options.sample) await injectSample(options);
 
     const wantedActor = `observed_${options.signal}`;
-    const joinActor = `parse_${options.signal}`;
     const deadline = Date.now() + options.timeoutMs;
     let frames = 0;
     const candidates = [];
@@ -90,10 +117,11 @@ export async function liveSmoke(options) {
       const frame = await feed.receive(Math.min(1000, Math.max(1, deadline - Date.now())));
       if (frame === null) continue;
       frames += 1;
+      if (textOf(frame.payload?.actor?.scope) !== textOf([[1n, options.scope ?? 'agent-session-monitor']])) continue;
       const actor = frame.payload?.actor?.local;
       const body = frame.payload?.body;
       if (typeof actor === "string") visitedActors.push(actor);
-      if (actor === joinActor && options.contains !== undefined && textOf(body).includes(options.contains)) {
+      if (options.contains !== undefined && textOf(body).includes(options.contains)) {
         containsMatched = true;
       }
       if (actor === wantedActor) {
@@ -126,9 +154,9 @@ async function main() {
   const options = parseArguments(process.argv.slice(2));
   if (options === null) {
     console.error(
-      "usage: node live-smoke.mjs --state <daemon state> --signal <logs|metrics> "
+      "usage: node live-smoke.mjs --state <daemon state> --pipeline <hex> --signal <logs|metrics> "
         + "--expect <normal|warning|error|unclassified> "
-        + "[--sample file --bind host:port --bearer-file file] [--contains text] [--timeout-ms n]",
+        + "[--sample file --bind host:port [--bearer-file file]] [--contains text] [--timeout-ms n]",
     );
     return 2;
   }

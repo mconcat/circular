@@ -1,0 +1,368 @@
+:root {
+  --w-ak: 1;
+  --w-edge-a: 0;
+  --w-edge-w: .5px;
+  --w-term-edge-a: .14;
+  --w-stop-a: .22;
+  --w-sink-term: 79%;
+  --w-sink-paper: 50%;
+}
+:root[data-theme="dark"] {
+  --w-ak: 1.4;
+  --w-edge-a: .16;
+  --w-edge-w: 1px;
+  --w-term-edge-a: .24;
+  --w-stop-a: .10;
+  --w-sink-term: 35%;
+  --w-sink-paper: 35%;
+}
+.node, .float-journal, .float-secrets {
+  position: absolute;
+  left: 0;
+  top: 0;
+  transform-origin: 0 0;
+  pointer-events: auto;
+  --band-h: 0px;
+  --dk: 1;
+  --w-sc: var(--shadow-ink);
+  --w-gap: 0 0 0 2px var(--paper);
+  --w-edge: 0 0 0 var(--w-edge-w) rgb(from var(--ink) r g b / var(--w-edge-a));
+  --w-ring: var(--w-edge), var(--w-gap);
+  --w-s0: 0 calc(24px * var(--dk)) calc(38px * var(--dk)) calc(-16px * var(--dk)) rgb(from var(--w-sc) r g b / calc(.5 * var(--w-ak))), 0 3px 7px -3px rgb(from var(--w-sc) r g b / calc(.24 * var(--w-ak)));
+  --w-s1: 0 calc(34px * var(--dk)) calc(50px * var(--dk)) calc(-18px * var(--dk)) rgb(from var(--w-sc) r g b / calc(.56 * var(--w-ak))), 0 4px 11px -4px rgb(from var(--w-sc) r g b / calc(.28 * var(--w-ak)));
+  --w-p0: 0 calc(16px * var(--dk)) calc(26px * var(--dk)) calc(-11px * var(--dk)) rgb(from var(--w-sc) r g b / calc(.34 * var(--w-ak))), 0 1px 3px rgb(from var(--w-sc) r g b / calc(.12 * var(--w-ak)));
+  --w-p1: 0 calc(24px * var(--dk)) calc(36px * var(--dk)) calc(-14px * var(--dk)) rgb(from var(--w-sc) r g b / calc(.40 * var(--w-ak))), 0 3px 6px rgb(from var(--w-sc) r g b / calc(.14 * var(--w-ak)));
+  --w-dr: 0 42px 62px -25px rgb(from var(--w-sc) r g b / calc(.55 * var(--w-ak))), 0 7px 17px -6px rgb(from var(--w-sc) r g b / calc(.3 * var(--w-ak)));
+  --w-stop: 0 0 0 1px rgb(from var(--ink) r g b / var(--w-stop-a));
+  --w-band: var(--w-p0);
+}
+.node::before, .float-journal::before, .float-secrets::before {
+  content: "";
+  position: absolute;
+  left: 0;
+  right: 0;
+  top: 0;
+  bottom: calc(-1 * var(--band-h));
+  z-index: -1;
+  pointer-events: none;
+  border-radius: 3px;
+  box-shadow: var(--w-band);
+  transition: box-shadow .2s;
+}
+.node .rim {
+  position: absolute;
+  inset: -13px;
+  bottom: calc(-13px - var(--band-h));
+  border-radius: 4px;
+  cursor: crosshair;
+}
+.node .rim::after {
+  content: "";
+  position: absolute;
+  inset: 8px;
+  border: 1px solid transparent;
+  border-radius: 2px;
+  transition: border-color .12s;
+}
+.node:hover .rim::after { border-color: rgb(from var(--ink) r g b / .22); }
+.node[data-key-owner] .rim::after { border-color: transparent; box-shadow: 0 0 0 calc(1.5px / var(--kcs, 1)) var(--ink); }
+.node .face:focus { outline: none; }
+.node.target .rim::after { border-color: var(--k-req); border-width: 2px; }
+/* The body crops its face at a zoom stage and never scrolls it: `clip`, not `hidden`, so a field's caret or the
+   field Tab reaches in a cropped face does not move the face inside its body (as the stage, tokens.css). */
+.node .window-body, .float-journal .window-body, .float-secrets .window-body {
+  position: relative;
+  width: 100%;
+  height: 100%;
+  overflow: clip;
+  background: var(--panel);
+  box-shadow: var(--w-ring);
+  transition: box-shadow .2s, transform .2s, background-color .3s, color .3s;
+}
+/* The face stays at its declared size while the window-body clips it at a zoom stage. */
+.node .face { position: relative; overflow: hidden; }
+.node[data-material="glyph"] { --w-band: none; }
+.node[data-material="glyph"] .rim, .node[data-material="glyph"] .rim::after { border-radius: 50%; }
+.node[data-material="glyph"] .window-body { border-radius: 50%; background: transparent; box-shadow: none; overflow: visible; color: var(--ink); }
+.node[data-material="glyph"] .face { overflow: visible; cursor: grab; }
+.node[data-standing="sunken"][data-material="glyph"] .window-body { box-shadow: none !important; }
+.node[data-material="glyph"] .grip { display: none; }
+.node .band {
+  position: absolute;
+  left: 0;
+  right: 0;
+  top: 100%;
+  height: var(--band-h);
+  transition: transform .2s;
+}
+.node[data-material="screen"] { --w-band: var(--w-s0); }
+.node[data-material="screen"] .window-body {
+  border-radius: 3px 3px 0 0;
+  background: var(--term);
+  color: var(--term-fg);
+}
+.node[data-material="screen"] .window-body::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  pointer-events: none;
+  box-shadow: inset 0 0 0 1px rgb(from var(--term-fg) r g b / var(--w-term-edge-a));
+}
+.node[data-material="screen"] .rim::after { border-radius: 8px; }
+.node[data-material="paper"] .window-body { background: var(--panel); }
+.node[data-material="paper"] .node-viewer {
+  padding: 8px;
+  font: 400 var(--fs-read)/var(--lh-read) var(--sans);
+}
+.node:hover { --w-band: var(--w-p1); }
+.node[data-material="screen"]:hover { --w-band: var(--w-s1); }
+.node:hover:not(.focused):not([data-standing="sunken"]):not([data-standing="outline"]):not([data-material="none"]):not([data-material="grow"]):not([data-material="glyph"]):not(.z-far) .window-body,
+.node:hover:not(.focused):not([data-standing="sunken"]):not([data-standing="outline"]):not([data-material="none"]):not([data-material="grow"]):not([data-material="glyph"]):not(.z-far) .band {
+  transform: translateY(-1px);
+}
+.node[data-standing="sunken"] { --w-band: none; }
+.node[data-standing="sunken"] .window-body { box-shadow: var(--w-stop); }
+.node[data-standing="sunken"][data-material="screen"] .window-body {
+  background: color-mix(in srgb, var(--term) var(--w-sink-term), var(--paper));
+  color: color-mix(in srgb, var(--term-fg) 86%, var(--term));
+}
+.node[data-standing="sunken"][data-material="screen"] .window-body::after {
+  box-shadow: inset 0 0 0 1px rgb(from var(--term-fg) r g b / calc(var(--w-term-edge-a) * .3));
+}
+.node[data-standing="sunken"][data-material="paper"] .window-body {
+  background: color-mix(in srgb, var(--panel) var(--w-sink-paper), var(--paper));
+}
+.node[data-standing="outline"]:not([data-material="glyph"]) { --w-band: none; }
+.node[data-standing="outline"]:not([data-material="glyph"]) .window-body {
+  background: transparent;
+  box-shadow: var(--w-stop);
+  color: var(--ink2);
+}
+.node.z-far { --w-band: none; }
+.node.z-far .window-body { box-shadow: none; transform: none; }
+.node.z-far .rim::after { border-color: transparent; }
+.node.dragging:not([data-standing="sunken"]):not([data-standing="outline"]):not([data-material="none"]):not([data-material="glyph"]):not(.z-far) { --w-band: var(--w-dr); }
+.node.dragging .window-body, .node.dragging .band { transform: translateY(-3px); }
+.node .grip { position: absolute; right: calc(-8px * var(--grip-k, 1)); bottom: calc(-8px * var(--grip-k, 1) - var(--band-h)); width: calc(16px * var(--grip-k, 1)); height: calc(16px * var(--grip-k, 1) + var(--band-h)); cursor: nwse-resize; opacity: 0; transition: opacity .12s; }
+.node:hover .grip, .node.touched .grip { opacity: 1; }
+.node .grip::after { content: ""; position: absolute; right: calc(8px * var(--grip-k, 1)); bottom: calc(8px * var(--grip-k, 1) + var(--band-h)); width: 6px; height: 6px; border-right: 1.5px solid var(--ink3); border-bottom: 1.5px solid var(--ink3); pointer-events: none; }
+.node.touched .grip::after { right: calc(-1.5px * var(--grip-k, 1)); bottom: calc(-1.5px * var(--grip-k, 1)); width: calc(6px * var(--grip-k, 1)); height: calc(6px * var(--grip-k, 1)); border-right-width: calc(1.5px * var(--grip-k, 1)); border-bottom-width: calc(1.5px * var(--grip-k, 1)); }
+.node.z-far .grip { display: none; }
+.node:not([data-key-owner]) .node-viewer { cursor: grab; user-select: none; -webkit-user-select: none; }
+/* Far out the screen's letters cannot be read, so a drag there still moves the window, as on every body. */
+.node.z-far:not([data-key-owner]) .node-viewer iframe { pointer-events: none; }
+.node-viewer {
+  display: flex;
+  flex-direction: column;
+  box-sizing: border-box;
+  width: 100%;
+  height: 100%;
+  min-width: 0;
+  min-height: 0;
+  font: 400 var(--fs-term)/var(--lh-term) var(--mono);
+  user-select: text;
+  -webkit-user-select: text;
+}
+.node-viewer .viewer-message {
+  flex: none;
+  font: 400 var(--fs-read)/var(--lh-read) var(--sans);
+  color: inherit;
+}
+.node-viewer button {
+  font: 400 var(--fs-read)/var(--lh-read) var(--sans);
+  color: inherit;
+  background: transparent;
+  border: 1px solid var(--line);
+}
+.node-viewer .terminal-slot {
+  display: flex;
+  flex-direction: column;
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow: clip;
+  border: 1px solid var(--line);
+  border-radius: 5px;
+}
+.node-viewer .terminal-screen {
+  display: block;
+  flex: 1 1 auto;
+  min-height: 0;
+  width: 100%;
+  border: 0;
+}
+.node-viewer .terminal-foot {
+  display: flex;
+  flex-direction: column;
+  flex: none;
+  gap: 4px;
+}
+.node-viewer .terminal-status,
+.node-viewer .terminal-input {
+  flex: none;
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+.node-viewer .terminal-input { min-height: 1lh; }
+.node-viewer [data-terminal="history"] { margin: auto; }
+.node-viewer .terminal-slot { background: inherit; }
+.node-viewer .terminal-foot { position: relative; top: calc((var(--vis, 1) - 1) * 100%); padding: 0 6px 4px; }
+.node.z-crop .node-viewer:has(> .terminal-foot) { container-type: size; }
+.node.z-crop .node-viewer .terminal-slot { clip-path: inset(0 0 calc((1 - var(--vis, 1)) * 100cqh) 0); }
+.node-viewer .terminal-status,
+.node-viewer .terminal-input {
+  font: 400 var(--fs-term)/var(--lh-term) var(--mono);
+  color: var(--term-dim);
+}
+.node-viewer [data-terminal="enable"] { position: absolute; top: 6px; right: calc(8px + (1 - var(--vis, 1)) * 100%); z-index: 1; padding: 1px 7px;
+  border-radius: 3px; background: var(--term); border-color: var(--term-dim); cursor: pointer; }
+/* Not observed now: what a body's embedded surface last drew stays as the last observation, faint,
+   never as the present; the body's own lines stay plain. No view is named — any body's frame or bitmap. */
+.node[data-standing="outline"] .node-viewer :is(iframe, canvas, img, video) { opacity: .38; }
+
+.window-plates {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  overflow: hidden;
+  z-index: 2147482000;
+}
+.plate {
+  position: absolute;
+  left: 0;
+  top: 0;
+  display: flex;
+  gap: 6px;
+  align-items: baseline;
+  white-space: nowrap;
+  font: 400 var(--fs-read)/var(--lh-read) var(--sans);
+  color: var(--ink2);
+  transform-origin: 0 0;
+}
+.window-plates .plate {
+  pointer-events: auto;
+  padding: 2px 6px 2px 5px;
+  background: color-mix(in srgb, var(--paper2) 94%, transparent);
+  border-left: 3px solid rgb(from var(--ink) r g b / .14);
+  box-shadow: 0 1px 0 rgb(from var(--ink) r g b / .08);
+}
+.window-plates .plate { cursor: grab; }
+.window-plates .plate.dragging { cursor: grabbing; }
+.plate b { font-weight: 600; color: var(--ink); }
+.window-plates .plate > input { display: block; box-sizing: border-box; field-sizing: content; min-width: 4ch; margin: 0;
+  padding: 0 2px; border: 0; border-radius: 0; outline: 1px solid var(--line); background: var(--panel);
+  font: inherit; font-weight: 600; color: var(--ink); caret-color: var(--ink); cursor: text; }
+.window-plates .plate > input + b { display: none; }
+.window-plates .plate i { font-style: normal; font-family: var(--mono); color: var(--ink2); }
+.window-plates .plate i.x { color: var(--kt-block); }
+.plate .st { font-variant-numeric: tabular-nums; }
+.plate :empty { display: none; }
+.plate[data-standing="sunken"] { border-left-color: var(--ink); }
+.plate[data-standing="sunken"] .st { color: var(--ink); font-weight: 600; }
+.plate[data-tone="hum"] { border-left-color: var(--k-hum); }
+.plate[data-tone="hum"] .st { color: var(--kt-hum); font-weight: 600; }
+.plate[data-plate="paused"], .plate[data-plate="forced"] { border-left-color: var(--ink); }
+.plate[data-plate="paused"] .st, .plate[data-plate="forced"] .st { color: var(--ink); font-weight: 600; }
+.window-plates .plate[data-plate="forced"] { padding-left: 12px;
+  box-shadow: 0 1px 0 rgb(from var(--ink) r g b / .08), inset 4px 0 0 var(--paper2), inset 7px 0 0 var(--ink); }
+.window-plates .plate:is([data-plate="failed"], [data-plate="innerFailed"]) { border-left-color: var(--k-block); }
+.plate:is([data-plate="failed"], [data-plate="innerFailed"]) .st { color: var(--kt-block); font-weight: 600; }
+.window-plates .plate i.role { font-size: 10.5px; line-height: 14px; }
+.window-plates .plate[data-plate="unobserved"] { border-left: 3px dashed rgb(from var(--ink) r g b / .42); }
+.plate[data-plate="unobserved"] b { font-weight: 400; color: var(--ink2); }
+.plate[data-plate="unobserved"] .st { color: var(--ink2); }
+.plate[data-plate] .ph { font-family: var(--mono); color: var(--ink2); }
+
+/* Opacity keeps an opening embedded document able to receive focus. */
+.node.gh::before { box-shadow: none; }
+.node.gh .window-body {
+  background: transparent;
+  box-shadow: none;
+  outline: 1px dashed color-mix(in srgb, var(--ink) 42%, transparent);
+  outline-offset: -1px;
+}
+:root[data-theme="dark"] .node.gh .window-body { outline-color: color-mix(in srgb, var(--ink) 32%, transparent); }
+.node.gh .face > * { opacity: 0 !important; }
+.node.l1 .face > * > * { opacity: 0 !important; }
+.node.gh .band { visibility: hidden; }
+.plate.gh-p { opacity: .42 !important; }
+.plate.gh-p b { font-weight: 400; }
+@media (prefers-reduced-motion: reduce) {
+  .node .window-body, .node .rim::after, .node .band, .node .grip { transition: none; }
+}
+
+.float-stage[data-owner="canvas"] .plate[aria-pressed="true"],
+.window-plates .plate.selected { background: var(--ink); box-shadow: none; }
+.float-stage[data-owner="canvas"] .plate[aria-pressed="true"] b,
+.window-plates .plate.selected b { color: var(--paper2); }
+.float-stage[data-owner="canvas"] .plate[aria-pressed="true"] :is(.st, .ph, i),
+.window-plates .plate.selected :is(.st, .ph, i) { color: color-mix(in srgb, var(--paper2) 78%, var(--ink)); }
+.node.selected .rim::after { border-color: var(--k-req); border-width: 1.5px; }
+
+/* Inline text card editor for `text` actors (`parts/window.mjs` `editText`). */
+.inline-text-editor {
+  position: absolute;
+  inset: 0;
+  z-index: 30;
+  display: flex;
+  flex-direction: column;
+  background: var(--panel);
+  color: var(--ink);
+  font: 12px/1.45 var(--sans);
+}
+.inline-text-editor textarea {
+  flex: 1;
+  min-height: 0;
+  width: 100%;
+  box-sizing: border-box;
+  border: 0;
+  outline: none;
+  resize: none;
+  padding: 10px 12px;
+  background: var(--paper);
+  color: var(--ink);
+  font: 12.5px/1.5 var(--sans);
+}
+.inline-text-editor[data-format="json"] textarea { font: 11.5px/1.5 var(--mono); }
+.inline-text-editor .ite-bar {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 8px;
+  border-top: 1px solid var(--line);
+  background: var(--paper2);
+  font: 11px/1.2 var(--mono);
+}
+.inline-text-editor .ite-badge {
+  color: var(--ink2);
+  text-transform: uppercase;
+  font-size: 10px;
+  letter-spacing: .04em;
+}
+.inline-text-editor .ite-err {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--kt-block);
+}
+.inline-text-editor .ite-spacer { flex: 1; }
+.inline-text-editor button {
+  background: transparent;
+  border: 1px solid var(--line);
+  border-radius: 2px;
+  padding: 2px 8px;
+  color: var(--ink2);
+  font: 11px/1.3 var(--sans);
+  cursor: pointer;
+}
+.inline-text-editor button:hover, .inline-text-editor button:focus-visible {
+  color: var(--ink);
+  border-color: var(--ink2);
+}
+.inline-text-editor button.primary {
+  background: var(--ink);
+  color: var(--panel);
+  border-color: var(--ink);
+}

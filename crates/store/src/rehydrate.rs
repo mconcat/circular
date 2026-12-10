@@ -85,8 +85,8 @@ mod tests {
     use crate::record::{Record, RecordOrigin, StoreSchema};
     use crate::sqlite::{RecoveringSqliteTransactionStore, SqliteJournal, SqliteTransactionCodec};
     use crate::transaction::{
-        CheckpointOwners, RecoveryTerminal, StoreTransaction, StoreTransactionOp,
-        TransactionAppend, TransactionSchema,
+        StoreTransaction, StoreTransactionOp, TransactionAppend, TransactionObservation,
+        TransactionSchema,
     };
     use circular_core::{ProducerIdentity, Sequence, Stamp, StreamIdentity, Tick};
     use std::convert::Infallible;
@@ -144,11 +144,6 @@ mod tests {
             ApprovalKey,
             Approval,
             ApprovalTicket,
-            ActorId,
-            Incarnation,
-            CheckpointStamp,
-            CheckpointState,
-            Outcome,
             ObservationKey,
             Observation,
         );
@@ -156,13 +151,13 @@ mod tests {
 
     fn manifest_record(run: Id) -> Record<Store3> {
         use crate::manifest::{
-            FailureParams, ManifestGroups, PlacementParams, RevisionContext, RevisionStart,
-            RunInputs, RunManifest, TimeParams,
+            FailureParams, ManifestGroups, PlacementParams, RevisionContext, RunInputs,
+            RunManifest, TimeParams,
         };
         use circular_core::{NonZeroTicks, TicksPerSecond, TimeSourceKind, TimeSourcePlan};
 
-        let revision = RevisionContext::try_new(RevisionStart::Fresh(1), Vec::new())
-            .expect("an empty grant has no duplicates");
+        let revision =
+            RevisionContext::try_new(1, Vec::new()).expect("an empty grant has no duplicates");
         let groups = ManifestGroups::new(
             TimeParams::new(
                 TicksPerSecond::new(1_000).expect("fixed resolution"),
@@ -182,7 +177,7 @@ mod tests {
                 Tick::new(0),
                 Id(1),
                 Sequence::FIRST,
-                circular_core::RevisionEpochId::new(1).expect("first revision"),
+                circular_core::RevisionEpochId::new(1),
             ),
             RunManifest::new(run, groups),
         ))
@@ -210,7 +205,7 @@ mod tests {
                                 Tick::new(index),
                                 Id(7),
                                 Sequence::new(index).expect("fixture sequence"),
-                                circular_core::RevisionEpochId::new(1).expect("first revision"),
+                                circular_core::RevisionEpochId::new(1),
                             ),
                             RecordOrigin::Actor(7),
                             crate::record::ArrivalOrigin::TimerFire { timer: index },
@@ -241,7 +236,7 @@ mod tests {
             Failure,
             Versions,
             RevisionId,
-            AuthoringCut,
+            Creation,
             ScopeId,
             GrantSet,
             InputValue,
@@ -251,6 +246,12 @@ mod tests {
     }
 
     impl StoreSchema for Store3 {
+        type CapabilitySender = u64;
+        type CapabilityQuestion = u64;
+        type CapabilityRight = bool;
+        fn capability_is_answer(right: &bool) -> bool {
+            *right
+        }
         u64_types!(
             Incarnation,
             ActorId,
@@ -262,7 +263,6 @@ mod tests {
             ExternalOrigin,
             EffectTerm,
             EffectOutcome,
-            GraphRevision,
             ObservationPayload,
         );
         type DisplayKey = u64;
@@ -309,8 +309,7 @@ mod tests {
             let recovering = RecoveringSqliteTransactionStore::<Txn, Codec>::open(&database, Codec)
                 .expect("open");
             let mut store = match recovering.recover(
-                &CheckpointOwners::default(),
-                |_, _| -> Result<RecoveryTerminal<Txn>, Infallible> {
+                |_, _| -> Result<TransactionObservation<Txn>, Infallible> {
                     unreachable!("an append-only fixture has no submitted outbox")
                 },
             ) {

@@ -1,4 +1,5 @@
 
+pub(crate) mod admission;
 pub mod fold;
 pub mod ledger;
 pub mod projection;

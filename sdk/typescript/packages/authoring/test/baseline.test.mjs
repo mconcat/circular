@@ -17,30 +17,31 @@ test("a bundle without modules rejects in the prepass with its diagnostic", () =
 
 const currentBundle = (source) => ({ entry: "main.ts", modules: new Map([["main.ts", source]]) });
 
-test("authoring that uses the current namespace beyond its lookups rejects in the prepass", () => {
+test("current namespace members pass the prepass while iteration and namespace values reject", () => {
   const attempts = [
-    'import cur from "circular:current"; cur.refresh();',
-    'import cur from "circular:current"; cur.close();',
-    'import cur from "circular:current"; cur.current();',
-    'import cur from "circular:current"; cur["refresh"]();',
-    'import cur from "circular:current"; export let held = cur.refresh;',
-    'import cur from "circular:current"; for await (const update of cur) { }',
-    'import cur from "circular:current"; const tracker = cur; tracker.refresh();',
-    'import * as cur from "circular:current"; cur.refresh();',
-    'import * as cur from "circular:current"; for await (const update of cur) { }',
-    'import { current } from "circular:current"; current.refresh();',
-    'import { current as tracker } from "circular:current"; tracker.close();',
-    'import { current } from "circular:current"; for await (const update of current) { }',
+    ['import cur from "circular:current"; cur.refresh();', "complete"],
+    ['import cur from "circular:current"; cur.close();', "complete"],
+    ['import cur from "circular:current"; cur.current();', "complete"],
+    ['import cur from "circular:current"; cur["refresh"]();', "complete"],
+    ['import cur from "circular:current"; export let held = cur.refresh;', "complete"],
+    ['import cur from "circular:current"; for await (const update of cur) { }', "rejected"],
+    ['import cur from "circular:current"; const tracker = cur; tracker.refresh();', "rejected"],
+    ['import * as cur from "circular:current"; cur.refresh();', "complete"],
+    ['import * as cur from "circular:current"; for await (const update of cur) { }', "rejected"],
+    ['import { current } from "circular:current"; current.refresh();', "complete"],
+    ['import { current as tracker } from "circular:current"; tracker.close();', "complete"],
+    ['import { current } from "circular:current"; for await (const update of current) { }', "rejected"],
   ];
-  for (const attempt of attempts) {
+  for (const [attempt, status] of attempts) {
     const result = semanticPrepass(currentBundle(attempt), {}, {});
-    assert.equal(result.status, "rejected", attempt);
+    assert.equal(result.status, status, attempt);
+    if (status === "complete") continue;
     assert.deepEqual(diagnosticMessages(result), [
       "authoring.current.namespace-use-not-supported",
     ], attempt);
     assert.equal(result.diagnostics[0].phase, "Prepass", attempt);
     assert.equal(result.diagnostics[0].primary.span.source, "main.ts", attempt);
-    assert.match(result.diagnostics[0].args[0], /take a complete snapshot again/, attempt);
+    assert.match(result.diagnostics[0].args[0], /Take another complete snapshot/, attempt);
   }
 });
 
@@ -48,7 +49,7 @@ test("explicit resnapshot authoring keeps passing the prepass unchanged", () => 
   const accepted = [
     'import { x } from "circular:current"; x.setFlags({ bypass: false, mute: true, pause: false });',
     'import { current } from "circular:current";\nimport { note } from "@circular/core"; export let n = note({refs:[current.actor("x")],text:"kept"});\n',
-    'import { json } from "@circular/core"; export let source = json({ value: "kept" });',
+    'import { text } from "@circular/core"; export let source = text({ text: "kept" });',
   ];
   for (const source of accepted) {
     const result = semanticPrepass(currentBundle(source), {}, {});
@@ -58,11 +59,11 @@ test("explicit resnapshot authoring keeps passing the prepass unchanged", () => 
 
 test("a generated program still round-trips through the prepass byte for byte", () => {
   const generated = generateProgram([{
-    kind: "UpsertActor", actor: { arm: "epochLocal", value: { scope: [], local: "source" } },
-    declaration: { actorType: "json", config: { value: "editable" }, flags: { bypass: false, mute: false, pause: false } },
+    kind: "UpsertActor", actor: { arm: "absolute", value: { scope: [], local: "source" } },
+    declaration: { actorType: "text", config: { text: "editable" } },
   }], {
     sdkVersion: "0.1.0", specSet: new Uint8Array([3]),
-    bindings: createProviderBindingRegistry({ bindings: [{ actorTypeId: "json", importSpecifier: "@circular/core", constructorExport: "json" }] }),
+    bindings: createProviderBindingRegistry({ bindings: [{ actorTypeId: "text", importSpecifier: "@circular/core", constructorExport: "text" }] }),
   });
   assert.equal(generated.status, "complete");
   const before = new TextDecoder().decode(generated.value.program.modules.get("main.ts"));

@@ -1,0 +1,55 @@
+#ground-note:has(.setup-walk) { overflow: auto; place-items: safe center; }
+#ground-note .setup-walk {
+  width: min(452px, calc(100vw - 24px));
+  display: flex; flex-direction: column; gap: 5px; outline: none;
+}
+#ground-note .setup-walk h2 {
+  display: flex; gap: 10px; align-items: baseline; margin: 0 0 2px; font: inherit; font-weight: 600; color: var(--ink);
+}
+#ground-note .setup-walk h2 span { font: 400 var(--fs-term)/var(--lh-term) var(--mono); color: var(--ink2); }
+:is(#ground-note .setup-walk, .float-sheet.settings) .candidate {
+  display: grid; gap: 10px; align-items: baseline;
+}
+#ground-note .setup-walk .candidate { grid-template-columns: minmax(54px, auto) minmax(0, 1fr) auto; }
+#ground-note .setup-walk b { font-weight: 600; }
+#ground-note .setup-walk .candidate:disabled b { font-weight: 400; }
+:is(#ground-note .setup-walk, .float-sheet.settings) .path {
+  font: 400 var(--fs-term)/var(--lh-term) var(--mono); font-variant-ligatures: none;
+}
+#ground-note .setup-walk .candidate .path { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--ink2); }
+:is(#ground-note .setup-walk, .float-sheet.settings) .path small { display: block; font: inherit; }
+:is(#ground-note .setup-walk, .float-sheet.settings) .status { white-space: pre-line; color: var(--ink2); }
+:is(#ground-note .setup-walk, .float-sheet.settings) .quiet { color: var(--ink3); }
+:is(#ground-note .setup-walk, .float-sheet.settings) .negative { color: var(--kt-block); }
+#ground-note .setup-walk .candidate[aria-pressed="true"] { background: var(--ink); color: var(--paper2); box-shadow: none; }
+#ground-note .setup-walk .candidate[aria-pressed="true"] :is(.path, .status) { color: color-mix(in srgb, var(--paper2) 78%, var(--ink)); }
+#ground-note .setup-walk .fact { display: grid; grid-template-columns: 112px minmax(0, 1fr); gap: 10px; align-items: baseline; padding: 1px 10px; }
+#ground-note .setup-walk .value { overflow-wrap: anywhere; white-space: pre-line; }
+#ground-note .setup-walk .value:not(.negative, .quiet) { color: var(--ink); }
+#ground-note .setup-walk .default-note { margin: 2px 2px 0; color: var(--ink3); }
+#ground-note .setup-walk .actions { display: flex; gap: 8px; align-items: center; margin-top: 6px; }
+#ground-note .setup-walk .actions > span { flex: 1; }
+#ground-note .setup-walk .actions .quiet { box-shadow: none; background: transparent; color: var(--ink2); padding-inline: 2px; }
+#ground-note .setup-walk kbd { font: inherit; font-family: var(--mono); color: var(--ink); background: var(--line); padding: 0 3px; margin-right: 5px; }
+
+.float-sheet.settings .setting-choices {
+  display: flex; flex-wrap: wrap; align-items: baseline; gap: 2px 9px;
+  font: 400 var(--fs-term)/var(--lh-term) var(--mono);
+}
+.float-sheet.settings .setting-choices .fm-op {
+  padding: 0; border: 0; border-radius: 0; box-shadow: none; background: transparent; color: var(--pr3); font: inherit;
+}
+.float-sheet.settings .setting-choices .fm-op.on {
+  padding: 0 3px; margin: 0 -3px; background: var(--ink); color: var(--panel); font-weight: 600;
+}
+.float-sheet.settings .choice-path {
+  min-width: 0; color: var(--pr3); font: var(--fs-term)/var(--lh-term) var(--sans); overflow-wrap: anywhere;
+}
+:is(#ground-note .setup-walk, .float-sheet.settings) .fact .command { white-space: pre-wrap; }
+:is(#ground-note .setup-walk, .float-sheet.settings) .manual-path {
+  grid-column: 1 / -1; display: flex; gap: 6px; align-items: center; margin-top: 2px;
+}
+:is(#ground-note .setup-walk, .float-sheet.settings) .manual-path input {
+  flex: 1; min-width: 0; padding: 3px 6px; border: 1px solid var(--line); border-radius: 2px;
+  background: var(--paper); color: var(--ink); font: 400 var(--fs-term)/var(--lh-term) var(--mono);
+}

@@ -257,14 +257,18 @@ mod tests {
             assert_eq!(test_script(script, Some(ctx)), expected);
         }
 
+        // Test methods
         assert_output("size([1, 2, 3]) == 3", Ok(true.into()));
         assert_output("size([size([42]), 2, 3]) == 3", Ok(true.into()));
         assert_output("size([]) == 3", Ok(false.into()));
 
+        // Test variable attribute traversals
         assert_output("foo.bar == 1", Ok(true.into()));
 
+        // Test that we can index into an array
         assert_output("arr[0] == 1", Ok(true.into()));
 
+        // Test that we cannot index into a string
         assert_output("str[0]", Err(ExecutionError::NoSuchOverload));
     }
 

@@ -10,10 +10,8 @@ pushing the next tick further out.
 | --- | --- | --- | --- |
 | Inlet | `bang` **(primary)** | Any value; the content is not read | No — optional |
 | Outlet | `tick` **(primary)** | Closed object `{ sequence: UInt }` | — |
-| Outlet | `_error` | A diagnostic string | Wire by name |
 
-The inlet is optional because a timer that is never banged still runs: the daemon supplies
-the first pulse that arms it. Configuration does not add ports; there is no phase slot and
+The daemon supplies the first pulse, so the timer starts even if nothing is wired to its inlet. Configuration does not add ports; there is no phase slot and
 no payload-mapping slot.
 
 ## Configuration
@@ -26,8 +24,11 @@ Extra keys are refused.
 
 ## State
 
-Two counters: a generation, incremented by each `bang`, and a sequence, incremented by each
-tick. Both start at zero. Checkpoint hooks carry the counters during configuration edits.
+Two counters: a generation, incremented by each `bang` and when closing, and a sequence,
+incremented by each tick. Both start at zero. A configuration replacement starts fresh
+counters. The previous incarnation invalidates its pending wake-ups by advancing its
+generation and schedules nothing further, including for a held `bang` released while
+closing. Its pending wake-ups are suppressed without emitting ticks.
 
 A wake-up whose generation matches the current one emits one tick and rearms the same
 generation for another full `every`. A wake-up from an older generation is a normal stale
@@ -39,8 +40,7 @@ the period rather than catching up. The timer hook uses schedule effects and rec
 wake-ups to advance its sequence.
 
 Restart reconstructs the counters and pending schedules by replaying this actor's recorded
-arrival column. The replay starts after the actor's checkpoint cache when that cache matches
-the recorded arrivals, and from the beginning otherwise. A new `bang` is not needed to
+arrival column. If the actor's cached checkpoint matches the recorded arrivals, replay resumes where the checkpoint left off. Otherwise it starts with the first arrival. A new `bang` is not needed to
 resume a pending schedule.
 
 ## Rejections
@@ -48,13 +48,7 @@ resume a pending schedule.
 | Code / name | When |
 | --- | --- |
 | `ConfigRejected` | The configuration is not an object; `every` is missing, non-integer, zero or negative; an extra key is present. |
-| `timer received an unknown inlet` | An arrival on a port this actor does not have. State is unchanged. |
-| `timer correlation payload is not UInt` | An internal wake-up whose correlation payload has the wrong type. State is unchanged. |
-| `timer received an unexpected outcome: <kind>` | A successful outcome other than the arming acknowledgement. State is unchanged. |
-| `timer scheduling failed: <kind>` | The arming itself failed. State is unchanged. |
-
-The four runtime diagnostics leave on `_error`. A stale generation's wake-up is a normal
-suppression and is not promoted to a failure.
+| `input_out_of_domain` | An arrival on a port this actor does not have, or an internal wake-up whose correlation payload is not UInt. The actor records the original arrival as a rejected input. State is unchanged. |
 
 ## Example
 

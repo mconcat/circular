@@ -358,6 +358,9 @@ impl Type {
 fn cast_boxed<T: Val>(value: Box<dyn Val>) -> Result<Box<T>, Box<dyn Val>> {
     if <dyn Any>::is::<T>(&*value) {
         let temp_container = &mut Some(value);
+        // SAFETY: just checked whether we are pointing to the correct type, and we can rely on
+        // that check for memory safety because we have implemented Any for all types; no other
+        // impls can exist as they would conflict with our impl.
         let temp_container = unsafe { &mut *(temp_container as *mut _ as *mut Option<Box<T>>) };
         return Ok(temp_container.take().unwrap());
     }

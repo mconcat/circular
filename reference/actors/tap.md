@@ -1,8 +1,6 @@
 # tap
 
-Passes every payload through unchanged and gives that point in the graph a name you can
-observe. Use it when you want to watch what is actually flowing on an edge, or when you
-need a stable named place to attach an observation mount.
+Passes every payload through unchanged. Use it to observe values on a wire or to give an observation mount a stable, named attachment point.
 
 ## Ports
 
@@ -11,16 +9,13 @@ need a stable named place to attach an observation mount.
 | Inlet | `event` **(primary)** | Any value | Yes |
 | Outlet | `event` **(primary)** | The same payload, unchanged | — |
 
-The registration uses the same item type and flow kind for the inlet and outlet. There is
-no `_error` outlet.
+The registration uses the same item type and flow kind for the inlet and outlet.
 
-Pass-through means payload equality, not event reuse. The emission is a new emission with
-its own identity and stamp; what is preserved is the payload and the type.
+Each emission gets its own identity and stamp. The payload and its type stay the same.
 
 ## Configuration
 
-None. `tap` takes no configuration. Its configuration value is `null`, and that is what
-the published constructor sends. Any other value, including the empty object `{}`, is
+`tap` takes no configuration. Its constructor sends `null`. Any other value, including the empty object `{}`, is
 refused at admission (see Rejections).
 
 ## State
@@ -38,7 +33,10 @@ At runtime there is nothing to refuse: `tap` does not inspect or transform the p
 ## Example
 
 ```ts
-import { tap } from "@circular/core";
+import { input } from "@circular/core";
+
+export const upstream = input({ label: "values" });
+upstream.mount("values", "request");
 
 export const observed = upstream.tap();
 observed.mount("what-is-flowing-here");

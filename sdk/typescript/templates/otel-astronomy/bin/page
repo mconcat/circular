@@ -10,4 +10,4 @@ if [ "$#" -ge 1 ]; then
 else
   message=$(/bin/cat)
 fi
-/bin/echo "paged on-call: $message"
+/bin/echo "Demo page: $message"

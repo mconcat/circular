@@ -1,10 +1,18 @@
 
+mod index;
+pub use index::{
+    ApprovalAddress, ApprovalOperationAddress, PendingAddresses, PendingApproval, PendingOrdinal,
+    PendingPortHead, PendingRecordKey, PendingSelection, PortKey, PortSide, SelectionAddress,
+    surface_key_bytes,
+};
+pub(crate) use index::{ColumnFrameAddress, SegmentFrames};
+
 use crate::{
-    AtomicStoreTransactionPort, CheckpointOwners, CrashDurableTransactionPort, GroupCommitFailure,
-    GroupTransactionPort, RecoveredTransactionModel, RecoveringTransactionModel, RecoveryTerminal,
-    StoreTransaction, StoreTransactionFailure, StoreTransactionFailureReason, StoreTransactionOp,
-    StoreTransactionReceipt, StoreTransactionReject, TransactionRecoveryFailure,
-    TransactionRecoveryPlan, TransactionSchema,
+    AtomicStoreTransactionPort, CrashDurableTransactionPort, GroupCommitFailure,
+    GroupTransactionPort, RecoveredTransactionModel, RecoveringTransactionModel, StoreTransaction,
+    StoreTransactionFailure, StoreTransactionFailureReason, StoreTransactionOp,
+    StoreTransactionReceipt, StoreTransactionReject, TransactionObservation,
+    TransactionRecoveryFailure, TransactionRecoveryPlan, TransactionSchema,
 };
 use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior, params};
 use std::fmt::{self, Debug};
@@ -17,7 +25,9 @@ use std::time::Duration;
 #[cfg(unix)]
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 
-pub const SQLITE_FIXED_SCHEMA_VERSION: u32 = 1;
+/// Current physical layout, independent of the record and column codecs.
+/// Earlier schemas are refused without rewriting or deleting them; open never reindexes.
+pub const SQLITE_FIXED_SCHEMA_VERSION: u32 = 7;
 
 const APPLICATION_ID: i32 = 0x4349_5243;
 const MAX_SQLITE_SEQUENCE: u64 = i64::MAX as u64;
@@ -25,7 +35,7 @@ const MAX_SQLITE_SEQUENCE: u64 = i64::MAX as u64;
 const CREATE_SCHEMA: &str = "
 BEGIN EXCLUSIVE;
 PRAGMA application_id = 1128878659;
-PRAGMA user_version = 1;
+PRAGMA user_version = 7;
 CREATE TABLE circular_meta (
     singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
     schema_version INTEGER NOT NULL CHECK (schema_version > 0),
@@ -33,11 +43,46 @@ CREATE TABLE circular_meta (
 );
 CREATE TABLE circular_commits (
     sequence INTEGER PRIMARY KEY CHECK (sequence > 0),
+    namespace BLOB NOT NULL,
     payload BLOB NOT NULL,
     payload_sha256 BLOB NOT NULL CHECK (length(payload_sha256) = 32)
 );
-INSERT INTO circular_meta(singleton, schema_version, last_sequence) VALUES (1, 1, 0);
-COMMIT;
+CREATE INDEX circular_commits_namespace ON circular_commits(namespace, sequence);
+CREATE TABLE circular_namespaces (
+    namespace BLOB PRIMARY KEY,
+    commits INTEGER NOT NULL,
+    indexed_commits INTEGER NOT NULL DEFAULT 0,
+    prefix_invalidated INTEGER NOT NULL DEFAULT 0,
+    last_sequence INTEGER NOT NULL,
+    payload_bytes INTEGER NOT NULL,
+    approval_rows INTEGER NOT NULL DEFAULT 0,
+    approval_effects INTEGER NOT NULL DEFAULT 0
+) WITHOUT ROWID;
+CREATE TRIGGER circular_commits_inserted AFTER INSERT ON circular_commits
+BEGIN
+    UPDATE circular_namespaces SET prefix_invalidated = 1
+    WHERE namespace IN (SELECT namespace FROM circular_commit_prefixes WHERE sequence = NEW.sequence)
+       OR (namespace = NEW.namespace AND (
+           last_sequence >= NEW.sequence
+           OR NEW.sequence <= (SELECT last_sequence FROM circular_meta WHERE singleton = 1)
+       ));
+    DELETE FROM circular_commit_prefixes
+    WHERE namespace IN (SELECT namespace FROM circular_commit_prefixes WHERE sequence = NEW.sequence)
+          AND sequence >= NEW.sequence;
+    DELETE FROM circular_commit_prefixes WHERE namespace = NEW.namespace AND sequence >= NEW.sequence;
+END;
+CREATE TRIGGER circular_commits_updated AFTER UPDATE ON circular_commits
+BEGIN
+    UPDATE circular_namespaces SET prefix_invalidated = 1 WHERE namespace IN (OLD.namespace, NEW.namespace);
+    DELETE FROM circular_commit_prefixes WHERE namespace = OLD.namespace AND sequence >= OLD.sequence;
+    DELETE FROM circular_commit_prefixes WHERE namespace = NEW.namespace AND sequence >= NEW.sequence;
+END;
+CREATE TRIGGER circular_commits_deleted AFTER DELETE ON circular_commits
+BEGIN
+    UPDATE circular_namespaces SET prefix_invalidated = 1 WHERE namespace = OLD.namespace;
+    DELETE FROM circular_commit_prefixes WHERE namespace = OLD.namespace AND sequence >= OLD.sequence;
+END;
+INSERT INTO circular_meta(singleton, schema_version, last_sequence) VALUES (1, 7, 0);
 ";
 
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
@@ -62,6 +107,7 @@ impl SqlitePayloadChecksum {
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct SqliteCommitReceipt {
+    approval_outcomes: Vec<u32>,
     sequence: SqliteCommitSequence,
     checksum: SqlitePayloadChecksum,
 }
@@ -237,6 +283,91 @@ pub enum SqliteJournalError {
     },
 }
 
+/// The backend's closed cause, retained when an owning thread publishes its stop.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum SqliteJournalErrorKind {
+    Io,
+    Database,
+    AlreadyExists,
+    Missing,
+    NotRegularFile,
+    PermissionsTooBroad,
+    Poisoned,
+    Contended,
+    WrongApplicationId,
+    UnsupportedSchema,
+    UnsupportedJournalFormat,
+    UnsupportedRecordFormat,
+    SchemaObjects,
+    Integrity,
+    MetadataRows,
+    MetadataSequenceMismatch,
+    SequenceExhausted,
+    SequenceOutOfRange,
+    SequenceGap,
+    PayloadChecksum,
+    EmptyCommitGroup,
+    ReceiptMismatch,
+    ReadOnly,
+    PermissionDenied,
+}
+
+impl SqliteJournalError {
+    #[must_use]
+    pub fn kind(&self) -> SqliteJournalErrorKind {
+        use SqliteJournalErrorKind as K;
+        use rusqlite::ErrorCode;
+        match self {
+            Self::Io { source, .. } => match source.kind() {
+                io::ErrorKind::ReadOnlyFilesystem => K::ReadOnly,
+                io::ErrorKind::PermissionDenied => K::PermissionDenied,
+                _ => K::Io,
+            },
+            Self::Database(error) => match error.sqlite_error_code() {
+                Some(ErrorCode::ReadOnly) => K::ReadOnly,
+                Some(ErrorCode::PermissionDenied) => K::PermissionDenied,
+                _ => K::Database,
+            },
+            Self::AlreadyExists(_) => SqliteJournalErrorKind::AlreadyExists,
+            Self::Missing(_) => SqliteJournalErrorKind::Missing,
+            Self::NotRegularFile(_) => SqliteJournalErrorKind::NotRegularFile,
+            Self::PermissionsTooBroad { .. } => SqliteJournalErrorKind::PermissionsTooBroad,
+            Self::Poisoned => SqliteJournalErrorKind::Poisoned,
+            Self::Contended => SqliteJournalErrorKind::Contended,
+            Self::WrongApplicationId { .. } => SqliteJournalErrorKind::WrongApplicationId,
+            Self::UnsupportedSchema { .. } => SqliteJournalErrorKind::UnsupportedSchema,
+            Self::UnsupportedJournalFormat { .. } => {
+                SqliteJournalErrorKind::UnsupportedJournalFormat
+            }
+            Self::UnsupportedRecordFormat { .. } => SqliteJournalErrorKind::UnsupportedRecordFormat,
+            Self::SchemaObjects { .. } => SqliteJournalErrorKind::SchemaObjects,
+            Self::Integrity { .. } => SqliteJournalErrorKind::Integrity,
+            Self::MetadataRows { .. } => SqliteJournalErrorKind::MetadataRows,
+            Self::MetadataSequenceMismatch { .. } => {
+                SqliteJournalErrorKind::MetadataSequenceMismatch
+            }
+            Self::SequenceExhausted => SqliteJournalErrorKind::SequenceExhausted,
+            Self::SequenceOutOfRange(_) => SqliteJournalErrorKind::SequenceOutOfRange,
+            Self::SequenceGap { .. } => SqliteJournalErrorKind::SequenceGap,
+            Self::PayloadChecksum { .. } => SqliteJournalErrorKind::PayloadChecksum,
+            Self::EmptyCommitGroup => SqliteJournalErrorKind::EmptyCommitGroup,
+            Self::ReceiptMismatch { .. } => SqliteJournalErrorKind::ReceiptMismatch,
+        }
+    }
+}
+
+impl From<String> for SqliteJournalError {
+    fn from(detail: String) -> Self {
+        Self::Integrity { detail }
+    }
+}
+
+impl From<SqliteJournalError> for String {
+    fn from(error: SqliteJournalError) -> Self {
+        error.to_string()
+    }
+}
+
 impl fmt::Display for SqliteJournalError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
@@ -258,16 +389,16 @@ impl fmt::Display for SqliteJournalError {
                 "store permissions are broader than owner-only: {} ({mode:o})",
                 path.display()
             ),
-            Self::Poisoned => formatter.write_str("SQLite handle is poisoned; reopen is required"),
+            Self::Poisoned => formatter.write_str("the SQLite handle is poisoned. Reopen the store"),
             Self::Contended => formatter.write_str(
-                "another connection holds the write lock; nothing was written and this attempt can be made again",
+                "another connection holds the write lock. Nothing was written. You can retry this operation",
             ),
             Self::WrongApplicationId { found } => {
                 write!(formatter, "wrong SQLite application id: {found}")
             }
             Self::UnsupportedSchema { found, supported } => write!(
                 formatter,
-                "unsupported SQLite schema version {found}; this build supports {supported}"
+                "unsupported SQLite schema version {found}. This build supports {supported}"
             ),
             Self::UnsupportedJournalFormat { entry, found } => write!(
                 formatter,
@@ -338,10 +469,58 @@ pub struct SqliteJournal {
     path: PathBuf,
     poisoned: bool,
     namespace: Option<String>,
-    retained_bytes: std::cell::Cell<Option<u64>>,
+    prefix_source: Option<crate::PrefixSource>,
+    prefix_writer: Option<crate::journal_view::PrefixWriter>,
+}
+
+impl Drop for SqliteJournal {
+    fn drop(&mut self) {
+        if let Some(writer) = &self.prefix_writer {
+            writer.closing(|| match Self::make_standalone(&self.connection) {
+                Ok(ready) => ready,
+                Err(error) if is_lock_contention(&error) => false,
+                Err(error) => {
+                    eprintln!("circular: journal_close_failed {error}");
+                    false
+                }
+            });
+        }
+    }
 }
 
 impl SqliteJournal {
+    fn make_standalone(connection: &Connection) -> rusqlite::Result<bool> {
+        let busy: u32 =
+            connection.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| row.get(0))?;
+        if busy != 0 {
+            return Ok(false);
+        }
+        let mode: String =
+            connection.query_row("PRAGMA journal_mode = DELETE", [], |row| row.get(0))?;
+        Ok(mode.eq_ignore_ascii_case("delete"))
+    }
+
+    pub(crate) fn finalize_standalone_file(path: &Path) -> bool {
+        if !path.exists() {
+            return true;
+        }
+        let result = open_read_write(path).and_then(|connection| {
+            connection.busy_timeout(Duration::from_secs(1))?;
+            Ok(Self::make_standalone(&connection)?)
+        });
+        match result {
+            Ok(true) => true,
+            Ok(false) => {
+                eprintln!("circular: journal_checkpoint_busy");
+                false
+            }
+            Err(error) => {
+                eprintln!("circular: journal_close_failed {error}");
+                false
+            }
+        }
+    }
+
     /// Independent read connection for decoding an immutable prefix while this
     /// handle owns the write transaction. It grants no encoder authority.
     pub fn read_source(&self) -> Result<Self, SqliteJournalError> {
@@ -360,11 +539,18 @@ impl SqliteJournal {
             connection,
             path,
             poisoned: false,
+            prefix_source: None,
+            prefix_writer: None,
             namespace: None,
-            retained_bytes: std::cell::Cell::new(None),
         };
         journal.configure_durable_connection()?;
-        journal.connection.execute_batch(CREATE_SCHEMA)?;
+        let schema = format!(
+            "{CREATE_SCHEMA}{}{}{}\nCOMMIT;",
+            index::SCHEMA,
+            index::PORT_HEAD_SCHEMA,
+            index::PREFIX_SCHEMA
+        );
+        journal.connection.execute_batch(&schema)?;
         journal.validate_fixed_schema()?;
         let snapshot = journal.snapshot()?;
         debug_assert!(snapshot.entries().is_empty());
@@ -379,12 +565,12 @@ impl SqliteJournal {
             connection,
             path,
             poisoned: false,
+            prefix_source: None,
+            prefix_writer: None,
             namespace: None,
-            retained_bytes: std::cell::Cell::new(None),
         };
         journal.validate_fixed_schema()?;
         journal.configure_durable_connection()?;
-        journal.validate_fixed_schema()?;
         journal.validate_sequence_head()?;
         Ok(journal)
     }
@@ -404,8 +590,9 @@ impl SqliteJournal {
             connection: open_read_only(&path)?,
             path,
             poisoned: false,
+            prefix_source: None,
+            prefix_writer: None,
             namespace: None,
-            retained_bytes: std::cell::Cell::new(None),
         };
         journal.validate_fixed_schema()?;
         journal.snapshot()
@@ -435,14 +622,11 @@ impl SqliteJournal {
             connection: open_read_only(path)?,
             path: path.to_owned(),
             poisoned: false,
-            retained_bytes: std::cell::Cell::new(None),
+            prefix_source: None,
+            prefix_writer: None,
             namespace: None,
         };
-        if after == 0 {
-            journal.validate_fixed_schema()?;
-        } else {
-            journal.validate_schema_identity()?;
-        }
+        journal.validate_fixed_schema()?;
         let transaction = journal
             .connection
             .transaction_with_behavior(TransactionBehavior::Deferred)?;
@@ -460,75 +644,6 @@ impl SqliteJournal {
         let snapshot = read_snapshot_after(&transaction, after)?;
         transaction.commit()?;
         Ok((snapshot, intact))
-    }
-
-    pub fn read_only_namespace_sequences(
-        path: impl AsRef<Path>,
-        after: u64,
-        namespaces: &[&str],
-    ) -> Result<(u64, Vec<(u64, usize)>), SqliteJournalError> {
-        let path = path.as_ref();
-        validate_existing_file(path)?;
-        let mut journal = Self {
-            connection: open_read_only(path)?,
-            path: path.to_owned(),
-            poisoned: false,
-            retained_bytes: std::cell::Cell::new(None),
-            namespace: None,
-        };
-        if after == 0 {
-            journal.validate_fixed_schema()?;
-        } else {
-            journal.validate_schema_identity()?;
-        }
-        let prefixes = namespaces
-            .iter()
-            .map(|namespace| namespace_envelope_prefix(namespace))
-            .collect::<Vec<_>>();
-        let mut kind = String::from("CASE");
-        for (index, prefix) in prefixes.iter().enumerate() {
-            kind.push_str(&format!(
-                " WHEN substr(payload, 1, {}) = ?{} THEN {index}",
-                prefix.len(),
-                index + 2
-            ));
-        }
-        kind.push_str(" END");
-        let transaction = journal
-            .connection
-            .transaction_with_behavior(TransactionBehavior::Deferred)?;
-        let through: i64 = transaction.query_row(
-            "SELECT last_sequence FROM circular_meta WHERE singleton = 1",
-            [],
-            |row| row.get(0),
-        )?;
-        let through = sqlite_sequence(through)?;
-        let mut found = Vec::new();
-        {
-            let mut statement = transaction.prepare(&format!(
-                "SELECT sequence, kind FROM (SELECT sequence, {kind} AS kind FROM circular_commits \
-                 WHERE sequence > ?1) WHERE kind IS NOT NULL ORDER BY sequence"
-            ))?;
-            let mut values: Vec<&dyn rusqlite::ToSql> = Vec::with_capacity(prefixes.len() + 1);
-            let after_sql =
-                i64::try_from(after).map_err(|_| SqliteJournalError::SequenceExhausted)?;
-            values.push(&after_sql);
-            for prefix in &prefixes {
-                values.push(prefix);
-            }
-            let rows = statement.query_map(values.as_slice(), |row| {
-                Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?))
-            })?;
-            for row in rows {
-                let (sequence, kind) = row?;
-                let kind = usize::try_from(kind).map_err(|_| SqliteJournalError::Integrity {
-                    detail: "namespace kind out of range".to_owned(),
-                })?;
-                found.push((sqlite_sequence(sequence)?, kind));
-            }
-        }
-        transaction.commit()?;
-        Ok((through, found))
     }
 
     /// Open a storage namespace in one physical journal. Payload codecs remain
@@ -559,26 +674,39 @@ impl SqliteJournal {
         };
         journal.namespace = Some(namespace.to_owned());
         let tail = journal.snapshot_since(folded_through)?;
-        journal
-            .retained_bytes
-            .set(Some(journal.measure_namespace_bytes(namespace)?));
         Ok((journal, tail))
     }
 
+    /// The byte total advances in the same transaction as its payloads.
     fn measure_namespace_bytes(&self, namespace: &str) -> Result<u64, SqliteJournalError> {
-        let prefix = namespace_envelope_prefix(namespace);
-        let width = i64::try_from(prefix.len()).map_err(|_| SqliteJournalError::Integrity {
-            detail: "journal namespace envelope exceeds the query domain".to_owned(),
-        })?;
-        let total: i64 = self.connection.query_row(
-            "SELECT COALESCE(SUM(length(payload) - ?1), 0) FROM circular_commits \
-             WHERE substr(payload, 1, ?1) = ?2",
-            params![width, prefix],
+        let namespace = namespace_envelope_prefix(namespace);
+        let bytes = self
+            .connection
+            .query_row(
+                "SELECT payload_bytes FROM circular_namespaces WHERE namespace = ?1",
+                [&namespace],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if bytes.is_none() {
+            self.validate_absent_namespace(&namespace)?;
+        }
+        Ok(bytes.unwrap_or(0))
+    }
+
+    fn validate_absent_namespace(&self, namespace: &[u8]) -> Result<(), SqliteJournalError> {
+        let missing: bool = self.connection.query_row(
+            "SELECT EXISTS(SELECT 1 FROM circular_commits WHERE namespace = ?1) \
+             AND NOT EXISTS(SELECT 1 FROM circular_namespaces WHERE namespace = ?1)",
+            [namespace],
             |row| row.get(0),
         )?;
-        u64::try_from(total).map_err(|_| SqliteJournalError::Integrity {
-            detail: "retained namespace bytes exceed the byte domain".to_owned(),
-        })
+        if missing {
+            return Err(SqliteJournalError::Integrity {
+                detail: "namespace commits have no metadata".into(),
+            });
+        }
+        Ok(())
     }
 
     fn validate_sequence_head(&self) -> Result<(), SqliteJournalError> {
@@ -600,15 +728,12 @@ impl SqliteJournal {
         Ok(())
     }
 
-    #[must_use]
-    pub fn retained_namespace_bytes(&self) -> Option<u64> {
-        let namespace = self.namespace.as_deref()?;
-        if let Some(bytes) = self.retained_bytes.get() {
-            return Some(bytes);
-        }
-        let measured = self.measure_namespace_bytes(namespace).ok()?;
-        self.retained_bytes.set(Some(measured));
-        Some(measured)
+    /// Retained logical bytes, read from transactionally maintained namespace metadata.
+    pub fn retained_namespace_bytes(&self) -> Result<Option<u64>, SqliteJournalError> {
+        self.namespace
+            .as_deref()
+            .map(|namespace| self.measure_namespace_bytes(namespace))
+            .transpose()
     }
 
     pub fn open_read_only_namespace(
@@ -621,13 +746,16 @@ impl SqliteJournal {
             connection: open_read_only(&path)?,
             path,
             poisoned: false,
+            prefix_source: None,
+            prefix_writer: None,
             namespace: Some(namespace.to_owned()),
-            retained_bytes: std::cell::Cell::new(None),
         };
         journal.validate_fixed_schema()?;
         Ok(journal)
     }
 
+    /// Visit this namespace's `(after, through]`, fetching one checked body at a time.
+    /// The upper bound is a storage head, never an actor clock or replay cut.
     pub fn visit_namespace<E>(
         &self,
         after: u64,
@@ -638,89 +766,80 @@ impl SqliteJournal {
             .namespace
             .as_deref()
             .ok_or_else(|| SqliteJournalError::Integrity {
-                detail: "namespace visit needs a routed handle".to_owned(),
+                detail: "namespace visit needs a routed handle".into(),
             })?;
-        let prefix = namespace_envelope_prefix(namespace);
-        let mut current_format = NAMESPACE_MAGIC.to_vec();
-        current_format.push(JOURNAL_FORMAT_VERSION);
-        let declared: i64 = self.connection.query_row(
-            "SELECT last_sequence FROM circular_meta WHERE singleton = 1",
-            [],
-            |row| row.get(0),
-        )?;
-        if through > sqlite_sequence(declared)? {
-            return Err(SqliteJournalError::MetadataSequenceMismatch {
-                declared: sqlite_sequence(declared)?,
-                found: through,
-            });
-        }
+        self.validate_read_through(through)?;
         let mut statement = self.connection.prepare(
-            "SELECT sequence, CASE WHEN substr(payload, 1, ?3) = ?4 OR length(payload) < ?3 \
-             OR substr(payload, 1, ?6) <> ?5 THEN payload END, payload_sha256 \
-             FROM circular_commits WHERE sequence > ?1 AND sequence <= ?2 ORDER BY sequence",
+            "SELECT sequence, payload, payload_sha256 FROM circular_commits \
+             WHERE namespace = ?1 AND sequence > ?2 AND sequence <= ?3 ORDER BY sequence",
         )?;
-        let width = i64::try_from(prefix.len()).map_err(|_| SqliteJournalError::Integrity {
-            detail: "journal namespace envelope exceeds the query domain".to_owned(),
-        })?;
-        let format_width = i64::try_from(current_format.len()).expect("fixed envelope head");
-        let after_sql = i64::try_from(after).map_err(|_| SqliteJournalError::SequenceExhausted)?;
-        let through_sql =
-            i64::try_from(through).map_err(|_| SqliteJournalError::SequenceExhausted)?;
         let mut rows = statement.query(params![
-            after_sql,
-            through_sql,
-            width,
-            prefix,
-            current_format,
-            format_width
+            namespace_envelope_prefix(namespace),
+            after,
+            through
         ])?;
-        let mut expected = after
-            .checked_add(1)
-            .ok_or(SqliteJournalError::SequenceExhausted)?;
         while let Some(row) = rows.next()? {
-            let sequence = sqlite_sequence(row.get::<_, i64>(0)?)?;
-            if sequence != expected {
-                return Err(SqliteJournalError::SequenceGap {
-                    expected,
-                    found: sequence,
-                });
-            }
-            expected = expected
-                .checked_add(1)
-                .ok_or(SqliteJournalError::SequenceExhausted)?;
-            let Some(payload) = row.get::<_, Option<Vec<u8>>>(1)? else {
-                continue;
-            };
-            let stored_checksum = row.get::<_, Vec<u8>>(2)?;
-            if stored_checksum.as_slice() != payload_checksum(&payload).bytes() {
-                return Err(SqliteJournalError::PayloadChecksum { sequence });
-            }
-            let Some((found, body)) = decode_namespace(&payload).map_err(|error| match error {
-                SqliteJournalError::UnsupportedJournalFormat { found, .. } => {
-                    SqliteJournalError::UnsupportedJournalFormat {
-                        entry: Some(sequence),
-                        found,
-                    }
-                }
-                other => other,
-            })?
-            else {
-                continue;
-            };
-            if found != namespace {
-                continue;
-            }
+            let sequence = sqlite_sequence(row.get(0)?)?;
+            let payload: Vec<u8> = row.get(1)?;
+            let checksum: Vec<u8> = row.get(2)?;
+            let body = checked_namespace_payload(namespace, sequence, &payload, &checksum)?;
             if let Err(error) = visit(SqliteCommitSequence(sequence), body) {
                 return Ok(Err(error));
             }
         }
-        if through != 0 && expected - 1 != through {
-            return Err(SqliteJournalError::SequenceGap {
-                expected,
+        drop(rows);
+        Ok(Ok(()))
+    }
+
+    /// Stream this namespace's `[from_inclusive, through_inclusive]` commits in one cached cursor.
+    pub(crate) fn visit_namespace_inclusive<E>(
+        &self,
+        from_inclusive: u64,
+        through_inclusive: u64,
+        mut visit: impl FnMut(u64, &[u8]) -> Result<(), E>,
+    ) -> Result<Result<(), E>, SqliteJournalError> {
+        let namespace = self
+            .namespace
+            .as_deref()
+            .ok_or_else(|| SqliteJournalError::Integrity {
+                detail: "namespace visit needs a routed handle".into(),
+            })?;
+        let mut statement = self.connection.prepare_cached(
+            "SELECT sequence, payload, payload_sha256 FROM circular_commits \
+             WHERE namespace = ?1 AND sequence >= ?2 AND sequence <= ?3 ORDER BY sequence",
+        )?;
+        let mut rows = statement.query(params![
+            namespace_envelope_prefix(namespace),
+            from_inclusive,
+            through_inclusive
+        ])?;
+        while let Some(row) = rows.next()? {
+            let sequence = sqlite_sequence(row.get(0)?)?;
+            let payload: Vec<u8> = row.get(1)?;
+            let checksum: Vec<u8> = row.get(2)?;
+            let body = checked_namespace_payload(namespace, sequence, &payload, &checksum)?;
+            if let Err(error) = visit(sequence, body) {
+                return Ok(Err(error));
+            }
+        }
+        drop(rows);
+        Ok(Ok(()))
+    }
+
+    /// Preserve the existing physical read bound independently of row selection.
+    pub(crate) fn validate_read_through(&self, through: u64) -> Result<(), SqliteJournalError> {
+        let declared: u64 = self.connection.query_row(
+            "SELECT last_sequence FROM circular_meta WHERE singleton = 1",
+            [],
+            |row| row.get(0),
+        )?;
+        if through > declared {
+            return Err(SqliteJournalError::MetadataSequenceMismatch {
+                declared,
                 found: through,
             });
         }
-        Ok(Ok(()))
+        Ok(())
     }
 
     /// Read only the selected namespace, keeping physical sequence numbers.
@@ -734,8 +853,9 @@ impl SqliteJournal {
             connection: open_read_only(&path)?,
             path,
             poisoned: false,
+            prefix_source: None,
+            prefix_writer: None,
             namespace: Some(namespace.to_owned()),
-            retained_bytes: std::cell::Cell::new(None),
         };
         journal.validate_fixed_schema()?;
         journal.snapshot()
@@ -752,8 +872,9 @@ impl SqliteJournal {
             connection: open_read_only(&path)?,
             path,
             poisoned: false,
+            prefix_source: None,
+            prefix_writer: None,
             namespace: Some(namespace.to_owned()),
-            retained_bytes: std::cell::Cell::new(None),
         };
         journal.validate_fixed_schema()?;
         journal.snapshot_since(after)
@@ -766,18 +887,15 @@ impl SqliteJournal {
             .ok_or_else(|| SqliteJournalError::Integrity {
                 detail: "namespace read needs a routed handle".to_owned(),
             })?;
-        let prefix = namespace_envelope_prefix(namespace);
-        let width = i64::try_from(prefix.len()).map_err(|_| SqliteJournalError::Integrity {
-            detail: "journal namespace envelope exceeds the query domain".to_owned(),
-        })?;
         let first: Option<i64> = self.connection.query_row(
-            "SELECT MIN(sequence) FROM circular_commits WHERE substr(payload, 1, ?1) = ?2",
-            params![width, prefix],
+            "SELECT MIN(sequence) FROM circular_commits WHERE namespace = ?1",
+            [namespace_envelope_prefix(namespace)],
             |row| row.get(0),
         )?;
         first.map(sqlite_sequence).transpose()
     }
 
+    /// Visit this namespace backwards, stopping without visiting older or foreign rows.
     pub fn visit_namespace_back<E>(
         &self,
         mut visit: impl FnMut(SqliteCommitSequence, &[u8]) -> Result<std::ops::ControlFlow<()>, E>,
@@ -786,77 +904,25 @@ impl SqliteJournal {
             .namespace
             .as_deref()
             .ok_or_else(|| SqliteJournalError::Integrity {
-                detail: "namespace visit needs a routed handle".to_owned(),
+                detail: "namespace visit needs a routed handle".into(),
             })?;
-        let prefix = namespace_envelope_prefix(namespace);
-        let mut current_format = NAMESPACE_MAGIC.to_vec();
-        current_format.push(JOURNAL_FORMAT_VERSION);
-        let declared: i64 = self.connection.query_row(
-            "SELECT last_sequence FROM circular_meta WHERE singleton = 1",
-            [],
-            |row| row.get(0),
-        )?;
-        let through = sqlite_sequence(declared)?;
         let mut statement = self.connection.prepare(
-            "SELECT sequence, CASE WHEN substr(payload, 1, ?2) = ?3 OR length(payload) < ?2 \
-             OR substr(payload, 1, ?5) <> ?4 THEN payload END, payload_sha256 \
-             FROM circular_commits WHERE sequence <= ?1 ORDER BY sequence DESC",
+            "SELECT sequence, payload, payload_sha256 FROM circular_commits \
+             WHERE namespace = ?1 ORDER BY sequence DESC",
         )?;
-        let width = i64::try_from(prefix.len()).map_err(|_| SqliteJournalError::Integrity {
-            detail: "journal namespace envelope exceeds the query domain".to_owned(),
-        })?;
-        let format_width = i64::try_from(current_format.len()).expect("fixed envelope head");
-        let through_sql =
-            i64::try_from(through).map_err(|_| SqliteJournalError::SequenceExhausted)?;
-        let mut rows = statement.query(params![
-            through_sql,
-            width,
-            prefix,
-            current_format,
-            format_width
-        ])?;
-        let mut expected = through;
+        let mut rows = statement.query([namespace_envelope_prefix(namespace)])?;
         let mut visited = None;
         while let Some(row) = rows.next()? {
-            let sequence = sqlite_sequence(row.get::<_, i64>(0)?)?;
-            if sequence != expected {
-                return Err(SqliteJournalError::SequenceGap {
-                    expected,
-                    found: sequence,
-                });
-            }
-            expected = expected.saturating_sub(1);
-            let Some(payload) = row.get::<_, Option<Vec<u8>>>(1)? else {
-                continue;
-            };
-            let stored_checksum = row.get::<_, Vec<u8>>(2)?;
-            if stored_checksum.as_slice() != payload_checksum(&payload).bytes() {
-                return Err(SqliteJournalError::PayloadChecksum { sequence });
-            }
-            let Some((found, body)) = decode_namespace(&payload).map_err(|error| match error {
-                SqliteJournalError::UnsupportedJournalFormat { found, .. } => {
-                    SqliteJournalError::UnsupportedJournalFormat {
-                        entry: Some(sequence),
-                        found,
-                    }
-                }
-                other => other,
-            })?
-            else {
-                continue;
-            };
-            if found != namespace {
-                continue;
-            }
+            let sequence = sqlite_sequence(row.get(0)?)?;
+            let payload: Vec<u8> = row.get(1)?;
+            let checksum: Vec<u8> = row.get(2)?;
+            let body = checked_namespace_payload(namespace, sequence, &payload, &checksum)?;
             visited = Some(sequence);
             match visit(SqliteCommitSequence(sequence), body) {
                 Ok(std::ops::ControlFlow::Continue(())) => {}
-                Ok(std::ops::ControlFlow::Break(())) => return Ok(Ok(visited)),
+                Ok(std::ops::ControlFlow::Break(())) => break,
                 Err(error) => return Ok(Err(error)),
             }
-        }
-        if expected != 0 {
-            return Err(SqliteJournalError::SequenceGap { expected, found: 0 });
         }
         Ok(Ok(visited))
     }
@@ -873,26 +939,24 @@ impl SqliteJournal {
             connection,
             path,
             poisoned: false,
+            prefix_source: None,
+            prefix_writer: None,
             namespace: None,
-            retained_bytes: std::cell::Cell::new(None),
         };
         journal.validate_fixed_schema()?;
         let sql = i64::try_from(sequence)
             .map_err(|_| SqliteJournalError::SequenceOutOfRange(i64::MAX))?;
-        let payload = journal
-            .connection
-            .query_row(
-                "SELECT payload FROM circular_commits WHERE sequence = ?1",
-                params![sql],
-                |row| row.get::<_, Vec<u8>>(0),
-            )
-            .optional()?;
-        let Some(payload) = payload else {
-            return Ok(None);
-        };
-        Ok(decode_namespace(&payload)?
-            .filter(|(found, _)| *found == namespace)
-            .map(|(_, body)| body.to_vec()))
+        let payload = journal.connection.query_row(
+            "SELECT payload, payload_sha256 FROM circular_commits WHERE sequence = ?1 AND namespace = ?2",
+            params![sql, namespace_envelope_prefix(namespace)],
+            |row| Ok((row.get::<_, Vec<u8>>(0)?, row.get::<_, Vec<u8>>(1)?)),
+        ).optional()?;
+        payload
+            .map(|(bytes, checksum)| {
+                checked_namespace_payload(namespace, sequence, &bytes, &checksum)
+                    .map(<[u8]>::to_vec)
+            })
+            .transpose()
     }
 
     pub fn namespace_payload_bytes(
@@ -911,12 +975,19 @@ impl SqliteJournal {
     pub fn namespace_bytes(
         path: impl AsRef<Path>,
     ) -> Result<std::collections::BTreeMap<String, u64>, SqliteJournalError> {
-        let snapshot = Self::read_only_snapshot(path)?;
+        let journal = Self::open_read_only_namespace(path, "")?;
+        let mut statement = journal.connection.prepare(
+            "SELECT namespace, payload_bytes FROM circular_namespaces WHERE length(namespace) > 0",
+        )?;
+        let mut rows = statement.query([])?;
         let mut bytes = std::collections::BTreeMap::new();
-        for entry in snapshot.entries() {
-            if let Some((namespace, payload)) = decode_namespace(entry.payload())? {
-                *bytes.entry(namespace.to_owned()).or_insert(0_u64) += payload.len() as u64;
-            }
+        while let Some(row) = rows.next()? {
+            let prefix: Vec<u8> = row.get(0)?;
+            let (namespace, _) =
+                decode_namespace(&prefix)?.ok_or_else(|| SqliteJournalError::Integrity {
+                    detail: "namespace metadata is not a namespace envelope".into(),
+                })?;
+            bytes.insert(namespace.to_owned(), row.get(1)?);
         }
         Ok(bytes)
     }
@@ -925,9 +996,11 @@ impl SqliteJournal {
         &self,
         commit: u64,
     ) -> Result<(SqliteCommitSequence, Vec<u8>), SqliteJournalError> {
+        #[cfg(feature = "test-support")]
+        crate::read_measurement::point_payload_read();
         let (bytes, checksum): (Vec<u8>, Vec<u8>) = self.connection.query_row(
             "SELECT payload, payload_sha256 FROM circular_commits WHERE sequence = ?1",
-            [commit as i64],
+            [i64::try_from(commit).map_err(|_| SqliteJournalError::SequenceExhausted)?],
             |row| Ok((row.get(0)?, row.get(1)?)),
         )?;
         if payload_checksum(&bytes).bytes().as_slice() != checksum.as_slice() {
@@ -944,6 +1017,89 @@ impl SqliteJournal {
             });
         }
         Ok((SqliteCommitSequence(commit), payload.to_vec()))
+    }
+
+    /// Verify one commit's namespace envelope and physical SHA-256 at `commit`, returning
+    /// the logical payload checksum (`SqliteCommitReceipt::checksum`) without scanning any
+    /// other row. Returns `Ok(None)` if `commit` does not exist or belongs to another namespace.
+    pub fn verified_namespace_checksum_at(
+        &self,
+        commit: u64,
+    ) -> Result<Option<[u8; 32]>, SqliteJournalError> {
+        let Some(namespace) = self.namespace.as_deref() else {
+            return Ok(None);
+        };
+        let Ok(sql) = i64::try_from(commit) else {
+            return Ok(None);
+        };
+        #[cfg(feature = "test-support")]
+        crate::read_measurement::point_payload_read();
+        let row: Option<(Vec<u8>, Vec<u8>)> = self
+            .connection
+            .query_row(
+                "SELECT payload, payload_sha256 FROM circular_commits WHERE sequence = ?1 AND namespace = ?2",
+                params![sql, namespace_envelope_prefix(namespace)],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?;
+        let Some((bytes, checksum)) = row else {
+            return Ok(None);
+        };
+        let body = checked_namespace_payload(namespace, commit, &bytes, &checksum)?;
+        Ok(Some(*payload_checksum(body).bytes()))
+    }
+
+    /// Verify the cut payload and return the digest of every namespace commit through it.
+    pub fn verified_chain_checksum_at(
+        &self,
+        commit: u64,
+    ) -> Result<Option<[u8; 32]>, SqliteJournalError> {
+        let Some(name) = self.namespace() else {
+            return Ok(None);
+        };
+        let Ok(sequence) = i64::try_from(commit) else {
+            return Ok(None);
+        };
+        let namespace = namespace_envelope_prefix(name);
+        let row: Option<([u8; 32], [u8; 32])> = self
+            .connection
+            .query_row(
+                "SELECT c.payload_sha256, p.chain_sha256 FROM circular_commit_prefixes p
+             JOIN circular_commits c USING(namespace, sequence)
+             JOIN circular_namespaces n ON n.namespace = p.namespace
+             WHERE p.namespace=?1 AND p.sequence=?2 AND n.prefix_invalidated = 0",
+                params![namespace, sequence],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?;
+        let Some((checksum, chain)) = row else {
+            return Ok(None);
+        };
+        if self.indexed_metadata()?.is_none()
+            || self.verified_namespace_checksum_at(commit)?.is_none()
+        {
+            return Ok(None);
+        }
+        let previous = index::previous_chain(&self.connection, &namespace, commit)?;
+        Ok((chain == index::chain_digest(&previous, commit, &checksum)).then_some(chain))
+    }
+
+    pub fn first_namespace_checksum(&self) -> Result<Option<[u8; 32]>, SqliteJournalError> {
+        match self.namespace_first_commit()? {
+            Some(first) => self.verified_namespace_checksum_at(first),
+            None => Ok(None),
+        }
+    }
+
+    pub(crate) fn next_namespace_commit(
+        &self,
+        after: u64,
+    ) -> Result<Option<u64>, SqliteJournalError> {
+        self.connection.query_row(
+            "SELECT sequence FROM circular_commits WHERE namespace = ?1 AND sequence > ?2 ORDER BY sequence LIMIT 1",
+            params![self.namespace.as_deref().map(namespace_envelope_prefix).unwrap_or_default(), after],
+            |row| row.get(0),
+        ).optional().map_err(Into::into)
     }
 
     /// Observe SQLite's physical commit callback, including grouped appends.
@@ -989,6 +1145,34 @@ impl SqliteJournal {
     where
         P: AsRef<[u8]>,
     {
+        self.commit_group_indexed(
+            payloads,
+            false,
+            self.namespace.clone().as_deref(),
+            &PendingAddresses::default(),
+        )
+    }
+
+    pub(crate) fn commit_prepared(
+        &mut self,
+        prepared: &PreparedSqliteBatch,
+        addresses: &PendingAddresses,
+    ) -> Result<SqliteCommitGroupReceipt, SqliteJournalError> {
+        self.commit_group_indexed(
+            &prepared.payloads,
+            prepared.framed,
+            self.namespace.clone().as_deref(),
+            addresses,
+        )
+    }
+
+    fn commit_group_indexed<P: AsRef<[u8]>>(
+        &mut self,
+        payloads: &[P],
+        framed: bool,
+        namespace: Option<&str>,
+        addresses: &PendingAddresses,
+    ) -> Result<SqliteCommitGroupReceipt, SqliteJournalError> {
         if self.poisoned {
             return Err(SqliteJournalError::Poisoned);
         }
@@ -999,22 +1183,10 @@ impl SqliteJournal {
             .iter()
             .map(|payload| payload_checksum(payload.as_ref()))
             .collect::<Vec<_>>();
-        let retained_after = match self.retained_bytes.get() {
-            Some(before) => Some(
-                payloads
-                    .iter()
-                    .try_fold(before, |total, payload| {
-                        total.checked_add(payload.as_ref().len() as u64)
-                    })
-                    .ok_or_else(|| SqliteJournalError::Integrity {
-                        detail: "retained namespace bytes exceed the byte domain".to_owned(),
-                    })?,
-            ),
-            None => None,
-        };
+        let logical_payloads = payloads;
         let payloads = payloads
             .iter()
-            .map(|payload| match &self.namespace {
+            .map(|payload| match namespace {
                 Some(namespace) => namespace_payload(Some(namespace), payload.as_ref()),
                 None => Ok(payload.as_ref().to_vec()),
             })
@@ -1037,6 +1209,41 @@ impl SqliteJournal {
                 .checked_add(count)
                 .filter(|value| *value <= MAX_SQLITE_SEQUENCE)
                 .ok_or(SqliteJournalError::SequenceExhausted)?;
+            let tx_len = payloads.len();
+            let mut port_heads_by_tx: Vec<Vec<&PendingPortHead>> = vec![Vec::new(); tx_len];
+            for item in &addresses.port_heads {
+                if let Some(bucket) = port_heads_by_tx.get_mut(item.transaction) {
+                    bucket.push(item);
+                }
+            }
+            let mut selections_by_tx: Vec<Vec<&PendingSelection>> = vec![Vec::new(); tx_len];
+            for item in &addresses.selections {
+                if let Some(bucket) = selections_by_tx.get_mut(item.transaction) {
+                    bucket.push(item);
+                }
+            }
+            let mut record_keys_by_tx: Vec<Vec<&PendingRecordKey>> = vec![Vec::new(); tx_len];
+            for item in &addresses.record_keys {
+                if let Some(bucket) = record_keys_by_tx.get_mut(item.transaction) {
+                    bucket.push(item);
+                }
+            }
+            let mut ordinals_by_tx: Vec<Vec<&PendingOrdinal>> = vec![Vec::new(); tx_len];
+            for item in &addresses.ordinals {
+                if let Some(bucket) = ordinals_by_tx.get_mut(item.transaction) {
+                    bucket.push(item);
+                }
+            }
+            let mut approvals_by_tx: Vec<Vec<&PendingApproval>> = vec![Vec::new(); tx_len];
+            for item in &addresses.approvals {
+                let tx_idx = match item {
+                    PendingApproval::Target { transaction, .. }
+                    | PendingApproval::Outcome { transaction, .. } => *transaction,
+                };
+                if let Some(bucket) = approvals_by_tx.get_mut(tx_idx) {
+                    bucket.push(item);
+                }
+            }
             let mut receipts = Vec::with_capacity(payloads.len());
             for (index, (payload, checksum)) in payloads.iter().zip(checksums.iter()).enumerate() {
                 let offset =
@@ -1046,11 +1253,53 @@ impl SqliteJournal {
                     .ok_or(SqliteJournalError::SequenceExhausted)?;
                 let sequence_sql =
                     i64::try_from(sequence).map_err(|_| SqliteJournalError::SequenceExhausted)?;
-                transaction.execute(
-                    "INSERT INTO circular_commits(sequence, payload, payload_sha256) VALUES (?1, ?2, ?3)",
-                    params![sequence_sql, payload, checksum.bytes().as_slice()],
+                insert_commit(
+                    &transaction,
+                    namespace,
+                    sequence_sql,
+                    payload,
+                    checksum,
+                    framed,
+                )?;
+                let (frames, approvals) = if framed {
+                    crate::column_codec::frame_addresses(
+                        sequence,
+                        logical_payloads[index].as_ref(),
+                    )?
+                } else {
+                    (Vec::new(), Vec::new())
+                };
+                if framed {
+                    index::insert_frames(&transaction, namespace, &frames)?;
+                }
+                index::insert_port_heads(
+                    &transaction,
+                    namespace,
+                    sequence,
+                    &port_heads_by_tx[index],
+                )?;
+                index::insert_selections(
+                    &transaction,
+                    namespace,
+                    sequence,
+                    &selections_by_tx[index],
+                )?;
+                index::insert_record_keys(
+                    &transaction,
+                    namespace,
+                    sequence,
+                    &record_keys_by_tx[index],
+                )?;
+                index::insert_ordinals(&transaction, namespace, sequence, &ordinals_by_tx[index])?;
+                let approval_outcomes = index::insert_approvals(
+                    &transaction,
+                    namespace,
+                    sequence,
+                    &approvals,
+                    &approvals_by_tx[index],
                 )?;
                 receipts.push(SqliteCommitReceipt {
+                    approval_outcomes,
                     sequence: SqliteCommitSequence(sequence),
                     checksum: *checksum,
                 });
@@ -1077,14 +1326,28 @@ impl SqliteJournal {
             self.poisoned = true;
         }
         result.map(|mut group| {
-            if self.namespace.is_some() {
-                self.retained_bytes.set(retained_after);
+            if namespace.is_some() {
                 for (receipt, checksum) in group.receipts.iter_mut().zip(logical_checksums) {
                     receipt.checksum = checksum;
                 }
             }
             group
         })
+    }
+
+    /// Append another namespace through this connection, preserving its envelope and receipt.
+    pub fn commit_namespace(
+        &mut self,
+        namespace: &str,
+        payload: &[u8],
+    ) -> Result<SqliteCommitReceipt, SqliteJournalError> {
+        let group = self.commit_group_indexed(
+            &[payload],
+            false,
+            Some(namespace),
+            &PendingAddresses::default(),
+        )?;
+        Ok(group.into_receipts().into_vec().pop().expect("one payload"))
     }
 
     /// Build a payload from the exact prefix protected by the same write lock
@@ -1105,8 +1368,7 @@ impl SqliteJournal {
         if self.poisoned {
             return Err(SqliteJournalError::Poisoned);
         }
-        let mut build = Some(build);
-        let result = retry_while_contended(|| {
+        let result = (|| {
             let transaction = begin(&mut self.connection, TransactionBehavior::Immediate)?;
             let prefix = self.namespace.as_deref().map(namespace_envelope_prefix);
             let full = read_snapshot_after_in(&transaction, after, prefix.as_deref())?;
@@ -1115,20 +1377,8 @@ impl SqliteJournal {
                 Some(namespace) => namespace_snapshot(full, namespace)?,
                 None => full,
             };
-            let logical = build.take().ok_or_else(|| SqliteJournalError::Integrity {
-                detail: "derived commit payload was already built for this attempt".to_owned(),
-            })?(&snapshot)?;
+            let logical = build(&snapshot)?;
             let logical_checksum = payload_checksum(&logical);
-            let retained_after = match self.retained_bytes.get() {
-                Some(before) => {
-                    Some(before.checked_add(logical.len() as u64).ok_or_else(|| {
-                        SqliteJournalError::Integrity {
-                            detail: "retained namespace bytes exceed the byte domain".to_owned(),
-                        }
-                    })?)
-                }
-                None => None,
-            };
             let payload = match &self.namespace {
                 Some(namespace) => namespace_payload(Some(namespace), &logical)?,
                 None => logical,
@@ -1138,9 +1388,13 @@ impl SqliteJournal {
                 .filter(|n| *n <= MAX_SQLITE_SEQUENCE)
                 .ok_or(SqliteJournalError::SequenceExhausted)?;
             let checksum = payload_checksum(&payload);
-            transaction.execute(
-                "INSERT INTO circular_commits(sequence, payload, payload_sha256) VALUES (?1, ?2, ?3)",
-                params![sequence as i64, payload, checksum.bytes().as_slice()],
+            insert_commit(
+                &transaction,
+                self.namespace.as_deref(),
+                sequence as i64,
+                &payload,
+                &checksum,
+                false,
             )?;
             let changed = transaction.execute(
                 "UPDATE circular_meta SET last_sequence = ?1 WHERE singleton = 1 AND last_sequence = ?2",
@@ -1152,14 +1406,12 @@ impl SqliteJournal {
                 });
             }
             transaction.commit()?;
-            if self.namespace.is_some() {
-                self.retained_bytes.set(retained_after);
-            }
             Ok(SqliteCommitReceipt {
+                approval_outcomes: Vec::new(),
                 sequence: SqliteCommitSequence(sequence),
                 checksum: logical_checksum,
             })
-        });
+        })();
         if !matches!(result, Ok(_) | Err(SqliteJournalError::Contended)) {
             self.poisoned = true;
         }
@@ -1167,23 +1419,7 @@ impl SqliteJournal {
     }
 
     pub fn snapshot(&mut self) -> Result<SqliteJournalSnapshot, SqliteJournalError> {
-        if self.poisoned {
-            return Err(SqliteJournalError::Poisoned);
-        }
-        let prefix = self.namespace.as_deref().map(namespace_envelope_prefix);
-        let result = retry_while_contended(|| {
-            let transaction = begin(&mut self.connection, TransactionBehavior::Deferred)?;
-            let snapshot = read_snapshot_after_in(&transaction, 0, prefix.as_deref())?;
-            transaction.commit()?;
-            match &self.namespace {
-                Some(namespace) => namespace_snapshot(snapshot, namespace),
-                None => Ok(snapshot),
-            }
-        });
-        if !matches!(result, Ok(_) | Err(SqliteJournalError::Contended)) {
-            self.poisoned = true;
-        }
-        result
+        self.snapshot_since(0)
     }
 
     pub fn snapshot_since(
@@ -1194,7 +1430,7 @@ impl SqliteJournal {
             return Err(SqliteJournalError::Poisoned);
         }
         let prefix = self.namespace.as_deref().map(namespace_envelope_prefix);
-        let result = retry_while_contended(|| {
+        let result = (|| {
             let transaction = begin(&mut self.connection, TransactionBehavior::Deferred)?;
             let snapshot = read_snapshot_after_in(&transaction, after, prefix.as_deref())?;
             transaction.commit()?;
@@ -1202,7 +1438,7 @@ impl SqliteJournal {
                 Some(namespace) => namespace_snapshot(snapshot, namespace),
                 None => Ok(snapshot),
             }
-        });
+        })();
         if !matches!(result, Ok(_) | Err(SqliteJournalError::Contended)) {
             self.poisoned = true;
         }
@@ -1210,6 +1446,7 @@ impl SqliteJournal {
     }
 
     fn configure_durable_connection(&mut self) -> Result<(), SqliteJournalError> {
+        self.prefix_writer = Some(crate::journal_view::PrefixWriter::open(&self.path));
         let mode: String = self
             .connection
             .query_row("PRAGMA journal_mode = WAL", [], |row| row.get(0))?;
@@ -1237,7 +1474,7 @@ impl SqliteJournal {
     }
 
     fn validate_fixed_schema(&self) -> Result<(), SqliteJournalError> {
-        self.validate_schema_identity()
+        self.read_transaction(Self::validate_schema_identity)?
     }
 
     fn validate_schema_identity(&self) -> Result<(), SqliteJournalError> {
@@ -1267,8 +1504,31 @@ impl SqliteJournal {
         let objects = statement
             .query_map([], |row| row.get::<_, String>(0))?
             .collect::<Result<Vec<_>, _>>()?;
-        let expected = ["table:circular_commits", "table:circular_meta"];
-        if objects.iter().map(String::as_str).collect::<Vec<_>>() != expected {
+        let expected = [
+            "index:circular_approvals_effect",
+            "index:circular_commit_prefixes_sequence",
+            "index:circular_commits_namespace",
+            "index:circular_frames_keyframe",
+            "index:circular_ordinals_class",
+            "index:circular_ordinals_port",
+            "index:circular_selection_kind",
+            "table:circular_approval_effects",
+            "table:circular_approvals",
+            "table:circular_commit_prefixes",
+            "table:circular_commits",
+            "table:circular_frames",
+            "table:circular_meta",
+            "table:circular_namespaces",
+            "table:circular_ordinals",
+            "table:circular_port_heads",
+            "table:circular_record_keys",
+            "table:circular_selection",
+            "table:circular_selection_subjects",
+            "trigger:circular_commits_deleted",
+            "trigger:circular_commits_inserted",
+            "trigger:circular_commits_updated",
+        ];
+        if objects.iter().map(String::as_str).ne(expected) {
             return Err(SqliteJournalError::SchemaObjects {
                 found: objects.into_boxed_slice(),
             });
@@ -1294,10 +1554,83 @@ impl SqliteJournal {
     }
 }
 
+fn insert_commit(
+    transaction: &Connection,
+    namespace: Option<&str>,
+    sequence: i64,
+    payload: &[u8],
+    checksum: &SqlitePayloadChecksum,
+    framed: bool,
+) -> Result<(), SqliteJournalError> {
+    let namespace = match namespace {
+        Some(namespace) => Some(namespace),
+        None if payload.starts_with(NAMESPACE_MAGIC) => {
+            decode_namespace(payload)?.map(|(name, _)| name)
+        }
+        None => None,
+    };
+    let prefix = namespace.map(namespace_envelope_prefix).unwrap_or_default();
+    let bytes =
+        payload
+            .len()
+            .checked_sub(prefix.len())
+            .ok_or_else(|| SqliteJournalError::Integrity {
+                detail: "namespace envelope exceeds payload".into(),
+            })?;
+    transaction.execute(
+        "INSERT INTO circular_commits(sequence, namespace, payload, payload_sha256) \
+         VALUES (?1, ?2, ?3, ?4)",
+        params![sequence, prefix, payload, checksum.bytes().as_slice()],
+    )?;
+    transaction.execute(
+        "INSERT INTO circular_namespaces(namespace, commits, indexed_commits, last_sequence, payload_bytes)
+         VALUES (?1, 1, ?4, ?2, ?3)
+         ON CONFLICT(namespace) DO UPDATE SET commits = commits + 1,
+         indexed_commits = indexed_commits + excluded.indexed_commits,
+         last_sequence = excluded.last_sequence, payload_bytes = payload_bytes + excluded.payload_bytes",
+        params![prefix, sequence, bytes as i64, framed],
+    )?;
+    index::insert_prefix(transaction, &prefix, sequence as u64, checksum.bytes())?;
+    Ok(())
+}
+
+fn checked_namespace_payload<'a>(
+    namespace: &str,
+    sequence: u64,
+    payload: &'a [u8],
+    checksum: &[u8],
+) -> Result<&'a [u8], SqliteJournalError> {
+    if payload_checksum(payload).bytes().as_slice() != checksum {
+        return Err(SqliteJournalError::PayloadChecksum { sequence });
+    }
+    namespace_body(namespace, sequence, payload)
+}
+
+fn namespace_body<'a>(
+    namespace: &str,
+    sequence: u64,
+    payload: &'a [u8],
+) -> Result<&'a [u8], SqliteJournalError> {
+    let decoded = decode_namespace(payload).map_err(|error| match error {
+        SqliteJournalError::UnsupportedJournalFormat { found, .. } => {
+            SqliteJournalError::UnsupportedJournalFormat {
+                entry: Some(sequence),
+                found,
+            }
+        }
+        error => error,
+    })?;
+    match decoded {
+        Some((found, body)) if found == namespace => Ok(body),
+        _ => Err(SqliteJournalError::Integrity {
+            detail: "namespace index disagrees with payload".into(),
+        }),
+    }
+}
+
 const NAMESPACE_MAGIC: &[u8] = b"CIRC-NS";
-/// Journal envelope version. Unpublished, so it stays 1 and a format change
-/// edits it in place. Any other value is refused; no rewrite or migration is
-/// performed on open.
+/// Journal envelope version, independent of the SQLite layout. Any other value
+/// is refused; no rewrite or migration is performed on open.
 pub const JOURNAL_FORMAT_VERSION: u8 = 1;
 
 fn namespace_payload(
@@ -1364,24 +1697,17 @@ fn namespace_snapshot(
 ) -> Result<SqliteJournalSnapshot, SqliteJournalError> {
     let mut entries = Vec::new();
     for entry in snapshot.entries() {
-        if let Some((found, payload)) =
-            decode_namespace(entry.payload()).map_err(|error| match error {
-                SqliteJournalError::UnsupportedJournalFormat { found, .. } => {
-                    SqliteJournalError::UnsupportedJournalFormat {
-                        entry: Some(entry.sequence().get()),
-                        found,
-                    }
-                }
-                other => other,
-            })?
-            && found == namespace
-        {
-            entries.push(SqliteJournalEntry {
-                sequence: entry.sequence(),
-                checksum: payload_checksum(payload),
-                payload: payload.to_vec().into_boxed_slice(),
-            });
-        }
+        let payload = checked_namespace_payload(
+            namespace,
+            entry.sequence().get(),
+            entry.payload(),
+            entry.checksum.bytes(),
+        )?;
+        entries.push(SqliteJournalEntry {
+            sequence: entry.sequence(),
+            checksum: payload_checksum(payload),
+            payload: payload.to_vec().into_boxed_slice(),
+        });
     }
     Ok(SqliteJournalSnapshot {
         through: snapshot.through(),
@@ -1454,10 +1780,6 @@ fn open_read_only(path: &Path) -> Result<Connection, SqliteJournalError> {
     .map_err(SqliteJournalError::Database)
 }
 
-fn next_commit_opportunity() -> Duration {
-    crate::ACCEPTED_GROUP_COMMIT.candidate().max_wait()
-}
-
 fn is_lock_contention(error: &rusqlite::Error) -> bool {
     matches!(
         error,
@@ -1471,6 +1793,7 @@ fn is_lock_contention(error: &rusqlite::Error) -> bool {
     )
 }
 
+/// Report contention before any bytes are written; the caller owns the failure.
 fn begin<'connection>(
     connection: &'connection mut Connection,
     behavior: TransactionBehavior,
@@ -1484,19 +1807,6 @@ fn begin<'connection>(
                 SqliteJournalError::Database(error)
             }
         })
-}
-
-fn retry_while_contended<T>(
-    mut attempt: impl FnMut() -> Result<T, SqliteJournalError>,
-) -> Result<T, SqliteJournalError> {
-    loop {
-        match attempt() {
-            Err(SqliteJournalError::Contended) => {
-                std::thread::sleep(next_commit_opportunity());
-            }
-            settled => return settled,
-        }
-    }
 }
 
 fn sqlite_sequence(value: i64) -> Result<u64, SqliteJournalError> {
@@ -1561,79 +1871,48 @@ fn read_snapshot_after(
     read_snapshot_after_in(connection, after, None)
 }
 
+/// Capture one committed storage head. Scoped reads visit only their namespace.
 fn read_snapshot_after_in(
     connection: &Connection,
     after: u64,
     namespace_prefix: Option<&[u8]>,
 ) -> Result<SqliteJournalSnapshot, SqliteJournalError> {
-    let metadata = connection
-        .prepare("SELECT last_sequence FROM circular_meta WHERE singleton = 1")?
-        .query_map([], |row| row.get::<_, i64>(0))?
-        .collect::<Result<Vec<_>, _>>()?;
-    if metadata.len() != 1 {
-        return Err(SqliteJournalError::MetadataRows {
-            found: metadata.len(),
-        });
-    }
-    let declared = sqlite_sequence(metadata[0])?;
-
-    let mut selected = match namespace_prefix {
-        Some(_) => connection.prepare(
-            "SELECT sequence, CASE WHEN substr(payload, 1, ?2) = ?3 OR length(payload) < ?2 \
-             OR substr(payload, 1, ?5) <> ?4 THEN payload END, payload_sha256 \
-             FROM circular_commits WHERE sequence > ?1 ORDER BY sequence",
-        )?,
-        None => connection.prepare(
-            "SELECT sequence, payload, payload_sha256 FROM circular_commits WHERE sequence > ?1 ORDER BY sequence",
-        )?,
-    };
-    let read = |row: &rusqlite::Row<'_>| {
-        Ok((
-            row.get::<_, i64>(0)?,
-            row.get::<_, Option<Vec<u8>>>(1)?,
-            row.get::<_, Vec<u8>>(2)?,
-        ))
-    };
-    let mut current_format = NAMESPACE_MAGIC.to_vec();
-    current_format.push(JOURNAL_FORMAT_VERSION);
-    let rows = match namespace_prefix {
-        Some(prefix) => {
-            let width = i64::try_from(prefix.len()).map_err(|_| SqliteJournalError::Integrity {
-                detail: "journal namespace envelope exceeds the query domain".to_owned(),
-            })?;
-            let format_width = i64::try_from(current_format.len()).expect("fixed envelope head");
-            selected.query_map(
-                params![after, width, prefix, current_format, format_width],
-                read,
-            )?
+    let declared: u64 = connection.query_row(
+        "SELECT last_sequence FROM circular_meta WHERE singleton = 1",
+        [],
+        |row| row.get(0),
+    )?;
+    let sql = match namespace_prefix {
+        Some(_) => {
+            "SELECT sequence, payload, payload_sha256 FROM circular_commits WHERE namespace = ?2 AND sequence > ?1 AND sequence <= ?3 ORDER BY sequence"
         }
-        None => selected.query_map(params![after], read)?,
+        None => {
+            "SELECT sequence, payload, payload_sha256 FROM circular_commits WHERE sequence > ?1 AND sequence <= ?3 ORDER BY sequence"
+        }
     };
+    let mut selected = connection.prepare(sql)?;
+    let mut rows = selected.query(params![after, namespace_prefix, declared])?;
     let mut entries = Vec::new();
     let mut expected = after
         .checked_add(1)
         .ok_or(SqliteJournalError::SequenceExhausted)?;
-    for row in rows {
-        let (sequence, payload, stored_checksum) = row?;
-        let sequence = sqlite_sequence(sequence)?;
-        if sequence != expected {
+    while let Some(row) = rows.next()? {
+        let sequence = sqlite_sequence(row.get(0)?)?;
+        if namespace_prefix.is_none() && sequence != expected {
             return Err(SqliteJournalError::SequenceGap {
                 expected,
                 found: sequence,
             });
         }
-        expected = expected
-            .checked_add(1)
-            .ok_or(SqliteJournalError::SequenceExhausted)?;
-        let Some(payload) = payload else {
-            continue;
-        };
+        expected = sequence + 1;
+        let payload: Vec<u8> = row.get(1)?;
+        let stored_checksum: Vec<u8> = row.get(2)?;
         #[cfg(feature = "test-support")]
         let measured = std::time::Instant::now();
         let checksum = payload_checksum(&payload);
         #[cfg(feature = "test-support")]
         crate::read_measurement::sha(measured, payload.len());
-        if stored_checksum.as_slice() != checksum.bytes() {
+        if stored_checksum != checksum.bytes().as_slice() {
             return Err(SqliteJournalError::PayloadChecksum { sequence });
         }
         entries.push(SqliteJournalEntry {
@@ -1642,9 +1921,11 @@ fn read_snapshot_after_in(
             payload: payload.into_boxed_slice(),
         });
     }
-    let found = expected - 1;
-    if declared != found {
-        return Err(SqliteJournalError::MetadataSequenceMismatch { declared, found });
+    if namespace_prefix.is_none() && declared != expected - 1 {
+        return Err(SqliteJournalError::MetadataSequenceMismatch {
+            declared,
+            found: expected - 1,
+        });
     }
     Ok(SqliteJournalSnapshot {
         through: (declared != 0).then_some(SqliteCommitSequence(declared)),
@@ -1671,6 +1952,11 @@ pub trait SqliteTransactionCodec<S: TransactionSchema> {
         false
     }
 
+    /// The effect named by an approval opening, encoded for the approval index.
+    fn approval_target(&self, _approval: &S::Approval) -> Result<Option<Vec<u8>>, Self::Error> {
+        Ok(None)
+    }
+
     fn prepare(
         &self,
         transactions: &[StoreTransaction<S>],
@@ -1681,6 +1967,7 @@ pub trait SqliteTransactionCodec<S: TransactionSchema> {
         }
         Ok(PreparedSqliteBatch {
             payloads,
+            framed: false,
             committed: None,
         })
     }
@@ -1690,6 +1977,9 @@ pub trait SqliteTransactionCodec<S: TransactionSchema> {
 /// validation succeed. Dropping this value after any failure changes nothing.
 pub struct PreparedSqliteBatch {
     pub(crate) payloads: Vec<Vec<u8>>,
+    /// The column codec framed this batch. Its commits get column frame
+    /// addresses, and its record appends need their owner's admission.
+    pub(crate) framed: bool,
     pub(crate) committed: Option<Box<dyn FnOnce(&[SqliteCommitReceipt])>>,
 }
 
@@ -1753,7 +2043,6 @@ pub enum SqliteTransactionGroupFailureReason<S: TransactionSchema, E> {
         source: E,
     },
     Journal(SqliteJournalError),
-    Contended,
 }
 
 impl<S: TransactionSchema, E> From<GroupCommitFailure<S, E, SqliteJournalError>>
@@ -1778,7 +2067,6 @@ impl<S: TransactionSchema, E> From<GroupCommitFailure<S, E, SqliteJournalError>>
                 source,
             },
             GroupCommitFailure::Backend(source) => Self::Journal(source),
-            GroupCommitFailure::Contended => Self::Contended,
         }
     }
 }
@@ -1829,6 +2117,7 @@ where
     journal: SqliteJournal,
     model: RecoveredTransactionModel<S>,
     codec: C,
+    pruned_key_ceiling: u64,
 }
 
 impl<S, C> RecoveringSqliteTransactionStore<S, C>
@@ -1942,24 +2231,22 @@ where
 
     pub fn recover<E, F>(
         self,
-        owners: &CheckpointOwners<S>,
         mut terminal: F,
     ) -> Result<SqliteRecoveryResult<S, C>, SqliteRecoveryError<S, C, E>>
     where
-        F: FnMut(&S::EffectId, &S::Outbox) -> Result<RecoveryTerminal<S>, E>,
+        F: FnMut(&S::EffectId, &S::Outbox) -> Result<TransactionObservation<S>, E>,
     {
-        self.recover_outboxes(owners, |key, request| terminal(key, request).map(Some))
+        self.recover_outboxes(|key, request| terminal(key, request).map(Some))
     }
 
     /// Restore custody while letting its owner retry unresolved Submitted rows.
     /// A retained row stays durable and unchanged until a dispatch receipt is acquired.
     pub fn recover_outboxes<E, F>(
         self,
-        owners: &CheckpointOwners<S>,
         mut terminal: F,
     ) -> Result<SqliteRecoveryResult<S, C>, SqliteRecoveryError<S, C, E>>
     where
-        F: FnMut(&S::EffectId, &S::Outbox) -> Result<Option<RecoveryTerminal<S>>, E>,
+        F: FnMut(&S::EffectId, &S::Outbox) -> Result<Option<TransactionObservation<S>>, E>,
     {
         let Self {
             journal,
@@ -1968,7 +2255,7 @@ where
         } = self;
         let original = model.clone();
         let mut settlements = Vec::new();
-        let recovered = match model.recover_outboxes(owners, |effect, outbox| {
+        let recovered = match model.recover_outboxes(|effect, outbox| {
             let settlement = terminal(effect, outbox)?;
             if let Some(settlement) = &settlement {
                 settlements.push((effect.clone(), settlement.clone()));
@@ -1993,18 +2280,15 @@ where
             journal,
             model,
             codec,
+            pruned_key_ceiling: 0,
         };
 
         if !settlements.is_empty() {
             let operations = settlements
                 .into_iter()
-                .map(|(effect, settlement)| {
-                    let (outcome, observation) = settlement.into_parts();
-                    StoreTransactionOp::SettleOutbox {
-                        effect,
-                        outcome,
-                        observation,
-                    }
+                .map(|(effect, observation)| StoreTransactionOp::SettleOutbox {
+                    effect,
+                    observation,
                 })
                 .collect();
             let transaction = StoreTransaction::try_new(operations)
@@ -2062,9 +2346,45 @@ where
         &self.journal
     }
 
-    /// Retained payload bytes of this store's namespace, carried at append.
-    #[must_use]
-    pub fn retained_namespace_bytes(&self) -> Option<u64> {
+    /// Share this writer's prefix readers with its published views.
+    pub fn prefix_source(&mut self) -> Result<crate::PrefixSource, SqliteJournalError> {
+        let journal = &mut self.journal;
+        let namespace =
+            journal
+                .namespace
+                .as_deref()
+                .ok_or_else(|| SqliteJournalError::Integrity {
+                    detail: "prefix readers require a namespace".into(),
+                })?;
+        Ok(journal
+            .prefix_source
+            .get_or_insert_with(|| {
+                crate::PrefixSource::new(std::sync::Arc::new(journal.path.clone()), namespace)
+            })
+            .clone())
+    }
+
+    pub fn set_pruned_key_ceiling(&mut self, ceiling: u64) {
+        self.pruned_key_ceiling = self.pruned_key_ceiling.max(ceiling);
+    }
+
+    pub fn prune_model_keys_below(
+        &mut self,
+        record_cutoff: &S::RecordKey,
+        observation_cutoff: &S::ObservationKey,
+        ceiling: u64,
+    ) {
+        self.model
+            .prune_keys_below(record_cutoff, observation_cutoff);
+        self.pruned_key_ceiling = self.pruned_key_ceiling.max(ceiling);
+        let _ = self
+            .journal
+            .connection
+            .execute_batch("PRAGMA shrink_memory;");
+    }
+
+    /// Retained payload bytes of this store's namespace, maintained at append.
+    pub fn retained_namespace_bytes(&self) -> Result<Option<u64>, SqliteJournalError> {
         self.journal.retained_namespace_bytes()
     }
 
@@ -2072,9 +2392,7 @@ where
         &mut self,
         transactions: Vec<StoreTransaction<S>>,
     ) -> Result<SqliteTransactionGroupReceipt<S>, SqliteTransactionGroupFailure<S, C::Error>> {
-        self.commit_group_via(transactions, |journal, payloads| {
-            journal.commit_group(payloads)
-        })
+        self.commit_group_via(transactions, SqliteJournal::commit_prepared)
     }
 
     fn commit_group_via<F>(
@@ -2085,7 +2403,8 @@ where
     where
         F: FnOnce(
             &mut SqliteJournal,
-            &[Vec<u8>],
+            &PreparedSqliteBatch,
+            &PendingAddresses,
         ) -> Result<SqliteCommitGroupReceipt, SqliteJournalError>,
     {
         if transactions.is_empty() {
@@ -2095,7 +2414,13 @@ where
             });
         }
 
-        match self.commit_group_pipeline(&transactions, persist) {
+        match self.commit_group_pipeline(
+            &transactions,
+            |_, prepared| {
+                admit_without_records(&transactions, prepared).map_err(admission_rejection)
+            },
+            persist,
+        ) {
             Ok(receipt) => Ok(receipt),
             Err(reason) => Err(SqliteTransactionGroupFailure {
                 transactions: transactions.into_boxed_slice(),
@@ -2104,18 +2429,77 @@ where
         }
     }
 
-    fn commit_group_pipeline<F>(
+    fn commit_group_pipeline<A, F>(
         &mut self,
         transactions: &[StoreTransaction<S>],
+        admit: A,
         persist: F,
     ) -> Result<SqliteTransactionGroupReceipt<S>, GroupCommitFailure<S, C::Error, SqliteJournalError>>
     where
+        A: FnOnce(
+            &SqliteJournal,
+            &PreparedSqliteBatch,
+        )
+            -> Result<PendingAddresses, GroupCommitFailure<S, C::Error, SqliteJournalError>>,
         F: FnOnce(
             &mut SqliteJournal,
-            &[Vec<u8>],
+            &PreparedSqliteBatch,
+            &PendingAddresses,
         ) -> Result<SqliteCommitGroupReceipt, SqliteJournalError>,
     {
         let mut undo = crate::transaction::CommitUndo::default();
+        if self.pruned_key_ceiling > 0 {
+            for transaction in transactions {
+                for op in transaction.operations() {
+                    match op {
+                        StoreTransactionOp::Append(append) => {
+                            if let Some(bytes) = S::indexed_record_key(append.key())
+                                && u64::from_be_bytes(bytes) < self.pruned_key_ceiling
+                                && self.model.record_digest(append.key()).is_none()
+                                && let Some(digest) = self
+                                    .journal
+                                    .tx_record_key_digest(&bytes)
+                                    .map_err(GroupCommitFailure::Backend)?
+                            {
+                                self.model.seed_committed_record(
+                                    append.key().clone(),
+                                    crate::transaction::RecordDigest::from_digest_bytes(digest),
+                                );
+                            }
+                        }
+                        StoreTransactionOp::AppendObservation(observation)
+                        | StoreTransactionOp::SettleOutbox { observation, .. }
+                        | StoreTransactionOp::CancelCommittedOutbox { observation, .. }
+                        | StoreTransactionOp::SettleApproval { observation, .. } => {
+                            if let Some(bytes) = S::indexed_observation_key(observation.key())
+                                && u64::from_be_bytes(bytes) < self.pruned_key_ceiling
+                                && self.model.observation_digest(observation.key()).is_none()
+                                && let Some((digest, owner_bytes)) = self
+                                    .journal
+                                    .tx_observation_key_entry(&bytes)
+                                    .map_err(GroupCommitFailure::Backend)?
+                            {
+                                let owner = crate::transaction::ObservationOwner::<S>::decode(
+                                    &owner_bytes,
+                                )
+                                .ok_or_else(|| {
+                                    GroupCommitFailure::Backend(SqliteJournalError::Integrity {
+                                        detail: "indexed observation owner could not be decoded"
+                                            .into(),
+                                    })
+                                })?;
+                                self.model.seed_committed_observation(
+                                    observation.key().clone(),
+                                    owner,
+                                    crate::transaction::RecordDigest::from_digest_bytes(digest),
+                                );
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
         let mut logical = Vec::with_capacity(transactions.len());
         for (index, transaction) in transactions.iter().enumerate() {
             match self.model.fold_undoable(transaction, &mut undo) {
@@ -2141,14 +2525,32 @@ where
                 });
             }
         };
+        let mut addresses = match admit(&self.journal, &prepared) {
+            Ok(addresses) => addresses,
+            Err(error) => {
+                self.model.rewind(undo);
+                return Err(error);
+            }
+        };
+        for (tx_index, transaction) in transactions.iter().enumerate() {
+            if let Err(source) = index_transaction(
+                &self.codec,
+                &mut addresses,
+                tx_index,
+                transaction,
+                prepared.framed,
+            ) {
+                self.model.rewind(undo);
+                return Err(GroupCommitFailure::Codec {
+                    transaction: tx_index,
+                    source,
+                });
+            }
+        }
         let encoded = &prepared.payloads;
 
-        let physical = match persist(&mut self.journal, encoded) {
+        let physical = match persist(&mut self.journal, &prepared, &addresses) {
             Ok(receipt) => receipt,
-            Err(SqliteJournalError::Contended) => {
-                self.model.rewind(undo);
-                return Err(GroupCommitFailure::Contended);
-            }
             Err(source) => {
                 self.model.rewind(undo);
                 return Err(GroupCommitFailure::Backend(source));
@@ -2169,6 +2571,130 @@ where
             physical,
         })
     }
+}
+
+fn index_transaction<S: TransactionSchema, C: SqliteTransactionCodec<S>>(
+    codec: &C,
+    addresses: &mut PendingAddresses,
+    tx_index: usize,
+    transaction: &StoreTransaction<S>,
+    framed: bool,
+) -> Result<(), C::Error> {
+    for (op_index, op) in transaction.operations().iter().enumerate() {
+        if let StoreTransactionOp::OpenApproval { approval, .. } = op {
+            if let Some(effect) = codec.approval_target(approval)? {
+                addresses.approvals.push(PendingApproval::Target {
+                    transaction: tx_index,
+                    effect,
+                });
+            }
+            continue;
+        }
+        if !framed {
+            continue;
+        }
+        let Ok(op_u32) = u32::try_from(op_index) else {
+            continue;
+        };
+        match op {
+            StoreTransactionOp::Append(append) => {
+                if let Some(key_bytes) = S::indexed_record_key(append.key()) {
+                    addresses.record_keys.push(PendingRecordKey::tx_record(
+                        tx_index,
+                        op_u32,
+                        key_bytes,
+                        *S::record_digest(append.record()).bytes(),
+                    ));
+                }
+            }
+            StoreTransactionOp::AppendObservation(observation) => {
+                if let Some(key_bytes) = S::indexed_observation_key(observation.key())
+                    && let Some(owner_bytes) =
+                        crate::transaction::ObservationOwner::<S>::Independent.encode()
+                {
+                    addresses.record_keys.push(PendingRecordKey::tx_observation(
+                        tx_index,
+                        op_u32,
+                        key_bytes,
+                        *S::observation_digest(observation.value()).bytes(),
+                        &owner_bytes,
+                    ));
+                }
+            }
+            StoreTransactionOp::SettleOutbox {
+                effect,
+                observation,
+            }
+            | StoreTransactionOp::CancelCommittedOutbox {
+                effect,
+                observation,
+            } => {
+                if let Some(key_bytes) = S::indexed_observation_key(observation.key())
+                    && let Some(owner_bytes) =
+                        crate::transaction::ObservationOwner::<S>::Outbox(effect.clone()).encode()
+                {
+                    addresses.record_keys.push(PendingRecordKey::tx_observation(
+                        tx_index,
+                        op_u32,
+                        key_bytes,
+                        *S::observation_digest(observation.value()).bytes(),
+                        &owner_bytes,
+                    ));
+                }
+            }
+            StoreTransactionOp::SettleApproval { key, observation } => {
+                if let Some(key_bytes) = S::indexed_observation_key(observation.key())
+                    && let Some(owner_bytes) =
+                        crate::transaction::ObservationOwner::<S>::Approval(key.clone()).encode()
+                {
+                    addresses.record_keys.push(PendingRecordKey::tx_observation(
+                        tx_index,
+                        op_u32,
+                        key_bytes,
+                        *S::observation_digest(observation.value()).bytes(),
+                        &owner_bytes,
+                    ));
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+fn admission_rejection<S: TransactionSchema, E>(
+    (transaction, operation, reason): (usize, usize, StoreTransactionReject<S>),
+) -> GroupCommitFailure<S, E, SqliteJournalError> {
+    GroupCommitFailure::Rejected {
+        transaction,
+        operation,
+        reason,
+    }
+}
+
+/// Opaque transaction codecs carry no product records. A column-framed batch
+/// through this entry point may carry bookkeeping only; record appends need
+/// their owner's admission.
+fn admit_without_records<S: TransactionSchema>(
+    transactions: &[StoreTransaction<S>],
+    prepared: &PreparedSqliteBatch,
+) -> Result<PendingAddresses, (usize, usize, StoreTransactionReject<S>)> {
+    if prepared.framed {
+        for (transaction, item) in transactions.iter().enumerate() {
+            for (operation, op) in item.operations().iter().enumerate() {
+                if let StoreTransactionOp::Append(append) = op {
+                    return Err((
+                        transaction,
+                        operation,
+                        StoreTransactionReject::RecordRejected {
+                            key: append.key().clone(),
+                        },
+                    ));
+                }
+            }
+        }
+    }
+    Ok(PendingAddresses::default())
 }
 
 fn validate_encoded_group_receipts(
@@ -2207,18 +2733,74 @@ where
         Box<[crate::transaction::CommittedTransaction<S>]>,
         GroupCommitFailure<S, Self::CodecError, Self::BackendError>,
     > {
-        match self.commit_group_pipeline(&transactions, |journal, payloads| {
-            journal.commit_group(payloads)
+        let recordless = transactions.clone();
+        self.commit_group_admitting(transactions, |prepared| {
+            admit_without_records(&recordless, prepared)
+        })
+    }
+}
+
+impl<S, C> RecoveredSqliteTransactionStore<S, C>
+where
+    S: TransactionSchema,
+    C: SqliteTransactionCodec<S>,
+{
+    /// Write an opaque namespace through the same durable connection.
+    pub fn commit_namespace(
+        &mut self,
+        namespace: &str,
+        payload: &[u8],
+    ) -> Result<SqliteCommitReceipt, SqliteJournalError> {
+        self.journal.commit_namespace(namespace, payload)
+    }
+
+    /// All logical and record admission finishes before the durable commit begins.
+    /// The owner supplies its folded prefix; a refusal rewinds the logical candidate.
+    pub fn commit_group_admitting(
+        &mut self,
+        transactions: Vec<StoreTransaction<S>>,
+        admit: impl FnOnce(
+            &PreparedSqliteBatch,
+        )
+            -> Result<PendingAddresses, (usize, usize, StoreTransactionReject<S>)>,
+    ) -> Result<
+        Box<[crate::transaction::CommittedTransaction<S>]>,
+        GroupCommitFailure<S, C::Error, SqliteCommitError<C::Error>>,
+    > {
+        self.commit_group_admitting_with_journal(transactions, |_, prepared| {
+            admit(prepared).map_err(admission_rejection)
+        })
+    }
+
+    /// Same admission contract as [`Self::commit_group_admitting`], passing `&SqliteJournal`
+    /// so tail-rehydrated owners can resolve pre-origin surface keys on demand.
+    pub fn commit_group_admitting_with_journal(
+        &mut self,
+        transactions: Vec<StoreTransaction<S>>,
+        admit: impl FnOnce(
+            &SqliteJournal,
+            &PreparedSqliteBatch,
+        ) -> Result<
+            PendingAddresses,
+            GroupCommitFailure<S, C::Error, SqliteJournalError>,
+        >,
+    ) -> Result<
+        Box<[crate::transaction::CommittedTransaction<S>]>,
+        GroupCommitFailure<S, C::Error, SqliteCommitError<C::Error>>,
+    > {
+        match self.commit_group_pipeline(&transactions, admit, |journal, payloads, addresses| {
+            journal.commit_prepared(payloads, addresses)
         }) {
             Ok(receipt) => Ok(receipt
                 .logical
                 .into_vec()
                 .into_iter()
-                .zip(receipt.physical.receipts().iter())
+                .zip(receipt.physical.into_receipts().into_vec())
                 .map(|(logical, physical)| {
                     crate::transaction::CommittedTransaction::new(
                         logical,
                         physical.sequence().get(),
+                        physical.approval_outcomes,
                     )
                 })
                 .collect()),
@@ -2241,7 +2823,6 @@ where
             Err(GroupCommitFailure::Backend(source)) => Err(GroupCommitFailure::Backend(
                 SqliteCommitError::Journal(source),
             )),
-            Err(GroupCommitFailure::Contended) => Err(GroupCommitFailure::Contended),
         }
     }
 }
@@ -2287,10 +2868,6 @@ where
             }
             Err(GroupCommitFailure::Backend(source)) => {
                 Err(StoreTransactionFailure::backend(original, source))
-            }
-            Err(GroupCommitFailure::Contended) => {
-                std::thread::sleep(next_commit_opportunity());
-                self.commit(original)
             }
         }
     }
@@ -2378,17 +2955,41 @@ where
 mod tests {
     use super::*;
 
-    static CONTENTION_DIRECTORY_SERIAL: AtomicU64 = AtomicU64::new(1);
+    #[test]
+    fn one_connection_writes_namespaces_and_readers_keep_their_prefix() {
+        let directory = TestDirectory::new();
+        let path = directory.database();
+        let mut journal = SqliteJournal::open_namespace(&path, "arrivals").unwrap();
+        journal.commit(b"seed").unwrap();
+        let prefix = SqliteJournal::read_only_namespace(&path, "arrivals").unwrap();
+        let receipt = journal.commit_namespace("authoring", b"epoch").unwrap();
+        journal.commit(b"arrival").unwrap();
+        assert_eq!(receipt.sequence().get(), 2);
+        assert_eq!(prefix.entries().len(), 1);
+        assert_eq!(prefix.entries()[0].payload(), b"seed");
+        let full = SqliteJournal::read_only_snapshot(&path).unwrap();
+        assert_eq!(
+            full.entries()
+                .iter()
+                .map(|entry| entry.namespace_payload().unwrap().unwrap())
+                .collect::<Vec<_>>(),
+            vec![
+                ("arrivals", b"seed".as_slice()),
+                ("authoring", b"epoch".as_slice()),
+                ("arrivals", b"arrival".as_slice())
+            ]
+        );
+        assert_eq!(journal.retained_namespace_bytes().unwrap(), Some(11));
+        assert_eq!(
+            SqliteJournal::namespace_payload_bytes(&path, "authoring").unwrap(),
+            Some(5)
+        );
+    }
 
     use crate::{
-        TransactionAppend, TransactionCheckpoint, TransactionObservation, TransactionOutbox,
-        TransactionOutboxPhase,
+        TransactionAppend, TransactionObservation, TransactionOutbox, TransactionOutboxPhase,
     };
     use std::convert::Infallible;
-    use std::sync::atomic::{AtomicU64, Ordering};
-
-    #[cfg(unix)]
-    use std::os::unix::fs::DirBuilderExt;
 
     #[derive(Clone, Debug, Eq, PartialEq)]
     struct TestSchema;
@@ -2410,11 +3011,6 @@ mod tests {
         type ApprovalKey = u64;
         type Approval = u64;
         type ApprovalTicket = u64;
-        type ActorId = u64;
-        type Incarnation = u64;
-        type CheckpointStamp = u64;
-        type CheckpointState = u64;
-        type Outcome = u64;
         type ObservationKey = u64;
         type Observation = u64;
     }
@@ -2594,12 +3190,10 @@ mod tests {
                 }
                 StoreTransactionOp::SettleOutbox {
                     effect,
-                    outcome,
                     observation,
                 } => {
                     output.push(7);
                     push_u64(&mut output, *effect);
-                    push_u64(&mut output, *outcome);
                     push_observation(&mut output, observation);
                 }
                 StoreTransactionOp::OpenApproval { key, approval } => {
@@ -2617,37 +3211,12 @@ mod tests {
                     push_u64(&mut output, *key);
                     push_observation(&mut output, observation);
                 }
-                StoreTransactionOp::ReplaceCheckpoint(checkpoint) => {
-                    output.push(11);
-                    push_u64(&mut output, *checkpoint.actor());
-                    push_u64(&mut output, *checkpoint.owner());
-                    push_u64(&mut output, *checkpoint.at());
-                    push_u64(&mut output, *checkpoint.state());
-                    let pending = u64::try_from(checkpoint.pending().len())
-                        .map_err(|_| TestCodecError::Count)?;
-                    push_u64(&mut output, pending);
-                    for effect in checkpoint.pending() {
-                        push_u64(&mut output, *effect);
-                    }
-                }
-                StoreTransactionOp::SettleCheckpoint {
-                    actor,
-                    at,
-                    observation,
-                } => {
-                    output.push(12);
-                    push_u64(&mut output, *actor);
-                    push_u64(&mut output, *at);
-                    push_observation(&mut output, observation);
-                }
                 StoreTransactionOp::CancelCommittedOutbox {
                     effect,
-                    outcome,
                     observation,
                 } => {
                     output.push(13);
                     push_u64(&mut output, *effect);
-                    push_u64(&mut output, *outcome);
                     push_observation(&mut output, observation);
                 }
                 StoreTransactionOp::AppendObservation(_) => {
@@ -2687,7 +3256,6 @@ mod tests {
                 },
                 7 => StoreTransactionOp::SettleOutbox {
                     effect: cursor.u64()?,
-                    outcome: cursor.u64()?,
                     observation: read_observation(&mut cursor)?,
                 },
                 8 => StoreTransactionOp::OpenApproval {
@@ -2702,29 +3270,8 @@ mod tests {
                     key: cursor.u64()?,
                     observation: read_observation(&mut cursor)?,
                 },
-                11 => {
-                    let actor = cursor.u64()?;
-                    let owner = cursor.u64()?;
-                    let at = cursor.u64()?;
-                    let state = cursor.u64()?;
-                    let pending_count =
-                        usize::try_from(cursor.u64()?).map_err(|_| TestCodecError::Count)?;
-                    let mut pending = Vec::with_capacity(pending_count);
-                    for _ in 0..pending_count {
-                        pending.push(cursor.u64()?);
-                    }
-                    StoreTransactionOp::ReplaceCheckpoint(TransactionCheckpoint::new(
-                        actor, owner, at, state, pending,
-                    ))
-                }
-                12 => StoreTransactionOp::SettleCheckpoint {
-                    actor: cursor.u64()?,
-                    at: cursor.u64()?,
-                    observation: read_observation(&mut cursor)?,
-                },
                 13 => StoreTransactionOp::CancelCommittedOutbox {
                     effect: cursor.u64()?,
-                    outcome: cursor.u64()?,
                     observation: read_observation(&mut cursor)?,
                 },
                 tag => return Err(TestCodecError::UnknownTag(tag)),
@@ -2763,8 +3310,7 @@ mod tests {
         C: SqliteTransactionCodec<TestSchema>,
     {
         match store.recover(
-            &CheckpointOwners::default(),
-            |_, _| -> Result<RecoveryTerminal<TestSchema>, Infallible> {
+            |_, _| -> Result<TransactionObservation<TestSchema>, Infallible> {
                 unreachable!("empty/replayable fixture has no submitted outbox")
             },
         ) {
@@ -2812,6 +3358,28 @@ mod tests {
     }
 
     #[test]
+    fn journal_format_refusal_prevents_an_unreadable_append() {
+        let directory = TestDirectory::new();
+        let path = directory.database();
+        let mut raw = SqliteJournal::create(&path).unwrap();
+        let error = raw
+            .commit(b"CIRC-NS\x02\x00\x00\x00\x07events1old")
+            .unwrap_err();
+        assert!(matches!(
+            error,
+            SqliteJournalError::UnsupportedJournalFormat { found: Some(2), .. }
+        ));
+        drop(raw);
+        assert_eq!(
+            SqliteJournal::read_only_snapshot(&path)
+                .unwrap()
+                .entries()
+                .len(),
+            0
+        );
+    }
+
+    #[test]
     fn journal_format_tag_round_trips_and_refuses_older_versions_without_rewriting() {
         let directory = TestDirectory::new();
         let path = directory.database();
@@ -2827,10 +3395,12 @@ mod tests {
         for version in [0, 2, 99] {
             let directory = TestDirectory::new();
             let path = directory.database();
-            let mut raw = SqliteJournal::create(&path).unwrap();
+            let mut raw = SqliteJournal::open_namespace(&path, "arrivals/1").unwrap();
+            raw.commit(b"fact").unwrap();
             let mut entry = b"CIRC-NS\x01\x00\x00\x00\x0aarrivals/1fact".to_vec();
             entry[7] = version;
-            raw.commit(&entry).unwrap();
+            raw.connection.execute("UPDATE circular_commits SET payload = ?1, payload_sha256 = ?2 WHERE sequence = 1",
+                params![entry, payload_checksum(&entry).bytes().as_slice()]).unwrap();
             let error = SqliteJournal::read_only_namespace(&path, "arrivals/1").unwrap_err();
             assert!(
                 matches!(error, SqliteJournalError::UnsupportedJournalFormat { entry: Some(1), found: Some(found) } if found == version)
@@ -2838,7 +3408,10 @@ mod tests {
             assert!(error.to_string().starts_with(
                 "journal format rejected code=28: this daemon does not read this older or unknown journal format (entry 1:"
             ));
-            assert_eq!(raw.snapshot().unwrap().entries()[0].payload(), entry);
+            assert_eq!(
+                SqliteJournal::read_only_snapshot(&path).unwrap().entries()[0].payload(),
+                entry
+            );
         }
         assert!(
             matches!(
@@ -2847,6 +3420,49 @@ mod tests {
             ),
             "current format truncation is corruption"
         );
+    }
+
+    /// Lazy namespace reads validate selected bodies, including their format.
+    #[test]
+    fn namespaced_read_checks_selected_corruption_only() {
+        let directory = TestDirectory::new();
+        let path = directory.database();
+        let mut mine = SqliteJournal::open_namespace(&path, "run-history").unwrap();
+        let mut neighbour = SqliteJournal::open_namespace(&path, "arrivals/1").unwrap();
+        mine.commit(b"started").unwrap();
+        let bulk: Vec<&[u8]> = (0..50).map(|_| b"a".as_slice()).collect();
+        neighbour.commit_group(&bulk).unwrap();
+        mine.commit(b"stopped").unwrap();
+        let snapshot = mine.snapshot().unwrap();
+        assert_eq!(
+            snapshot
+                .entries()
+                .iter()
+                .map(SqliteJournalEntry::payload)
+                .collect::<Vec<_>>(),
+            [b"started".as_slice(), b"stopped".as_slice()]
+        );
+        assert_eq!(snapshot.through().unwrap().get(), 52);
+        let since = mine.snapshot_since(1).unwrap();
+        assert_eq!(since.entries().len(), 1);
+        assert_eq!(since.entries()[0].payload(), b"stopped");
+        drop(mine);
+        drop(neighbour);
+
+        let mut neighbour = SqliteJournal::open_namespace(&path, "arrivals/1").unwrap();
+        neighbour
+            .connection
+            .execute(
+                "UPDATE circular_commits SET payload_sha256 = zeroblob(32) WHERE sequence = 2",
+                [],
+            )
+            .unwrap();
+        let mine = SqliteJournal::read_only_namespace(&path, "run-history").unwrap();
+        assert_eq!(mine.entries().len(), 2);
+        assert!(matches!(
+            neighbour.snapshot(),
+            Err(SqliteJournalError::PayloadChecksum { sequence: 2 })
+        ));
     }
 
     #[test]
@@ -3094,16 +3710,18 @@ mod tests {
                         2, 20,
                     ))]),
                 ],
-                |_journal, payloads| {
+                |_journal, payloads, _addresses| {
                     Ok(SqliteCommitGroupReceipt {
                         receipts: vec![
                             SqliteCommitReceipt {
+                                approval_outcomes: Vec::new(),
                                 sequence: SqliteCommitSequence(1),
-                                checksum: payload_checksum(&payloads[0]),
+                                checksum: payload_checksum(&payloads.payloads[0]),
                             },
                             SqliteCommitReceipt {
+                                approval_outcomes: Vec::new(),
                                 sequence: SqliteCommitSequence(3),
-                                checksum: payload_checksum(&payloads[1]),
+                                checksum: payload_checksum(&payloads.payloads[1]),
                             },
                         ]
                         .into_boxed_slice(),
@@ -3210,8 +3828,7 @@ mod tests {
             .expect("reopen typed store");
         let result = recovering
             .recover(
-                &CheckpointOwners::default(),
-                |_, _| -> Result<RecoveryTerminal<TestSchema>, Infallible> {
+                |_, _| -> Result<TransactionObservation<TestSchema>, Infallible> {
                     unreachable!("fixture has no submitted outbox")
                 },
             )
@@ -3259,17 +3876,13 @@ mod tests {
         let recovering = RecoveringSqliteTransactionStore::<TestSchema, _>::open(&path, TestCodec)
             .expect("reopen submitted outbox");
         let result = recovering
-            .recover(&CheckpointOwners::default(), |effect, request| {
+            .recover(|effect, request| {
                 assert_eq!((*effect, *request), (7, 70));
-                Ok::<_, Infallible>(RecoveryTerminal::new(
-                    700,
-                    TransactionObservation::new(71, 701),
-                ))
+                Ok::<_, Infallible>(TransactionObservation::new(71, 701))
             })
             .unwrap_or_else(|_| panic!("terminal recovery is durable"));
         assert_eq!(result.plan().terminal_outbox(), &[7]);
         assert!(result.store().model().outbox(&7).is_none());
-        assert_eq!(result.store().model().outcome(&7), Some(&700));
         assert_eq!(
             result.store().model().observation_digest(&71),
             Some(TestSchema::observation_digest(&701))
@@ -3280,14 +3893,61 @@ mod tests {
             .expect("second reopen sees recovery settlement");
         let result = recovering
             .recover(
-                &CheckpointOwners::default(),
-                |_, _| -> Result<RecoveryTerminal<TestSchema>, Infallible> {
+                |_, _| -> Result<TransactionObservation<TestSchema>, Infallible> {
                     panic!("durably settled effect must not be terminalized twice")
                 },
             )
             .unwrap_or_else(|_| panic!("second recovery succeeds without terminal callback"));
         assert!(result.plan().terminal_outbox().is_empty());
-        assert_eq!(result.store().model().outcome(&7), Some(&700));
+        assert!(result.store().model().outbox(&7).is_none());
+        assert_eq!(
+            result.store().model().observation_digest(&71),
+            Some(TestSchema::observation_digest(&701))
+        );
+    }
+
+    #[test]
+    fn checksum_and_noncanonical_payloads_fail_open_without_a_handle() {
+        let checksum_directory = TestDirectory::new();
+        let checksum_path = checksum_directory.database();
+        let mut journal = SqliteJournal::create(&checksum_path).expect("create journal");
+        journal.commit(b"original").expect("commit checked payload");
+        drop(journal);
+        let connection = Connection::open(&checksum_path).expect("test corruption connection");
+        connection
+            .execute(
+                "UPDATE circular_commits SET payload = ?1 WHERE sequence = 1",
+                params![b"changed".as_slice()],
+            )
+            .expect("inject payload corruption without checksum change");
+        drop(connection);
+        let mut reopened = SqliteJournal::open(&checksum_path).expect("open reads no payload");
+        assert!(matches!(
+            reopened.snapshot(),
+            Err(SqliteJournalError::PayloadChecksum { sequence: 1 })
+        ));
+
+        let canonical_directory = TestDirectory::new();
+        let canonical_path = canonical_directory.database();
+        let canonical = encode_test_transaction(&transaction(vec![StoreTransactionOp::Append(
+            TransactionAppend::new(3, 30),
+        )]))
+        .expect("fixture encoding");
+        let mut redundant = vec![0];
+        redundant.extend_from_slice(&canonical);
+        let mut journal = SqliteJournal::create(&canonical_path).expect("create raw journal");
+        journal
+            .commit(&redundant)
+            .expect("raw layer preserves opaque bytes");
+        drop(journal);
+        assert!(matches!(
+            RecoveringSqliteTransactionStore::<TestSchema, _>::open(
+                &canonical_path,
+                RedundantPrefixCodec,
+            ),
+            Err(SqliteTransactionOpenError::NonCanonical { sequence })
+                if sequence.get() == 1
+        ));
     }
 
     #[test]

@@ -131,6 +131,15 @@ pub fn contains(This(this): This<Value>, arg: Value) -> Result<Value> {
     .into())
 }
 
+// Performs a type conversion on the target. The following conversions are currently
+// supported:
+// * `string` - Returns a copy of the target string.
+// * `timestamp` - Returns the timestamp in RFC3339 format.
+// * `duration` - Returns the duration in a string formatted like "72h3m0.5s".
+// * `int` - Returns the integer value of the target.
+// * `uint` - Returns the unsigned integer value of the target.
+// * `float` - Returns the float value of the target.
+// * `bytes` - Converts bytes to string using from_utf8_lossy.
 pub fn string(ftx: &FunctionContext, This(this): This<Value>) -> Result<Value> {
     Ok(match this {
         Value::String(v) => Value::String(v.clone()),
@@ -150,6 +159,7 @@ pub fn bytes(value: Arc<String>) -> Result<Value> {
     Ok(Value::Bytes(value.as_bytes().to_vec().into()))
 }
 
+// Performs a type conversion on the target.
 pub fn double(ftx: &FunctionContext, This(this): This<Value>) -> Result<Value> {
     Ok(match this {
         Value::String(v) => v
@@ -163,6 +173,7 @@ pub fn double(ftx: &FunctionContext, This(this): This<Value>) -> Result<Value> {
     })
 }
 
+// Performs a type conversion on the target.
 pub fn uint(ftx: &FunctionContext, This(this): This<Value>) -> Result<Value> {
     Ok(match this {
         Value::String(v) => v
@@ -184,6 +195,7 @@ pub fn uint(ftx: &FunctionContext, This(this): This<Value>) -> Result<Value> {
     })
 }
 
+// Performs a type conversion on the target.
 pub fn int(ftx: &FunctionContext, This(this): This<Value>) -> Result<Value> {
     Ok(match this {
         Value::String(v) => v
@@ -371,6 +383,7 @@ pub mod time {
 }
 
 pub fn max(Arguments(args): Arguments) -> Result<Value> {
+    // If items is a list of values, then operate on the list
     let items = if args.len() == 1 {
         match &args[0] {
             Value::List(values) => values,
@@ -394,6 +407,7 @@ pub fn max(Arguments(args): Arguments) -> Result<Value> {
 }
 
 pub fn min(Arguments(args): Arguments) -> Result<Value> {
+    // If items is a list of values, then operate on the list
     let items = if args.len() == 1 {
         match &args[0] {
             Value::List(values) => values,

@@ -17,6 +17,15 @@ impl Double {
     pub fn inner(&self) -> &f64 {
         &self.0
     }
+
+    pub(super) fn compare_integer(&self, integer: i128) -> Result<Ordering, ExecutionError> {
+        // Only a tie with the rounded integer needs an exact comparison.
+        // At a tie the double is integral and fits in i128 for every i64 and u64 operand.
+        self.0
+            .partial_cmp(&(integer as f64))
+            .map(|order| order.then_with(|| (self.0 as i128).cmp(&integer)))
+            .ok_or(ExecutionError::NoSuchOverload)
+    }
 }
 
 impl Deref for Double {
@@ -93,15 +102,9 @@ impl Comparer for Double {
                 .partial_cmp(&rhs.0)
                 .ok_or(ExecutionError::NoSuchOverload)?)
         } else if let Some(rhs) = rhs.downcast_ref::<CelInt>() {
-            Ok(self
-                .0
-                .partial_cmp(&(*rhs.inner() as f64))
-                .ok_or(ExecutionError::NoSuchOverload)?)
+            self.compare_integer(i128::from(*rhs.inner()))
         } else if let Some(rhs) = rhs.downcast_ref::<CelUInt>() {
-            Ok(self
-                .0
-                .partial_cmp(&(*rhs.inner() as f64))
-                .ok_or(ExecutionError::NoSuchOverload)?)
+            self.compare_integer(i128::from(*rhs.inner()))
         } else {
             Err(ExecutionError::NoSuchOverload)
         }

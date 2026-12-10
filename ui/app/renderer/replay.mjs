@@ -1,4 +1,4 @@
-import { inSpace } from './reasons.mjs';
+import { inSpace, readFailureCode } from './reasons.mjs';
 import { identity } from './query.mjs';
 import { readTimelineAt } from './session.mjs';
 
@@ -25,13 +25,14 @@ export function lensTransport(session, source) {
   let lens = null;
   let code = null;
   let turn = Promise.resolve(), waiting = null;
-  const reached = () => Math.max(0, ...(globalThis.window?.STUDY?.journal ?? []).map(row => row.at));
+  let leaves = 0;
+  const reached = () => source.recordedPosition();
   const position = machine => lens === null ? machine.head
     : lens.named ? lens.resolved
     : Math.max(lens.resolved ?? 0, reached());
   const asked = machine => lens?.named && lens.asked !== undefined ? lens.asked : position(machine);
 
-  const unavailable = () => source.observedHead > 0 ? null : 'TIME_UNRECORDED';
+  const unavailable = () => (source.hasRecorded?.() ?? (source.observedHead > 0)) ? null : 'TIME_UNRECORDED';
 
   const refuse = (machine, refusal) => {
     code = refusal.code;
@@ -51,36 +52,40 @@ export function lensTransport(session, source) {
   const verbs = {
     'replay.start': body => session().replay.start(body),
     'replay.rewind': body => lens.handle.rewind(body),
-    'replay.end': async (_body, machine) => {
+    'replay.end': async (_body, machine, left) => {
       const result = await lens.handle.end();
-      ended(machine);
+      if (!left()) ended(machine);
       return result;
     },
   };
-  const request = async (machine, planned) => {
+  const request = async (machine, planned, at) => {
+    const left = () => at !== leaves;
+    if (left()) return false;
     let step;
-    try { step = await planned(); } catch (error) { return refuse(machine, { code: error?.code ?? 'READ_UNAVAILABLE' }); }
-    if (!step) return false;
+    try { step = await planned(left); } catch (error) { return left() ? false : refuse(machine, { code: readFailureCode(error) }); }
+    if (!step || left()) return false;
     const [verb, request, next] = step;
     let result;
-    try { result = await verbs[verb](request, machine); }
-    catch (error) { result = { status: 'rejected', diagnostic: { code: error.code ?? 'READ_UNAVAILABLE' } }; }
+    try { result = await verbs[verb](request, machine, left); }
+    catch (error) { result = { status: 'rejected', diagnostic: { code: readFailureCode(error) } }; }
+    if (left()) return false;
     if (result?.status !== 'accepted') return refuse(machine, refused(result) ?? { code: 'QUERY_RESULT_REQUIRED' });
     code = null;
     next(result.value);
     return true;
   };
-  const ask = (machine, planned) => (turn = turn.then(() => request(machine, planned)));
+  const ask = (machine, planned, at = leaves) => (turn = turn.then(() => request(machine, planned, at)));
   const settle = (machine, held, seek = true, horizon) => {
     lens = { handle: lens?.handle, ...held };
     machine.show({ mode: held.pace?.kind === 'Realtime' ? 'replay' : 'history', seek, ...(horizon === undefined ? {} : { horizon }) });
   };
   const paced = (held, pace) => ({ ...held, pace, named: false });
 
-  const seekTo = (machine, t) => async () => {
+  const seekTo = (machine, t) => async left => {
     if (t >= machine.head && lens !== null) return ['replay.rewind', { pace: 'Free' }, () => { settle(machine, paced(lens, 'Free')); source.lensMoved?.(lens.handle); }];
     if (lens?.named && lens.asked !== undefined && askedMs(t) === askedMs(lens.asked)) return null;
     const answer = await readTimelineAt(session(), askedMs(t));
+    if (left()) return null;
     const held = { at: answer.target, resolved: seconds(answer.resolved_ms), asked: Math.max(0, t), pace: 'Paused', named: true };
     const opened = (placed, pace, named) => handle => {
       settle(machine, { ...placed, handle, pace, named }, true, machine.head);
@@ -93,10 +98,6 @@ export function lensTransport(session, source) {
     return ['replay.rewind', { to: answer.target, pace: 'Paused' }, () => settle(machine, held)];
   };
   return {
-    attach(machine) {
-      machine.archive.frames = [];
-      machine.archive.markers = [];
-    },
     position,
     asked,
     seek(machine, t) {
@@ -104,10 +105,10 @@ export function lensTransport(session, source) {
       if (refusal) { source.refuse({ code: refusal }); return undefined; }
       const drag = machine.dragging === true;
       if (waiting) { waiting.t = t; waiting.drag ||= drag; return waiting.answered; }
-      const entry = waiting = { t, drag };
+      const entry = waiting = { t, drag, at: leaves };
       entry.answered = turn = turn.then(() => {
         if (waiting === entry) waiting = null;
-        return entry.dropped ? false : request(machine, seekTo(machine, entry.t));
+        return entry.dropped ? false : request(machine, seekTo(machine, entry.t), entry.at);
       });
       return entry.answered;
     },
@@ -133,6 +134,7 @@ export function lensTransport(session, source) {
       return ask(machine, () => lens === null ? null : ['replay.end', undefined, () => {}]);
     },
     forget(machine) { if (lens !== null) ended(machine); },
+    leave() { leaves += 1; code = null; waiting = null; turn = Promise.resolve(); },
     get lens() { return lens; },
     get code() { return code; },
     unavailable,

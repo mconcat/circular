@@ -66,7 +66,7 @@ pub fn decode_effect_stamp(bytes: &[u8]) -> Result<Stamp<ActorId>> {
         Hlc::new(Tick::new(l), LogicalCounter::new(c)),
         producer,
         Sequence::new(read(end)?).map_err(|_| malformed())?,
-        RevisionEpochId::new(read(end + 8)?).ok_or_else(malformed)?,
+        RevisionEpochId::new(read(end + 8)?),
     )?;
     if encode_effect_stamp(&stamp)? != bytes {
         return Err(malformed());
@@ -93,6 +93,13 @@ impl EffectId {
             occasion,
             Value::UInt(self.index()),
         ]))
+    }
+
+    /// The capability question this effect asks under its own identity: an Edit effect's
+    /// member question (its commit id and `EditSubmitted.question`), and the approval request a
+    /// recorded approval decision answers. Every place that names such a question calls this.
+    pub fn question(&self) -> Result<Box<[u8]>> {
+        self.encode().map(Vec::into_boxed_slice)
     }
 
     /// The inverse of [`EffectId::encode`]; any other byte string is rejected,
@@ -167,7 +174,7 @@ mod tests {
             Hlc::new(Tick::new(5), LogicalCounter::new(2)),
             actor.clone(),
             Sequence::new(7).unwrap(),
-            RevisionEpochId::new(1).unwrap(),
+            RevisionEpochId::new(1),
         );
         for (occasion, bytes) in [
             (EffectOccasion::Delivery(None, stamp.clone()), ARRIVAL),

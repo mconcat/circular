@@ -6,7 +6,7 @@ import {
 } from "./establishment.js";
 import { edgeKeyFromValue, edgeKeyValue } from "./declaration-values.js";
 
-const ARM_TAGS = Object.freeze({ absolute: 1n, epochLocal: 2n, relative: 3n });
+const ARM_TAGS = Object.freeze({ absolute: 1n, relative: 3n });
 const ARM_BY_TAG = new Map(Object.entries(ARM_TAGS).map(([name, tag]) => [tag, name]));
 const PLAN_KEYS = new Set(["actor", "exportMount", "annotation"]);
 
@@ -44,19 +44,17 @@ export function declarationAddressValue(address, entity, context) {
   if (address === null || typeof address !== "object") {
     fail("ADDRESS_SHAPE", "a declaration address is { arm, value }");
   }
-  const admitted = context === "mutation"
-    ? new Set(["absolute", "epochLocal"])
-    : context === "acceptedHistory"
-      ? new Set(["absolute"])
-      : context === "snapshot"
-        ? new Set(["relative"])
-        : null;
+  const admitted = context === "mutation" || context === "acceptedHistory"
+    ? "absolute"
+    : context === "snapshot"
+      ? "relative"
+      : null;
   if (admitted === null) fail("ADDRESS_CONTEXT", `${String(context)} is not an address context`);
-  if (!admitted.has(address.arm)) {
+  const tag = Object.hasOwn(ARM_TAGS, address.arm) ? ARM_TAGS[address.arm] : undefined;
+  if (tag === undefined) fail("ADDRESS_ARM", `${String(address.arm)} is not an address arm`);
+  if (address.arm !== admitted) {
     fail("ADDRESS_ARM_NOT_ADMITTED", `${String(address.arm)} is not admitted in ${context}`);
   }
-  const tag = ARM_TAGS[address.arm];
-  if (tag === undefined) fail("ADDRESS_ARM", `${String(address.arm)} is not an address arm`);
   return [tag, identityValue(entity, address.value)];
 }
 

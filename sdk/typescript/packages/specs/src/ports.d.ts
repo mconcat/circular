@@ -4,7 +4,7 @@ import type { Flow, UnresolvedGeneratedRegistration } from "./model.js";
 /** Names the direction of one generated graph port. */
 export type PortDirection = "input" | "output";
 
-/** Describes whether one generated port accepts one edge or many parallel edges. */
+/** Whether a generated port accepts a single wire or multiple parallel wires. */
 export type PortArity = "one" | "many";
 
 /** Describes whether an input port must receive a value. */
@@ -23,9 +23,9 @@ export interface PortContract<
   readonly direction: Direction;
   /** Holds the generated Circular flow type. */
   readonly flow: Flow;
-  /** Holds the edge arity admitted by the port. */
+  /** Whether this port accepts one wire or multiple parallel wires. */
   readonly arity: PortArity;
-  /** Holds input presence and is absent for output ports. */
+  /** Indicates whether an input is required. Output ports omit this field. */
   readonly presence?: InputPresence;
   /** Marks the unique generated default in this direction when one exists. */
   readonly primary: boolean;
@@ -37,4 +37,4 @@ export type UnresolvedActorPorts<
   Direction extends PortDirection,
 > = UnresolvedGeneratedRegistration<Name, `${Direction}-ports`>;
 
-export type { ActorInputTable, ActorOutputTable, ActorInputs, ActorOutputs, ActorInputName, ActorOutputName } from "./ports.generated.js";
+export type { ActorInjectableInputName, ActorInputTable, ActorOutputTable, ActorInputs, ActorOutputs, ActorInputName, ActorOutputName } from "./ports.generated.js";

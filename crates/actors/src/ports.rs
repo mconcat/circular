@@ -37,11 +37,17 @@ pub trait Direction: sealed::Sealed {
 
 pub enum In {}
 
+#[derive(Clone, Debug, PartialEq)]
+pub struct InletProperties {
+    presence: Presence,
+    accepts_result: bool,
+}
+
 impl sealed::Sealed for In {}
 
 impl Direction for In {
     const SIDE: Side = Side::Inlet;
-    type Extra = Presence;
+    type Extra = InletProperties;
 }
 
 pub enum Out {}
@@ -58,6 +64,8 @@ pub struct PortSpec<D: Direction> {
     ty: Flow,
     arity: Arity,
     primary: bool,
+    injectable: bool,
+    derived: bool,
     label: Label,
     extra: D::Extra,
 }
@@ -69,6 +77,8 @@ impl<D: Direction> Clone for PortSpec<D> {
             ty: self.ty.clone(),
             arity: self.arity,
             primary: self.primary,
+            injectable: self.injectable,
+            derived: self.derived,
             label: self.label.clone(),
             extra: self.extra.clone(),
         }
@@ -91,6 +101,8 @@ impl<D: Direction> fmt::Debug for PortSpec<D> {
         }
         debug
             .field("primary", &self.primary)
+            .field("injectable", &self.injectable)
+            .field("derived", &self.derived)
             .field("label", &self.label)
             .finish()
     }
@@ -102,6 +114,8 @@ impl<D: Direction> PartialEq for PortSpec<D> {
             && self.ty == other.ty
             && self.arity == other.arity
             && self.primary == other.primary
+            && self.injectable == other.injectable
+            && self.derived == other.derived
             && self.label == other.label
             && self.extra == other.extra
     }
@@ -126,8 +140,13 @@ impl InletSpec {
             ty,
             arity,
             primary,
+            injectable: false,
+            derived: false,
             label,
-            extra: presence,
+            extra: InletProperties {
+                presence,
+                accepts_result: false,
+            },
         })
     }
 
@@ -147,14 +166,41 @@ impl InletSpec {
             ty,
             arity,
             primary,
+            injectable: false,
+            derived: true,
             label,
-            extra: presence,
+            extra: InletProperties {
+                presence,
+                accepts_result: false,
+            },
         })
     }
 
     #[must_use]
     pub const fn presence(&self) -> &Presence {
-        &self.extra
+        &self.extra.presence
+    }
+
+    #[must_use]
+    pub fn with_result(mut self) -> Self {
+        self.extra.accepts_result = true;
+        self
+    }
+
+    #[must_use]
+    pub const fn accepts_result(&self) -> bool {
+        self.extra.accepts_result
+    }
+
+    #[must_use]
+    pub fn with_direct_injection(mut self) -> Self {
+        self.injectable = true;
+        self
+    }
+
+    #[must_use]
+    pub const fn injectable(&self) -> bool {
+        self.injectable
     }
 }
 
@@ -183,6 +229,13 @@ impl<D: Direction> PortSpec<D> {
     pub const fn label(&self) -> &Label {
         &self.label
     }
+
+    /// Display name supplied by the rule that produced this port alone: a boundary port, or a
+    /// dynamic rule's one `Presence` port. A port opened per index or key has none.
+    #[must_use]
+    pub fn derived_label(&self) -> Option<&Label> {
+        self.derived.then_some(&self.label)
+    }
 }
 
 impl OutletSpec {
@@ -193,6 +246,8 @@ impl OutletSpec {
             ty,
             arity,
             primary,
+            injectable: false,
+            derived: false,
             label,
             extra: (),
         }
@@ -212,6 +267,8 @@ impl OutletSpec {
             ty,
             arity,
             primary,
+            injectable: false,
+            derived: true,
             label,
             extra: (),
         }
@@ -347,15 +404,22 @@ impl FlowChoice {
         self.arms.iter().map(|(tag, flow)| (&**tag, flow))
     }
 
-    fn resolve(&self, config: &Value) -> Result<Flow, PortExpansionError> {
+    fn resolve(&self, config: &Value, schema: &ConfigSchema) -> Result<Flow, PortExpansionError> {
         let missing = || PortExpansionError::MissingFlowChoice {
             side: self.side,
             port: self.port.clone(),
             source: self.source.clone(),
         };
-        let value = value_at_exact(config, &self.source)
-            .map_err(|_| missing())?
-            .ok_or_else(missing)?;
+        let value = match value_at_exact(config, &self.source).map_err(|_| missing())? {
+            Some(value) => value,
+            None => match schema
+                .get(&self.source)
+                .map(crate::config::ConfigSlot::required)
+            {
+                Some(Required::Optional { default }) => default,
+                _ => return Err(missing()),
+            },
+        };
         let Some(tag) = value.as_str() else {
             return Err(PortExpansionError::UnknownFlowChoice {
                 side: self.side,
@@ -378,10 +442,35 @@ impl FlowChoice {
 }
 
 #[derive(Clone, Debug, PartialEq)]
+pub struct PortBranch {
+    at: ConfigPath,
+    value: Option<&'static str>,
+    rule: Box<PortRule>,
+}
+
+impl PortBranch {
+    #[must_use]
+    pub const fn at(&self) -> &ConfigPath {
+        &self.at
+    }
+
+    #[must_use]
+    pub const fn value(&self) -> Option<&'static str> {
+        self.value
+    }
+
+    #[must_use]
+    pub fn rule(&self) -> &PortRule {
+        &self.rule
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
 pub struct PortRule {
     fixed: PortSet,
     dynamic: Box<[DynamicRule]>,
     choices: Box<[FlowChoice]>,
+    branches: Vec<PortBranch>,
 }
 
 impl PortRule {
@@ -391,7 +480,48 @@ impl PortRule {
             fixed,
             dynamic,
             choices: Box::new([]),
+            branches: Vec::new(),
         }
+    }
+
+    /// Select a complete port rule when this config path is present.
+    #[must_use]
+    pub fn with_config_branch(mut self, at: ConfigPath, rule: Self) -> Self {
+        self.branches.push(PortBranch {
+            at,
+            value: None,
+            rule: Box::new(rule),
+        });
+        self
+    }
+
+    /// Select a complete port rule when this config path equals the given string tag.
+    #[must_use]
+    pub fn with_config_value_branch(
+        mut self,
+        at: ConfigPath,
+        value: &'static str,
+        rule: Self,
+    ) -> Self {
+        self.branches.push(PortBranch {
+            at,
+            value: Some(value),
+            rule: Box::new(rule),
+        });
+        self
+    }
+
+    pub fn branches(&self) -> &[PortBranch] {
+        &self.branches
+    }
+
+    #[must_use]
+    pub fn has_injectable_inlet(&self) -> bool {
+        self.fixed.inlets().iter().any(InletSpec::injectable)
+            || self
+                .branches
+                .iter()
+                .any(|branch| branch.rule.has_injectable_inlet())
     }
 
     #[must_use]
@@ -425,6 +555,34 @@ impl PortRule {
     }
 
     #[must_use]
+    pub fn catalog_outlets(&self, schema: &ConfigSchema) -> Vec<(&PortId, bool)> {
+        let required = |path: &ConfigPath| {
+            let mut prefix = ConfigPath::root();
+            path.segments().iter().all(|segment| {
+                prefix = prefix.clone().join(segment.clone());
+                schema
+                    .get(&prefix)
+                    .is_some_and(|slot| matches!(slot.required(), Required::Mandatory))
+            })
+        };
+        let mut outlets: Vec<_> = self
+            .fixed
+            .outlets()
+            .iter()
+            .map(|port| (port.id(), port.primary()))
+            .collect();
+        for dynamic in self.dynamic() {
+            if let (ExpansionRule::Presence { id }, PortTemplate::Outlet(template)) =
+                (dynamic.rule(), dynamic.template())
+                && required(dynamic.source())
+            {
+                outlets.push((id.as_port_id(), template.primary));
+            }
+        }
+        outlets
+    }
+
+    #[must_use]
     pub const fn dynamic(&self) -> &[DynamicRule] {
         &self.dynamic
     }
@@ -439,6 +597,19 @@ impl PortRule {
         config: &Value,
         schema: &crate::config::ConfigSchema,
     ) -> Result<PortSet, PortExpansionError> {
+        for branch in &self.branches {
+            let matches = match (
+                value_at_exact(config, &branch.at).ok().flatten(),
+                branch.value,
+            ) {
+                (Some(val), Some(expected)) => val.as_str() == Some(expected),
+                (Some(_), None) => true,
+                (None, _) => false,
+            };
+            if matches {
+                return branch.rule.expand(config, schema);
+            }
+        }
         let additions = preflight_expansion(self, config)?;
         let inlet_count =
             total_port_count(Side::Inlet, self.fixed.inlets().len(), additions.inlets)?;
@@ -455,7 +626,7 @@ impl PortRule {
         let mut outlet_origins = fixed_origins(self.fixed.outlets(), outlet_count)?;
 
         for choice in &self.choices {
-            let flow = choice.resolve(config)?;
+            let flow = choice.resolve(config, schema)?;
             let port = match choice.side {
                 Side::Inlet => inlets
                     .iter_mut()
@@ -484,6 +655,7 @@ impl PortRule {
                         rule,
                         &flow,
                         id.into_port_id(),
+                        true,
                         &mut inlets,
                         &mut outlets,
                         &mut inlet_origins,
@@ -503,6 +675,7 @@ impl PortRule {
                             rule,
                             &flow,
                             id,
+                            false,
                             &mut inlets,
                             &mut outlets,
                             &mut inlet_origins,
@@ -516,13 +689,14 @@ impl PortRule {
                             rule_index,
                             rule.source(),
                             ExpansionElement::Key(key.to_owned()),
-                            from_key_port_id(&prefix, key),
+                            from_key_port_id(prefix.as_ref(), key),
                         )?;
                         push_expanded_port(
                             rule_index,
                             rule,
                             &flow,
                             id,
+                            false,
                             &mut inlets,
                             &mut outlets,
                             &mut inlet_origins,
@@ -583,6 +757,8 @@ pub enum ExpansionRule {
     Presence { id: AuthoredPortId },
     Count { prefix: AuthoredPortId },
     Keys { prefix: AuthoredPortId },
+    /// Each object key is an authored port name in its own right.
+    ObjectKeys,
 }
 
 impl ExpansionRule {
@@ -591,7 +767,7 @@ impl ExpansionRule {
         match self {
             Self::Presence { .. } => Expansion::Presence,
             Self::Count { .. } => Expansion::Count,
-            Self::Keys { .. } => Expansion::Keys,
+            Self::Keys { .. } | Self::ObjectKeys => Expansion::Keys,
         }
     }
 }
@@ -623,6 +799,7 @@ pub struct PortTemplateOf<D: Direction> {
     ty: TypeRule,
     arity: Arity,
     label: LabelRule,
+    primary: bool,
     extra: D::Extra,
 }
 
@@ -632,6 +809,7 @@ impl<D: Direction> Clone for PortTemplateOf<D> {
             ty: self.ty.clone(),
             arity: self.arity,
             label: self.label.clone(),
+            primary: self.primary,
             extra: self.extra.clone(),
         }
     }
@@ -648,7 +826,10 @@ impl<D: Direction> fmt::Debug for PortTemplateOf<D> {
         if matches!(D::SIDE, Side::Inlet) {
             debug.field("presence", &self.extra);
         }
-        debug.field("label", &self.label).finish()
+        debug
+            .field("primary", &self.primary)
+            .field("label", &self.label)
+            .finish()
     }
 }
 
@@ -657,6 +838,7 @@ impl<D: Direction> PartialEq for PortTemplateOf<D> {
         self.ty == other.ty
             && self.arity == other.arity
             && self.label == other.label
+            && self.primary == other.primary
             && self.extra == other.extra
     }
 }
@@ -683,7 +865,11 @@ impl InletTemplate {
             ty,
             arity,
             label,
-            extra: presence,
+            primary: false,
+            extra: InletProperties {
+                presence,
+                accepts_result: false,
+            },
         })
     }
 }
@@ -691,7 +877,7 @@ impl InletTemplate {
 impl PortTemplateOf<In> {
     #[must_use]
     pub const fn presence(&self) -> &Presence {
-        &self.extra
+        &self.extra.presence
     }
 }
 
@@ -734,11 +920,18 @@ fn validate_default(presence: &Presence, flow: &Flow) -> Result<(), DefaultValue
 
 impl OutletTemplate {
     #[must_use]
+    pub const fn with_primary(mut self) -> Self {
+        self.primary = true;
+        self
+    }
+
+    #[must_use]
     pub const fn new(ty: TypeRule, arity: Arity, label: LabelRule) -> Self {
         Self {
             ty,
             arity,
             label,
+            primary: false,
             extra: (),
         }
     }
@@ -868,7 +1061,7 @@ impl BoundaryPortRule {
         schema: &'schema ConfigSchema,
     ) -> Option<&'schema Flow> {
         match schema.get(at)?.required() {
-            Required::Omittable { absent } => Some(absent),
+            Required::Omittable { absent } => absent.as_ref(),
             Required::Mandatory | Required::Optional { .. } => None,
         }
     }
@@ -998,7 +1191,7 @@ impl fmt::Display for GeneratedPortIdError {
             Self::EmptyKey => formatter.write_str("dynamic port key must not be empty"),
             Self::InvalidKeyByte { offset, byte } => write!(
                 formatter,
-                "dynamic port key has non-canonical byte {byte:#04x} at offset {offset}"
+                "invalid byte {byte:#04x} at offset {offset} in dynamic port key"
             ),
             Self::InvalidPortId(reason) => reason.fmt(formatter),
         }
@@ -1116,11 +1309,11 @@ impl fmt::Display for PortExpansionError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::BoundaryIdentityRequired => formatter.write_str(
-                "registered boundary port expansion requires its protocol-derived physical identity",
+                "the registered boundary port needs its protocol-derived ID before it can be expanded",
             ),
             Self::BoundaryTypeMissing { source } => write!(
                 formatter,
-                "boundary port type is missing config source {source}"
+                "the boundary port type requires a config value at {source}"
             ),
             Self::BoundaryTypePathMismatch {
                 source,
@@ -1129,15 +1322,15 @@ impl fmt::Display for PortExpansionError {
                 actual,
             } => write!(
                 formatter,
-                "boundary port type path {source} segment {segment_index} expected {expected} but found {actual}"
+                "at segment {segment_index} of boundary port type path {source}, expected {expected} but found {actual}"
             ),
             Self::BoundaryTypeInvalid { source, detail } => write!(
                 formatter,
-                "boundary port type at {source} is not the canonical type-expression carrier: {detail}"
+                "invalid type expression for the boundary port at {source}: {detail}"
             ),
             Self::BoundaryTypeUnsupported { kind } => write!(
                 formatter,
-                "boundary port type rule {kind:?} has no boundary resolver"
+                "cannot resolve boundary port type rule {kind:?}"
             ),
             Self::MissingSource {
                 rule_index,
@@ -1145,7 +1338,7 @@ impl fmt::Display for PortExpansionError {
                 expansion,
             } => write!(
                 formatter,
-                "dynamic port rule {rule_index} by {} is missing config source {source}",
+                "dynamic port rule {rule_index} ({}) requires a config value at {source}",
                 expansion_text(*expansion)
             ),
             Self::PathTypeMismatch {
@@ -1168,7 +1361,7 @@ impl fmt::Display for PortExpansionError {
                 actual,
             } => write!(
                 formatter,
-                "dynamic port rule {rule_index} by {} expected {} at {source}, got {}",
+                "dynamic port rule {rule_index} ({}) expected {} at {source}, got {}",
                 expansion_text(*expansion),
                 expected.as_str(),
                 actual.as_str()
@@ -1180,7 +1373,7 @@ impl fmt::Display for PortExpansionError {
                 reason,
             } => write!(
                 formatter,
-                "dynamic port rule {rule_index} has invalid count {} at {source}: {}",
+                "dynamic port rule {rule_index} cannot use count {} at {source}: {}",
                 circular_core::spelling::ValueText(value),
                 match reason {
                     InvalidCountReason::Negative => "a count cannot be negative",
@@ -1195,7 +1388,7 @@ impl fmt::Display for PortExpansionError {
                 reason,
             } => write!(
                 formatter,
-                "dynamic port rule {rule_index} cannot name {} from {source} as {}: {reason}",
+                "dynamic port rule {rule_index}: {} from {source} cannot use port name {}: {reason}",
                 match element {
                     ExpansionElement::Presence => "the present value".to_owned(),
                     ExpansionElement::Index(index) => format!("element {index}"),
@@ -1211,7 +1404,7 @@ impl fmt::Display for PortExpansionError {
                 second,
             } => write!(
                 formatter,
-                "dynamic port expansion collides on {side} port {id}: {} and {} both name it",
+                "duplicate {side} port {id}: {} and {} both produce this name",
                 OriginText(first),
                 OriginText(second)
             ),
@@ -1229,10 +1422,10 @@ impl fmt::Display for PortExpansionError {
                 detail,
             } => write!(
                 formatter,
-                "dynamic port rule {rule_index} has invalid canonical Flow at {source}: {detail}"
+                "dynamic port rule {rule_index} at {source}: {detail}"
             ),
             Self::SizeOverflow { side } => {
-                write!(formatter, "expanded {side} port count exceeds usize")
+                write!(formatter, "expanded {side} port count is too large to fit in usize")
             }
             Self::CapacityUnavailable {
                 side,
@@ -1244,7 +1437,7 @@ impl fmt::Display for PortExpansionError {
             ),
             Self::MissingFlowChoice { side, port, source } => write!(
                 formatter,
-                "{side} port {port} requires a declared kind at config source {source}"
+                "{side} port {port} requires a kind in config at {source}"
             ),
             Self::UnknownFlowChoice {
                 side,
@@ -1253,7 +1446,7 @@ impl fmt::Display for PortExpansionError {
                 value,
             } => write!(
                 formatter,
-                "{side} port {port} has no registered kind for {} at config source {source}",
+                "{side} port {port} has no registered kind for {} at config path {source}",
                 circular_core::spelling::ValueText(value)
             ),
         }
@@ -1490,7 +1683,7 @@ enum ExpansionElements<'value> {
         count: usize,
     },
     Keys {
-        prefix: AuthoredPortId,
+        prefix: Option<AuthoredPortId>,
         object: &'value ObjectValue,
     },
 }
@@ -1581,7 +1774,7 @@ fn elements<'value>(
                 count,
             })
         }
-        ExpansionRule::Keys { prefix } => {
+        key_rule @ (ExpansionRule::Keys { .. } | ExpansionRule::ObjectKeys) => {
             let value = value.ok_or_else(|| PortExpansionError::MissingSource {
                 rule_index,
                 source: rule.source().clone(),
@@ -1597,7 +1790,10 @@ fn elements<'value>(
                 });
             };
             Ok(ExpansionElements::Keys {
-                prefix: prefix.clone(),
+                prefix: match key_rule {
+                    ExpansionRule::Keys { prefix } => Some(prefix.clone()),
+                    _ => None,
+                },
                 object,
             })
         }
@@ -1678,33 +1874,44 @@ fn push_expanded_port(
     rule: &DynamicRule,
     flow: &Flow,
     id: PortId,
+    derived: bool,
     inlets: &mut Vec<InletSpec>,
     outlets: &mut Vec<OutletSpec>,
     inlet_origins: &mut HashMap<PortId, PortOrigin>,
     outlet_origins: &mut HashMap<PortId, PortOrigin>,
 ) -> Result<(), PortExpansionError> {
     match rule.template() {
-        PortTemplate::Inlet(template) => {
-            push_expanded_port_of(rule_index, rule, template, flow, id, inlets, inlet_origins)
-        }
+        PortTemplate::Inlet(template) => push_expanded_port_of(
+            rule_index,
+            rule,
+            template,
+            flow,
+            id,
+            derived,
+            inlets,
+            inlet_origins,
+        ),
         PortTemplate::Outlet(template) => push_expanded_port_of(
             rule_index,
             rule,
             template,
             flow,
             id,
+            derived,
             outlets,
             outlet_origins,
         ),
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn push_expanded_port_of<D: Direction>(
     rule_index: usize,
     rule: &DynamicRule,
     template: &PortTemplateOf<D>,
     flow: &Flow,
     id: PortId,
+    derived: bool,
     ports: &mut Vec<PortSpec<D>>,
     origins: &mut HashMap<PortId, PortOrigin>,
 ) -> Result<(), PortExpansionError> {
@@ -1718,7 +1925,9 @@ fn push_expanded_port_of<D: Direction>(
         id,
         ty: flow.clone(),
         arity: template.arity(),
-        primary: false,
+        primary: template.primary,
+        injectable: false,
+        derived,
         label: template.label().label().clone(),
         extra: template.extra.clone(),
     });
@@ -1756,10 +1965,13 @@ fn indexed_port_id(
 }
 
 fn from_key_port_id(
-    prefix: &AuthoredPortId,
+    prefix: Option<&AuthoredPortId>,
     key: &str,
 ) -> Result<PortId, (String, GeneratedPortIdError)> {
-    let attempted = format!("{}_{}", prefix.as_port_id().as_str(), key);
+    let attempted = prefix.map_or_else(
+        || key.to_owned(),
+        |prefix| format!("{}_{}", prefix.as_port_id().as_str(), key),
+    );
     if key.is_empty() {
         return Err((attempted, GeneratedPortIdError::EmptyKey));
     }
@@ -1851,14 +2063,14 @@ mod tests {
 
     #[test]
     fn authored_and_derived_names_have_distinct_reserved_boundaries() {
-        let reference = PortId::try_new("_error").expect("reserved plan reference is canonical");
+        let reference = PortId::try_new("_timer").expect("reserved plan reference is canonical");
         assert_eq!(
-            PortId::try_authored_static("_error"),
+            PortId::try_authored_static("_timer"),
             Err(PortIdError::Reserved)
         );
         assert_eq!(
             reference,
-            PortId::try_derived("_error".to_owned()).expect("derived error port is canonical")
+            PortId::try_derived("_timer".to_owned()).expect("derived timer port is canonical")
         );
     }
 
@@ -2093,6 +2305,37 @@ mod tests {
         );
         let impossible_count = ((isize::MAX as usize / size_of::<OutletSpec>()) + 1_024) as i64;
         let requested = checked_count(impossible_count).expect("fixture is a valid usize count");
+
+        assert_eq!(
+            rule.expand(
+                &object([("count", Value::int(impossible_count))]),
+                &crate::config::ConfigSchema::empty()
+            ),
+            Err(PortExpansionError::CapacityUnavailable {
+                side: Side::Outlet,
+                storage: ExpansionStorage::Ports,
+                requested,
+            })
+        );
+    }
+
+    #[test]
+    fn huge_valid_count_reservation_precedes_unmaterialized_collision() {
+        let source = ConfigPath::root().join_key("count");
+        let rule = PortRule::new(
+            PortSet::try_new(Vec::new(), vec![outlet("item_0")]).unwrap(),
+            vec![outlet_rule(
+                source,
+                ExpansionRule::Count {
+                    prefix: authored("item"),
+                },
+                TypeRule::Fixed(number_flow()),
+            )]
+            .into_boxed_slice(),
+        );
+        let impossible_count = ((isize::MAX as usize / size_of::<OutletSpec>()) + 1_024) as i64;
+        let requested =
+            checked_count(impossible_count).expect("fixture is a valid usize count") + 1;
 
         assert_eq!(
             rule.expand(
@@ -2427,6 +2670,51 @@ mod tests {
             expanded.outlets()[0].ty(),
             &Flow::Stream(Shape::Base(BaseShape::String))
         );
+    }
+
+    #[test]
+    fn a_snippet_rule_whose_slot_the_schema_does_not_declare_fails_after_staging() {
+        let rule = PortRule::new(
+            PortSet::empty(),
+            vec![
+                outlet_rule(
+                    ConfigPath::root().join_key("first"),
+                    ExpansionRule::Presence {
+                        id: authored("staged"),
+                    },
+                    TypeRule::Fixed(Flow::Stream(Shape::Any)),
+                ),
+                outlet_rule(
+                    ConfigPath::root().join_key("second"),
+                    ExpansionRule::Presence {
+                        id: authored("dynamic"),
+                    },
+                    TypeRule::FromSnippet {
+                        at: ConfigPath::root().join_key("second"),
+                        inputs: Box::new([]),
+                        flow: FlowCtor::Stream,
+                    },
+                ),
+            ]
+            .into_boxed_slice(),
+        );
+        let config = object([
+            ("first", Value::Bool(true)),
+            ("second", Value::string("1 + 1")),
+        ]);
+
+        let error = rule
+            .expand(&config, &crate::config::ConfigSchema::empty())
+            .expect_err("an empty schema has no evaluation mode for this slot");
+
+        assert!(matches!(
+            error,
+            PortExpansionError::UnsupportedTypeRule {
+                rule_index: 1,
+                ref source,
+                kind: TypeRuleKind::FromSnippet,
+            } if source == &ConfigPath::root().join_key("second")
+        ));
     }
 
     #[test]

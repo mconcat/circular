@@ -1,8 +1,8 @@
 
 use crate::{
-    CommandResult, CorrelationId, DeclarationCommand, DeclarationDomain, Injection, LedgerDomain,
-    LedgerTransition, Lifecycle, LifecycleAccepted, LifecycleDomain, PositiveCredit,
-    PositiveFrameCount, QueryRequest, QueryResult, Subscribe,
+    CommandResult, CorrelationId, DeclarationDomain, EditRequest, Injection, LedgerDomain,
+    LedgerTransition, Lifecycle, LifecycleAccepted, PositiveCredit, PositiveFrameCount,
+    QueryRequest, QueryResult, ResizeTerminal, Subscribe, TypeKeys,
 };
 
 pub trait DeclarationPort<C> {
@@ -13,12 +13,13 @@ pub trait DeclarationPort<C> {
     fn dispatch_declaration(
         &mut self,
         correlation: &CorrelationId<C>,
-        command: DeclarationCommand<Self::Domain>,
+        edit: EditRequest<Self::Domain>,
     ) -> CommandResult<Self::Accepted, Self::Rejection>;
 }
 
 pub trait EventInjectionPort<C> {
     type Mount;
+    type Actor;
     type Payload;
     type IdempotencyKey;
     type Accepted;
@@ -29,6 +30,18 @@ pub trait EventInjectionPort<C> {
         correlation: &CorrelationId<C>,
         injection: Injection<Self::Mount, Self::Payload, Self::IdempotencyKey>,
     ) -> CommandResult<Self::Accepted, Self::Rejection>;
+
+    fn dispatch_type_keys(
+        &mut self,
+        correlation: &CorrelationId<C>,
+        keys: TypeKeys<Self::Mount, Self::Payload>,
+    ) -> Option<CommandResult<Self::Accepted, Self::Rejection>>;
+
+    fn dispatch_resize_terminal(
+        &mut self,
+        correlation: &CorrelationId<C>,
+        request: ResizeTerminal<Self::Actor>,
+    ) -> Option<CommandResult<Self::Accepted, Self::Rejection>>;
 }
 
 pub trait LedgerTransitionPort<C> {
@@ -45,13 +58,12 @@ pub trait LedgerTransitionPort<C> {
 
 /// Stable standing-run lifecycle port.
 pub trait LifecyclePort<C> {
-    type Domain: LifecycleDomain;
     type Rejection;
 
     fn dispatch_lifecycle(
         &mut self,
         correlation: &CorrelationId<C>,
-        control: Lifecycle<Self::Domain>,
+        control: Lifecycle,
     ) -> CommandResult<LifecycleAccepted, Self::Rejection>;
 }
 
@@ -68,7 +80,7 @@ pub trait QueryPort<C> {
         &mut self,
         correlation: &CorrelationId<C>,
         query: QueryRequest<Self::Name, Self::Arguments, Self::Limit, Self::Cursor, Self::Since>,
-    ) -> QueryResult<Self::Page, Self::Rejection>;
+    ) -> Option<QueryResult<Self::Page, Self::Rejection>>;
 
     fn close_query(
         &mut self,
@@ -177,12 +189,12 @@ impl<D, I, L, R, Q, S> SemanticDispatcher<D, I, L, R, Q, S> {
     pub fn dispatch_declaration<C>(
         &mut self,
         correlation: &CorrelationId<C>,
-        command: DeclarationCommand<D::Domain>,
+        edit: EditRequest<D::Domain>,
     ) -> CommandResult<D::Accepted, D::Rejection>
     where
         D: DeclarationPort<C>,
     {
-        self.declaration.dispatch_declaration(correlation, command)
+        self.declaration.dispatch_declaration(correlation, edit)
     }
 
     pub fn dispatch_injection<C>(
@@ -194,6 +206,29 @@ impl<D, I, L, R, Q, S> SemanticDispatcher<D, I, L, R, Q, S> {
         I: EventInjectionPort<C>,
     {
         self.injection.dispatch_injection(correlation, injection)
+    }
+
+    pub fn dispatch_type_keys<C>(
+        &mut self,
+        correlation: &CorrelationId<C>,
+        keys: TypeKeys<I::Mount, I::Payload>,
+    ) -> Option<CommandResult<I::Accepted, I::Rejection>>
+    where
+        I: EventInjectionPort<C>,
+    {
+        self.injection.dispatch_type_keys(correlation, keys)
+    }
+
+    pub fn dispatch_resize_terminal<C>(
+        &mut self,
+        correlation: &CorrelationId<C>,
+        request: ResizeTerminal<I::Actor>,
+    ) -> Option<CommandResult<I::Accepted, I::Rejection>>
+    where
+        I: EventInjectionPort<C>,
+    {
+        self.injection
+            .dispatch_resize_terminal(correlation, request)
     }
 
     pub fn dispatch_ledger_transition<C>(
@@ -211,7 +246,7 @@ impl<D, I, L, R, Q, S> SemanticDispatcher<D, I, L, R, Q, S> {
     pub fn dispatch_lifecycle<C>(
         &mut self,
         correlation: &CorrelationId<C>,
-        control: Lifecycle<R::Domain>,
+        control: Lifecycle,
     ) -> CommandResult<LifecycleAccepted, R::Rejection>
     where
         R: LifecyclePort<C>,
@@ -223,7 +258,7 @@ impl<D, I, L, R, Q, S> SemanticDispatcher<D, I, L, R, Q, S> {
         &mut self,
         correlation: &CorrelationId<C>,
         query: QueryRequest<Q::Name, Q::Arguments, Q::Limit, Q::Cursor, Q::Since>,
-    ) -> QueryResult<Q::Page, Q::Rejection>
+    ) -> Option<QueryResult<Q::Page, Q::Rejection>>
     where
         Q: QueryPort<C>,
     {
@@ -285,25 +320,10 @@ mod tests {
 
     impl DeclarationDomain for TestDeclarationDomain {
         type CommitId = &'static str;
-        type ScopeDeclaration = &'static str;
         type Scope = &'static str;
-        type EpochId = &'static str;
-        type ExpectedRevision = u8;
-        type ActorId = &'static str;
-        type ActorDecl = &'static str;
-        type EdgeId = &'static str;
-        type EdgeAttrs = &'static str;
-        type ScopeSeg = &'static str;
-        type ExportName = &'static str;
-        type ExportMount = &'static str;
-        type AnnotationId = &'static str;
-        type Annotation = &'static str;
-        type PresentationOwner = &'static str;
-        type Presentation = &'static str;
-        type Flags = &'static str;
+        type ExpectedRevision = &'static str;
+        type EditCommands = Vec<&'static str>;
         type AuthoringEnvironment = &'static str;
-        type TemplateName = String;
-        type TemplateCommands = Vec<circular_core::Value>;
     }
 
     #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -314,13 +334,7 @@ mod tests {
         type ApprovalDecision = &'static str;
         type ObservationControl = &'static str;
         type AgentHarness = &'static str;
-    }
-
-    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-    struct TestLifecycleDomain;
-
-    impl LifecycleDomain for TestLifecycleDomain {
-        type AuthoringRevision = &'static str;
+        type AgentTerminal = &'static str;
     }
 
     #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -362,17 +376,15 @@ mod tests {
         fn dispatch_declaration(
             &mut self,
             correlation: &CorrelationId<u64>,
-            command: DeclarationCommand<Self::Domain>,
+            edit: EditRequest<Self::Domain>,
         ) -> CommandResult<Self::Accepted, Self::Rejection> {
-            let (epoch, actor) = match command {
-                DeclarationCommand::SetFlags { epoch, actor, .. } => (epoch, actor),
-                DeclarationCommand::BeginEpoch { .. } => ("not-open", "other"),
-                command => (*command.epoch().expect("names an open epoch"), "other"),
-            };
+            let EditRequest {
+                commit_id, scope, ..
+            } = edit;
             self.0
                 .borrow_mut()
-                .push(Call::Declaration(*correlation.value(), epoch, actor));
-            if actor == "reject" {
+                .push(Call::Declaration(*correlation.value(), commit_id, scope));
+            if scope == "reject" {
                 CommandResult::Rejected("declaration-rejected")
             } else {
                 CommandResult::Accepted("candidate-applied")
@@ -382,6 +394,7 @@ mod tests {
 
     impl EventInjectionPort<u64> for InjectionMock {
         type Mount = &'static str;
+        type Actor = &'static str;
         type Payload = &'static str;
         type IdempotencyKey = &'static str;
         type Accepted = &'static str;
@@ -401,6 +414,22 @@ mod tests {
                 CommandResult::Accepted("router-accepted")
             }
         }
+
+        fn dispatch_type_keys(
+            &mut self,
+            _: &CorrelationId<u64>,
+            _: crate::TypeKeys<Self::Mount, Self::Payload>,
+        ) -> Option<CommandResult<Self::Accepted, Self::Rejection>> {
+            None
+        }
+
+        fn dispatch_resize_terminal(
+            &mut self,
+            _: &CorrelationId<u64>,
+            _: crate::ResizeTerminal<Self::Actor>,
+        ) -> Option<CommandResult<Self::Accepted, Self::Rejection>> {
+            None
+        }
     }
 
     impl LedgerTransitionPort<u64> for LedgerMock {
@@ -417,6 +446,10 @@ mod tests {
                 LedgerTransition::ApprovalDecide { item, .. } => item,
                 LedgerTransition::SetObservationControl { control } => control,
                 LedgerTransition::SetAgentHarness { harness } => harness,
+                LedgerTransition::SetAgentTerminal { terminal } => terminal,
+                LedgerTransition::CreatePipeline => "create-pipeline",
+                LedgerTransition::RenamePipeline { .. } => "rename-pipeline",
+                LedgerTransition::RetirePipeline => "retire-pipeline",
             };
             self.0
                 .borrow_mut()
@@ -430,16 +463,15 @@ mod tests {
     }
 
     impl LifecyclePort<u64> for LifecycleMock {
-        type Domain = TestLifecycleDomain;
         type Rejection = &'static str;
 
         fn dispatch_lifecycle(
             &mut self,
             correlation: &CorrelationId<u64>,
-            control: Lifecycle<Self::Domain>,
+            control: Lifecycle,
         ) -> CommandResult<LifecycleAccepted, Self::Rejection> {
             let operation = match control {
-                Lifecycle::Resume { .. } => "start",
+                Lifecycle::Resume => "start",
                 Lifecycle::Pause { .. } => "stop",
             };
             self.0
@@ -472,15 +504,15 @@ mod tests {
                 Self::Cursor,
                 Self::Since,
             >,
-        ) -> QueryResult<Self::Page, Self::Rejection> {
+        ) -> Option<QueryResult<Self::Page, Self::Rejection>> {
             self.0
                 .borrow_mut()
                 .push(Call::Query(*correlation.value(), query.name()));
-            if query.name() == &"reject" {
+            Some(if query.name() == &"reject" {
                 QueryResult::Rejected("query-rejected")
             } else {
                 QueryResult::Accepted("page")
-            }
+            })
         }
 
         fn close_query(
@@ -585,10 +617,12 @@ mod tests {
         assert_eq!(
             dispatcher.dispatch_declaration(
                 &CorrelationId::from_value(1),
-                DeclarationCommand::SetFlags {
-                    epoch: "epoch-a",
-                    actor: "actor-a",
-                    flags: "enabled",
+                EditRequest {
+                    commit_id: "commit-a",
+                    scope: "scope-a",
+                    expected_revision: None,
+                    expected_environment: "environment",
+                    commands: vec!["enabled"],
                 },
             ),
             CommandResult::Accepted("candidate-applied")
@@ -615,7 +649,7 @@ mod tests {
                 &CorrelationId::from_value(4),
                 QueryRequest::new("records", "all", PageStep::First { limit: 5 }, None),
             ),
-            QueryResult::Accepted("page")
+            Some(QueryResult::Accepted("page"))
         );
         assert_eq!(
             dispatcher.dispatch_query_close(&CorrelationId::from_value(4)),
@@ -640,7 +674,7 @@ mod tests {
         assert_eq!(
             &*transcript.borrow(),
             &[
-                Call::Declaration(1, "epoch-a", "actor-a"),
+                Call::Declaration(1, "commit-a", "scope-a"),
                 Call::Injection(2, "mount-a"),
                 Call::Ledger(3, "approval-a"),
                 Call::Query(4, "records"),
@@ -660,10 +694,12 @@ mod tests {
         assert_eq!(
             dispatcher.dispatch_declaration(
                 &CorrelationId::from_value(10),
-                DeclarationCommand::SetFlags {
-                    epoch: "epoch-reject",
-                    actor: "reject",
-                    flags: "unchanged",
+                EditRequest {
+                    commit_id: "commit-reject",
+                    scope: "reject",
+                    expected_revision: Some("revision"),
+                    expected_environment: "environment",
+                    commands: vec!["unchanged"],
                 },
             ),
             CommandResult::Rejected("declaration-rejected")
@@ -690,7 +726,7 @@ mod tests {
                 &CorrelationId::from_value(13),
                 QueryRequest::new("reject", "all", PageStep::First { limit: 1 }, None),
             ),
-            QueryResult::Rejected("query-rejected")
+            Some(QueryResult::Rejected("query-rejected"))
         );
         assert_eq!(
             dispatcher.dispatch_query_close(&CorrelationId::from_value(13)),
@@ -715,7 +751,7 @@ mod tests {
         assert_eq!(
             &*transcript.borrow(),
             &[
-                Call::Declaration(10, "epoch-reject", "reject"),
+                Call::Declaration(10, "commit-reject", "reject"),
                 Call::Injection(11, "reject"),
                 Call::Ledger(12, "reject"),
                 Call::Query(13, "reject"),

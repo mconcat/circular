@@ -24,17 +24,14 @@ impl std::fmt::Display for PayloadRejection {
             Self::MissingKey(key) => write!(formatter, "`{key}` is missing"),
             Self::UnknownKey(key) => write!(formatter, "`{key}` is not a published key"),
             Self::WrongCarrier { key } => write!(formatter, "`{key}` has the wrong value kind"),
-            Self::UnknownArm { tag } => write!(formatter, "tag {tag} is not an assigned arm"),
-            Self::ArmNotAdmitted => formatter.write_str("this arm is not admitted here"),
+            Self::UnknownArm { tag } => write!(formatter, "tag {tag} has no assigned variant"),
+            Self::ArmNotAdmitted => formatter.write_str("this variant is not allowed here"),
             Self::NotCanonical { key } => write!(formatter, "`{key}` is not in canonical form"),
             Self::KeyDisagreesWithDeclaration => {
-                formatter.write_str("the key disagrees with its declaration")
+                formatter.write_str("the key does not match its declaration")
             }
             Self::BeyondWidth { key } => {
-                write!(
-                    formatter,
-                    "`{key}` is wider than the 64-bit integer carrier"
-                )
+                write!(formatter, "`{key}` does not fit in a 64-bit integer")
             }
             Self::ReservedLocalSpelling => formatter
                 .write_str("the actor name uses the spelling reserved for synthesized boundaries"),
@@ -110,7 +107,7 @@ impl std::fmt::Display for WireError {
             (WireErrorKind::MissingField, Some(key)) => write!(formatter, "has no {key:?}"),
             (WireErrorKind::MissingField, None) => formatter.write_str("has a missing field"),
             (WireErrorKind::UnknownField(field), _) => {
-                write!(formatter, "carries unknown field {field:?}")
+                write!(formatter, "contains an unknown field {field:?}")
             }
         }
     }

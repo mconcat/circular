@@ -10,7 +10,8 @@ export function actorKey(actor) {
   return id;
 }
 export const journalRows = 100;
-export const domId = value => 'a' + Array.from(new TextEncoder().encode(value), b => b.toString(16).padStart(2,'0')).join('');
+export const hex = bytes => Array.from(bytes, byte => byte.toString(16).padStart(2, '0')).join('');
+export const domId = value => 'a' + hex(new TextEncoder().encode(value));
 export const fault = (code, message = String(code?.code ?? code)) => Object.assign(new Error(message), { code });
 export function queryPage(answer, complete = true) {
   if (answer?.kind?.verb !== 'QueryResult') throw fault('QUERY_RESULT_REQUIRED');
@@ -23,14 +24,14 @@ export function queryPage(answer, complete = true) {
   return page;
 }
 const lensField = lens => lens === undefined ? {} : {lens:BigInt(lens.correlation)};
-export async function readFirstPage(session, name, args = null, limit, since, lens) {
+export async function readFirstPage(session, name, args = null, limit, since, lens, waitMs) {
   const stream = session.hold(name);
   try {
     await stream.send('Query', 'Query', {name, args,
       ...(since === undefined ? {} : {since}),
       ...lensField(lens),
       ...(limit === undefined ? {} : {page:{limit:BigInt(limit)}})});
-    const page = queryPage(await stream.next(), false);
+    const page = queryPage(await stream.next(waitMs), false);
     if (Array.isArray(page.terminal) && page.terminal[0] === 3n) throw Object.assign(fault(inSpace('Query', page.terminal[1])), { page });
     return page;
   } finally { stream.release(); }
@@ -57,12 +58,13 @@ export async function readCompleteAnswer(session, name, args = null, limit, lens
 }
 
 export function latestWindow(cut, rows = journalRows, perActor = 0) {
-  if (!Array.isArray(cut) || cut.length === 0 || !(rows > 0)) return null;
-  const depth = BigInt(Math.max(perActor, Math.ceil(rows / cut.length)));
+  const components = cut?.components;
+  if (!Array.isArray(components) || components.length === 0 || !(rows > 0)) return null;
+  const depth = BigInt(Math.max(perActor, Math.ceil(rows / components.length)));
   return {
     depth,
-    limit: Number(depth) * cut.length,
-    since: cut.map(component => ({ actor: component.actor,
-      index: component.index > depth ? component.index - depth : 0n })),
+    limit: Number(depth) * components.length,
+    since: { ...cut, components: components.map(component => ({ actor: component.actor,
+      index: component.index > depth ? component.index - depth : 0n })) },
   };
 }

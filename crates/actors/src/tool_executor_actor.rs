@@ -1,23 +1,26 @@
 
-use crate::actor_support::error_payload;
+use crate::agent_tool_wire::{tool_failure_payload, tool_result_payload};
 use crate::config::ConfigRejection;
-use crate::{ActorType, ERROR_PORT_NAME, ProductPayload, ProductValue};
+use crate::{ActorType, ProductPayload, ProductValue};
 #[cfg(test)]
 use circular_core::Tick;
-use circular_core::{ObjectValue, PortId};
+use circular_core::{Fields, PortId};
 #[cfg(test)]
 use circular_runtime::OutcomePayload;
 use circular_runtime::{
-    ActorContext, ActorEffects, ActorInput, ActorTypes, AgentToolCall, AgentToolResult,
-    ConcreteExternalEffectTag, EditableActor, Effect, EffectOutcome, EmittingActor,
-    EmittingActorFactory, FileReadSpec, FileWriteMode, FileWriteSpec, FilesystemAuthorityBearer,
-    FoldedConfig, NormalizedPath, ProcessAuthorityBearer, ProcessSpec, ProcessingCause,
-    ProgramName, ToolName,
+    ActorContext, ActorEffect, ActorEffects, ActorInput, ActorTypes, AgentToolCall,
+    AgentToolResult, ConcreteExternalEffectTag, DeadLetterReason, EditableActor, Effect,
+    EffectOutcome, EmittingActor, EmittingActorFactory, EnvelopeResult, FileReadSpec,
+    FileWriteMode, FileWriteSpec, FilesystemAuthorityBearer, FoldedConfig, NormalizedPath,
+    ProcessAuthorityBearer, ProcessSpec, ProcessingCause, ProgramName, ToolName,
+    classify_effect_failure,
 };
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::error::Error;
 use std::fmt;
 use std::marker::PhantomData;
+
+pub(crate) const EXCLUSIVE_FIELD: &str = "exclusive";
 
 fn port(name: &str) -> PortId {
     PortId::try_new(name).expect("registered tool executor port names are canonical")
@@ -52,6 +55,7 @@ impl ToolEffectTemplate {
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct ToolExecutorConfig {
     tools: BTreeMap<ToolName, ToolEffectTemplate>,
+    exclusive: bool,
 }
 
 impl ToolExecutorConfig {
@@ -59,6 +63,7 @@ impl ToolExecutorConfig {
     pub const fn new() -> Self {
         Self {
             tools: BTreeMap::new(),
+            exclusive: false,
         }
     }
 
@@ -76,24 +81,22 @@ impl ToolExecutorConfig {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub enum ToolExecutorState {
-    Idle,
-    Pending {
-        call: AgentToolCall,
-        effect: ConcreteExternalEffectTag,
-    },
+struct Call {
+    call: AgentToolCall,
+    effect: ConcreteExternalEffectTag,
 }
 
 pub struct ToolExecutorActor<V, I> {
     config: ToolExecutorConfig,
-    state: ToolExecutorState,
-    marker: PhantomData<fn() -> (V, I)>,
+    issuing: VecDeque<Call>,
+    pending: BTreeMap<I, Call>,
+    marker: PhantomData<fn() -> V>,
 }
 
 impl<V, I> ToolExecutorActor<V, I> {
     #[must_use]
-    pub const fn state(&self) -> &ToolExecutorState {
-        &self.state
+    pub fn issuing_tool(&self) -> Option<&ToolName> {
+        self.issuing.front().map(|issuing| issuing.call.tool())
     }
 }
 
@@ -120,73 +123,80 @@ where
         context: &ActorContext<'_, T::Stream, T::Grants>,
     ) -> ActorEffects<ProductPayload> {
         let Some(call) = crate::agent_tool_wire::decode_tool_call(input.payload::<T>()) else {
-            return ActorEffects::reject(
-                error_payload("invalid tool call"),
-                ProcessingCause::InputOutOfDomain,
-            );
+            return match crate::agent_tool_wire::decode_tool_call_id(input.payload::<T>()) {
+                Some(call) => reply(
+                    tool_failure_payload(&call, None),
+                    ProcessingCause::InputOutOfDomain,
+                ),
+                None => ActorEffects::reject(
+                    input.payload::<T>().clone(),
+                    ProcessingCause::InputOutOfDomain,
+                ),
+            };
         };
         let Some(template) = self.config.tools.get(call.tool()) else {
-            return ActorEffects::reject(
-                error_payload("tool is not allowlisted"),
+            return reply(
+                tool_failure_payload(call.id(), None),
                 ProcessingCause::DomainRejected,
             );
         };
-        if !matches!(self.state, ToolExecutorState::Idle) {
-            return ActorEffects::reject(
-                error_payload("tool call already active"),
-                ProcessingCause::DomainRejected,
-            );
-        }
         let external = match template {
-            ToolEffectTemplate::FileRead { path } => {
-                let Some(grant) = context.grants().fs_read_authority() else {
-                    return ActorEffects::emit(
-                        port(ERROR_PORT_NAME),
-                        error_payload("FsRead denied"),
-                    );
-                };
-                Effect::file_read(grant, None, FileReadSpec::new(path.clone(), None))
-            }
+            ToolEffectTemplate::FileRead { path } => context
+                .grants()
+                .fs_read_authority(path)
+                .map(|grant| Effect::file_read(grant, None, FileReadSpec::new(path.clone(), None))),
             ToolEffectTemplate::FileWrite { path, mode } => {
-                let Some(grant) = context.grants().fs_write_authority() else {
-                    return ActorEffects::emit(
-                        port(ERROR_PORT_NAME),
-                        error_payload("FsWrite denied"),
-                    );
-                };
-                Effect::file_write(
-                    grant,
-                    None,
-                    FileWriteSpec::new(path.clone(), call.arguments().as_bytes().to_vec(), *mode),
-                )
+                context.grants().fs_write_authority(path).map(|grant| {
+                    Effect::file_write(
+                        grant,
+                        None,
+                        FileWriteSpec::new(
+                            path.clone(),
+                            call.arguments().as_bytes().to_vec(),
+                            *mode,
+                        ),
+                    )
+                })
             }
-            ToolEffectTemplate::Spawn { program, arguments } => {
-                let Some(grant) = context.grants().process_spawn_authority() else {
-                    return ActorEffects::emit(
-                        port(ERROR_PORT_NAME),
-                        error_payload("ProcessSpawn denied"),
-                    );
-                };
-                Effect::spawn(
-                    grant,
-                    None,
-                    ProcessSpec::new(
-                        program.clone(),
-                        arguments.iter().map(AsRef::as_ref),
-                        call.arguments().as_bytes().to_vec(),
-                    ),
-                )
+            ToolEffectTemplate::Spawn { program, arguments } => context
+                .grants()
+                .process_spawn_authority(program)
+                .map(|grant| {
+                    Effect::spawn(
+                        grant,
+                        None,
+                        ProcessSpec::new(
+                            program.clone(),
+                            arguments.iter().map(AsRef::as_ref),
+                            call.arguments().as_bytes().to_vec(),
+                        ),
+                    )
+                }),
+        };
+        let external = match external {
+            Ok(external) => external,
+            Err(failure) => {
+                return reply(
+                    tool_failure_payload(call.id(), Some(template.effect())),
+                    classify_effect_failure(failure),
+                );
             }
         };
-        self.state = ToolExecutorState::Pending {
+        self.issuing.push_back(Call {
             call,
             effect: template.effect(),
-        };
+        });
         ActorEffects::external(external)
     }
 
+    fn on_issued(&mut self, effect: &T::EffectId) {
+        if let Some(call) = self.issuing.pop_front() {
+            self.pending.insert(effect.clone(), call);
+        }
+    }
+
     fn accepts(&self, _inlet: &PortId) -> bool {
-        matches!(self.state, ToolExecutorState::Idle)
+        !self.config.exclusive || self.pending.is_empty()
     }
 
     fn on_outcome(
@@ -194,31 +204,44 @@ where
         outcome: &EffectOutcome<T::EffectId>,
         _context: &ActorContext<'_, T::Stream, T::Grants>,
     ) -> ActorEffects<ProductPayload> {
-        let ToolExecutorState::Pending { call, effect } = &self.state else {
-            return ActorEffects::emit(port(ERROR_PORT_NAME), error_payload("outcome while idle"));
+        let Some(Call { call, effect }) = self.pending.remove(outcome.correlation()) else {
+            return ActorEffects::reject(
+                crate::actor_support::outcome_subject(),
+                ProcessingCause::OutcomeUnclaimed,
+            );
         };
         let result =
-            match AgentToolResult::from_outcome(call.id().clone(), *effect, outcome.result()) {
+            match AgentToolResult::from_outcome(call.id().clone(), effect, outcome.result()) {
                 Ok(result) => result,
                 Err(_) => {
-                    self.state = ToolExecutorState::Idle;
-                    return ActorEffects::reject(
-                        error_payload("mismatched outcome"),
-                        ProcessingCause::DomainRejected,
-                    );
+                    let payload = tool_failure_payload(call.id(), Some(effect));
+                    return reply(payload, ProcessingCause::InputOutOfDomain);
                 }
             };
-        self.state = ToolExecutorState::Idle;
-        ActorEffects::emit(
+        let envelope = match result.result() {
+            Ok(_) => EnvelopeResult::Ok,
+            Err(failure) => EnvelopeResult::Err {
+                reason: DeadLetterReason::Processing(classify_effect_failure(failure.clone())),
+                failure_point: None,
+            },
+        };
+        ActorEffects::singleton(ActorEffect::emit_result(
             port("result"),
-            crate::agent_tool_wire::tool_result_payload(&result),
-        )
+            tool_result_payload(&result),
+            envelope,
+        ))
     }
+}
+
+fn reply(payload: ProductPayload, cause: ProcessingCause) -> ActorEffects<ProductPayload> {
+    crate::actor_support::answer_err("result", payload, cause)
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum ToolExecutorFactoryError {
-    InvalidConfig,
+    InvalidConfig {
+        slot: Option<&'static str>,
+    },
     Config(ConfigRejection),
     DuplicateTool,
     InvalidTool,
@@ -229,16 +252,15 @@ impl fmt::Display for ToolExecutorFactoryError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Config(rejection) => rejection.fmt(formatter),
-            Self::InvalidConfig => formatter.write_str(
-                "tool_executor config is not a tool_executor config, or its tools are not an object",
-            ),
+            Self::InvalidConfig { slot: None } => formatter
+                .write_str("config belongs to a different actor type (expected tool_executor)"),
+            Self::InvalidConfig { slot: Some(slot) } => {
+                write!(formatter, "tool_executor config.{slot} is invalid")
+            }
             Self::DuplicateTool => formatter.write_str("tool_executor declares a tool twice"),
-            Self::InvalidTool => {
-                formatter.write_str("tool_executor tool is outside the registered tool schema")
-            }
-            Self::InvalidTemplate => {
-                formatter.write_str("tool_executor tool template is not a valid template")
-            }
+            Self::InvalidTool => formatter
+                .write_str("a tool in tool_executor does not match the registered tool schema"),
+            Self::InvalidTemplate => formatter.write_str("invalid tool template in tool_executor"),
         }
     }
 }
@@ -272,7 +294,8 @@ where
     ) -> Result<Self::Instance, Self::Error> {
         Ok(ToolExecutorActor {
             config: declared_tools(config)?,
-            state: ToolExecutorState::Idle,
+            issuing: VecDeque::new(),
+            pending: BTreeMap::new(),
             marker: PhantomData,
         })
     }
@@ -281,48 +304,54 @@ where
 fn declared_tools(config: &FoldedConfig) -> Result<ToolExecutorConfig, ToolExecutorFactoryError> {
     let value = config
         .for_type(ActorType::ToolExecutor)
-        .map_err(|_| ToolExecutorFactoryError::InvalidConfig)?;
+        .map_err(|_| ToolExecutorFactoryError::InvalidConfig { slot: None })?;
     let schema = crate::registration(ActorType::ToolExecutor).spec().config();
     let mut fields = schema.open(value)?;
-    let tools = schema
-        .raw(&mut fields, "tools")?
-        .as_object()
-        .ok_or(ToolExecutorFactoryError::InvalidConfig)?;
+    let tools = schema.raw(&mut fields, "tools")?.as_object().ok_or(
+        ToolExecutorFactoryError::InvalidConfig {
+            slot: Some("tools"),
+        },
+    )?;
     let mut parsed = ToolExecutorConfig::new();
+    parsed.exclusive = schema.raw(&mut fields, EXCLUSIVE_FIELD)?.as_bool().ok_or(
+        ToolExecutorFactoryError::InvalidConfig {
+            slot: Some(EXCLUSIVE_FIELD),
+        },
+    )?;
     for (name, value) in tools.iter() {
         let tool = ToolName::try_from_normalized(name.to_owned())
             .map_err(|_| ToolExecutorFactoryError::InvalidTool)?;
-        let value = value
-            .as_object()
-            .ok_or(ToolExecutorFactoryError::InvalidTemplate)?;
-        let effect = value
-            .get("effect")
+        let mut template_fields =
+            Fields::open(value).map_err(|_| ToolExecutorFactoryError::InvalidTemplate)?;
+        let _ = template_fields.take(crate::approval_config::APPROVAL_FIELD);
+        let effect = template_fields
+            .take("effect")
             .and_then(ProductValue::as_str)
             .ok_or(ToolExecutorFactoryError::InvalidTemplate)?;
         let template = match effect {
             "file_read" => ToolEffectTemplate::FileRead {
-                path: template_path(value)?,
+                path: template_path(&mut template_fields)?,
             },
             "file_write" => {
-                let mode = match value.get("mode").and_then(ProductValue::as_str) {
+                let mode = match template_fields.take("mode").and_then(ProductValue::as_str) {
                     Some("create") => FileWriteMode::Create,
                     Some("replace") => FileWriteMode::Replace,
                     _ => return Err(ToolExecutorFactoryError::InvalidTemplate),
                 };
                 ToolEffectTemplate::FileWrite {
-                    path: template_path(value)?,
+                    path: template_path(&mut template_fields)?,
                     mode,
                 }
             }
             "spawn" => ToolEffectTemplate::Spawn {
                 program: ProgramName::from_normalized(
-                    value
-                        .get("program")
+                    template_fields
+                        .take("program")
                         .and_then(ProductValue::as_str)
                         .ok_or(ToolExecutorFactoryError::InvalidTemplate)?,
                 ),
-                arguments: value
-                    .get("arguments")
+                arguments: template_fields
+                    .take("arguments")
                     .and_then(ProductValue::as_array)
                     .ok_or(ToolExecutorFactoryError::InvalidTemplate)?
                     .iter()
@@ -337,6 +366,9 @@ fn declared_tools(config: &FoldedConfig) -> Result<ToolExecutorConfig, ToolExecu
             },
             _ => return Err(ToolExecutorFactoryError::InvalidTemplate),
         };
+        if template_fields.unknown().is_some() {
+            return Err(ToolExecutorFactoryError::InvalidTemplate);
+        }
         parsed.insert(tool, template)?;
     }
     Ok(parsed)
@@ -349,9 +381,9 @@ pub(crate) fn judge(
     declared_tools(config).map(drop)
 }
 
-fn template_path(value: &ObjectValue) -> Result<NormalizedPath, ToolExecutorFactoryError> {
-    value
-        .get("path")
+fn template_path(fields: &mut Fields<'_>) -> Result<NormalizedPath, ToolExecutorFactoryError> {
+    fields
+        .take("path")
         .and_then(ProductValue::as_str)
         .ok_or(ToolExecutorFactoryError::InvalidTemplate)
         .and_then(|path| {
@@ -380,20 +412,38 @@ mod tests {
         read: Granted<FsRead>,
         write: Granted<FsWrite>,
         process: Granted<ProcessSpawn>,
+        paths: PathScopes,
     }
     impl FilesystemAuthorityBearer for TestGrants {
-        fn fs_read_authority(&self) -> Option<Granted<FsRead>> {
-            Some(self.read)
+        fn fs_read_authority(
+            &self,
+            path: &circular_runtime::NormalizedPath,
+        ) -> Result<Granted<FsRead>, circular_runtime::EffectFailure> {
+            self.paths.allows(path).then_some(self.read).ok_or(
+                circular_runtime::EffectFailure::ParameterDenied {
+                    capability: circular_runtime::Capability::FsRead,
+                },
+            )
         }
 
-        fn fs_write_authority(&self) -> Option<Granted<FsWrite>> {
-            Some(self.write)
+        fn fs_write_authority(
+            &self,
+            path: &circular_runtime::NormalizedPath,
+        ) -> Result<Granted<FsWrite>, circular_runtime::EffectFailure> {
+            self.paths.allows(path).then_some(self.write).ok_or(
+                circular_runtime::EffectFailure::ParameterDenied {
+                    capability: circular_runtime::Capability::FsWrite,
+                },
+            )
         }
     }
 
     impl ProcessAuthorityBearer for TestGrants {
-        fn process_spawn_authority(&self) -> Option<Granted<ProcessSpawn>> {
-            Some(self.process)
+        fn process_spawn_authority(
+            &self,
+            _program: &ProgramName,
+        ) -> Result<Granted<ProcessSpawn>, circular_runtime::EffectFailure> {
+            Ok(self.process)
         }
     }
 
@@ -405,7 +455,8 @@ mod tests {
         let write = FsWriteGrant::fs_write(paths.clone());
         let process = WorkspaceProcessGrant::workspace_process(
             ProcessTargets::default(),
-            paths,
+            paths.clone(),
+            Vec::new(),
             ResourceCeilings::new(
                 Ceiling::<CpuTime>::Unlimited,
                 Ceiling::<MemoryBytes>::Unlimited,
@@ -417,6 +468,7 @@ mod tests {
             read: issuer.issue(&read),
             write: issuer.issue(&write),
             process: issuer.issue(&process),
+            paths,
         }
     }
 
@@ -427,6 +479,122 @@ mod tests {
         grants: &'a TestGrants,
     ) -> ActorContext<'a, TestRun, TestGrants> {
         ActorContext::new(actor, incarnation, config, grants)
+    }
+
+    #[test]
+    fn tool_executor_template_keys_and_approval_are_judged_at_commit_admission() {
+        let object = |fields: Vec<(&str, ProductValue)>| {
+            ProductValue::object(fields).expect("unique fixture fields")
+        };
+        let invalid_template = Ok(Err(crate::FailureDetail::new(
+            "tool_executor.invalid_template",
+            Some("tools"),
+        )));
+        let invalid_approval = Err(crate::RegisteredCreateAdmissionError::Config(
+            crate::CreateInputAdmissionError::OutsideSpace {
+                path: crate::ConfigPath::root()
+                    .join_key("tools")
+                    .join_key("tool")
+                    .join_key("approval"),
+                space: Some(
+                    crate::ConfigSpace::try_new(
+                        crate::Shape::Base(crate::BaseShape::String),
+                        crate::ConfigConstraint::ClosedTags(
+                            crate::ClosedTags::try_from_members(["none", "required"]).unwrap(),
+                        ),
+                    )
+                    .unwrap(),
+                ),
+            },
+        ));
+        let mut actual = Vec::new();
+        let mut expected = Vec::new();
+        for (effect, fields, extra) in [
+            (
+                "file_read",
+                vec![("path", ProductValue::string("/tool-fixture/note"))],
+                ("mode", ProductValue::string("create")),
+            ),
+            (
+                "file_write",
+                vec![
+                    ("path", ProductValue::string("/tool-fixture/note")),
+                    ("mode", ProductValue::string("create")),
+                ],
+                ("program", ProductValue::string("/tool-fixture/program")),
+            ),
+            (
+                "spawn",
+                vec![
+                    ("program", ProductValue::string("/tool-fixture/program")),
+                    ("arguments", ProductValue::Array(Vec::new())),
+                ],
+                ("cwd", ProductValue::string("/tmp")),
+            ),
+        ] {
+            for (case, added, expected_result) in [
+                ("omitted approval", None, Ok(Ok(()))),
+                (
+                    "approval none",
+                    Some(("approval", ProductValue::string("none"))),
+                    Ok(Ok(())),
+                ),
+                (
+                    "approval required",
+                    Some(("approval", ProductValue::string("required"))),
+                    Ok(Ok(())),
+                ),
+                ("unknown key", Some(extra), invalid_template.clone()),
+                (
+                    "approval maybe",
+                    Some(("approval", ProductValue::string("maybe"))),
+                    invalid_approval.clone(),
+                ),
+                (
+                    "approval null",
+                    Some(("approval", ProductValue::Null)),
+                    invalid_approval.clone(),
+                ),
+            ] {
+                let mut template = fields.clone();
+                template.push(("effect", ProductValue::string(effect)));
+                template.extend(added);
+                let filesystem = object(vec![
+                    ("approval", ProductValue::string("none")),
+                    (
+                        "roots",
+                        ProductValue::array([ProductValue::string("/tool-fixture")]),
+                    ),
+                ]);
+                let config = object(vec![
+                    ("tools", object(vec![("tool", object(template))])),
+                    (
+                        "capabilities",
+                        object(vec![
+                            ("FsRead", filesystem.clone()),
+                            ("FsWrite", filesystem),
+                            (
+                                "ProcessSpawn",
+                                object(vec![("approval", ProductValue::string("none"))]),
+                            ),
+                        ]),
+                    ),
+                ]);
+                let result = crate::admit_registered_create(ActorType::ToolExecutor, &config).map(
+                    |admitted| {
+                        crate::judge_activation_config(
+                            ActorType::ToolExecutor,
+                            admitted.folded_config(),
+                            &crate::ResolvedInletShapes::default(),
+                        )
+                        .map_err(|error| error.detail())
+                    },
+                );
+                actual.push((effect, case, result));
+                expected.push((effect, case, expected_result));
+            }
+        }
+        assert_eq!(actual, expected);
     }
 
     #[test]
@@ -446,7 +614,8 @@ mod tests {
             .expect("unique tool");
         let mut actor = ToolExecutorActor::<u16, u64> {
             config: tools,
-            state: ToolExecutorState::Idle,
+            issuing: VecDeque::new(),
+            pending: BTreeMap::new(),
             marker: PhantomData,
         };
         let named = NamedActorId::new(ScopeId::root(), PlanName::from_normalized("tools"));
@@ -470,29 +639,16 @@ mod tests {
             <ToolExecutorActor<u16, u64> as EmittingActor<TestTypes, ProductPayload>>::on_event(
                 &mut actor, &input, &context,
             );
-        let [ActorEffect::External(effect)] = submitted.as_slice() else {
-            panic!("one tool effect must be submitted");
-        };
-        let paths = PathScopes::new([PathScope::new(root)]);
-        let mut interpreter = circular_runtime::LiveInterpreter::new(
-            &FsReadGrant::fs_read(paths.clone()),
-            &FsWriteGrant::fs_write(paths),
-        );
-        interpreter.submit(1, effect).expect("first effect");
-        let outcome = interpreter.next_outcome().expect("denied effect settles");
-        assert_eq!(
-            outcome.result(),
-            &Err(circular_runtime::EffectFailure::ParameterDenied {
-                capability: circular_runtime::Capability::FsWrite,
-            })
-        );
-        assert_eq!(interpreter.external_contacts(), 0);
-        let completed =
-            <ToolExecutorActor<u16, u64> as EmittingActor<TestTypes, ProductPayload>>::on_outcome(
-                &mut actor, &outcome, &context,
-            );
-        let [ActorEffect::Emit { port, payload, .. }] = completed.as_slice() else {
-            panic!("the denied tool call must emit one result");
+        let [
+            ActorEffect::Emit {
+                port,
+                payload,
+                result: envelope,
+                ..
+            },
+        ] = submitted.as_slice()
+        else {
+            panic!("the denied tool call must emit one result before approval");
         };
         assert_eq!(port.as_str(), "result");
         let result = payload.value().as_object().expect("tool result object");
@@ -500,13 +656,18 @@ mod tests {
             result.get("call"),
             Some(&ProductValue::Bytes(b"rollback".to_vec()))
         );
-        assert_eq!(result.get("ok"), Some(&ProductValue::Bool(false)));
         assert_eq!(
-            result.get("value").and_then(ProductValue::as_str),
-            Some("parameter_denied")
+            envelope,
+            &EnvelopeResult::Err {
+                reason: DeadLetterReason::Processing(ProcessingCause::EffectFailed(
+                    circular_runtime::EffectFailure::ParameterDenied {
+                        capability: circular_runtime::Capability::FsWrite
+                    }
+                )),
+                failure_point: None,
+            }
         );
-        assert_eq!(result.get("detail"), Some(&ProductValue::UInt(5)));
-        let decoded = crate::agent_tool_wire::decode_tool_result(payload)
+        let decoded = crate::agent_tool_wire::decode_tool_result(payload, envelope)
             .expect("the agent can read the failed tool result");
         assert_eq!(
             decoded.result(),
@@ -518,9 +679,7 @@ mod tests {
 
     #[test]
     fn diverged_tool_result_preserves_both_replay_failures() {
-        use circular_runtime::{
-            Divergence, EffectFailure, EffectTerm, RecordedOutcome, VirtualizedInterpreter,
-        };
+        use circular_runtime::{Divergence, EffectFailure};
 
         let root = NormalizedPath::new("/tool-fixture").expect("absolute root");
         let grants = grants(&root);
@@ -534,7 +693,8 @@ mod tests {
             .expect("unique tool");
         let mut actor = ToolExecutorActor::<u16, u64> {
             config: tools,
-            state: ToolExecutorState::Idle,
+            issuing: VecDeque::new(),
+            pending: BTreeMap::new(),
             marker: PhantomData,
         };
         let named = NamedActorId::new(ScopeId::root(), PlanName::from_normalized("tools"));
@@ -555,47 +715,44 @@ mod tests {
         );
         let input = ActorInput::new(port("call"), tool_call_payload(&call));
 
-        for (records, divergence, detail) in [
-            (vec![], Divergence::MissingRecord, 1),
-            (
-                vec![RecordedOutcome::new(
-                    EffectTerm::FileWrite {
-                        ticket: None,
-                        spec: FileWriteSpec::new(root.clone(), vec![], FileWriteMode::Replace),
-                    },
-                    EffectOutcome::new(1, Ok(OutcomePayload::WrittenLength(0))),
-                )],
-                Divergence::EffectMismatch,
-                2,
-            ),
-        ] {
+        for divergence in [Divergence::MissingRecord, Divergence::EffectMismatch] {
             let submitted = <ToolExecutorActor<u16, u64> as EmittingActor<
                 TestTypes,
                 ProductPayload,
             >>::on_event(&mut actor, &input, &context);
-            let [ActorEffect::External(effect)] = submitted.as_slice() else {
+            let [ActorEffect::External(_)] = submitted.as_slice() else {
                 panic!("one tool effect must be submitted");
             };
-            let mut replay = VirtualizedInterpreter::try_new(records).expect("unique records");
-            replay.submit(1, effect).expect("first effect");
-            let outcome = replay.next_outcome().expect("replay failure settles");
-            assert_eq!(outcome.result(), &Err(EffectFailure::Diverged(divergence)));
+            <ToolExecutorActor<u16, u64> as EmittingActor<TestTypes, ProductPayload>>::on_issued(
+                &mut actor, &1,
+            );
+            let outcome = EffectOutcome::new(1, Err(EffectFailure::Diverged(divergence)));
             let completed = <ToolExecutorActor<u16, u64> as EmittingActor<
                 TestTypes,
                 ProductPayload,
             >>::on_outcome(&mut actor, &outcome, &context);
-            let [ActorEffect::Emit { port, payload, .. }] = completed.as_slice() else {
+            let [
+                ActorEffect::Emit {
+                    port,
+                    payload,
+                    result: envelope,
+                    ..
+                },
+            ] = completed.as_slice()
+            else {
                 panic!("the divergent tool call must emit one result");
             };
             assert_eq!(port.as_str(), "result");
-            let result = payload.value().as_object().expect("tool result object");
-            assert_eq!(result.get("ok"), Some(&ProductValue::Bool(false)));
             assert_eq!(
-                result.get("value").and_then(ProductValue::as_str),
-                Some("diverged")
+                envelope,
+                &EnvelopeResult::Err {
+                    reason: DeadLetterReason::Processing(ProcessingCause::EffectFailed(
+                        EffectFailure::Diverged(divergence)
+                    )),
+                    failure_point: None,
+                }
             );
-            assert_eq!(result.get("detail"), Some(&ProductValue::UInt(detail)));
-            let decoded = crate::agent_tool_wire::decode_tool_result(payload)
+            let decoded = crate::agent_tool_wire::decode_tool_result(payload, envelope)
                 .expect("the agent can read the replay failure");
             assert_eq!(decoded.call(), call.id());
             assert_eq!(decoded.result(), &Err(EffectFailure::Diverged(divergence)));
@@ -659,7 +816,9 @@ mod tests {
             [ActorEffect::External(Effect::FileWrite { spec, .. })]
                 if spec.path() == &path && spec.body() == b"hello"
         ));
-        assert!(matches!(actor.state(), ToolExecutorState::Pending { .. }));
+        <ToolExecutorActor<u16, u64> as EmittingActor<TestTypes, ProductPayload>>::on_issued(
+            &mut actor, &1,
+        );
 
         let overlapping = <ToolExecutorActor<u16, u64> as EmittingActor<
             TestTypes,
@@ -667,12 +826,11 @@ mod tests {
         >>::on_event(&mut actor, &input, &context);
         assert!(matches!(
             overlapping.as_slice(),
-            [ActorEffect::Reject {
-                cause: ProcessingCause::DomainRejected,
-                ..
-            }]
+            [ActorEffect::External(Effect::FileWrite { .. })]
         ));
-        assert!(matches!(actor.state(), ToolExecutorState::Pending { .. }));
+        <ToolExecutorActor<u16, u64> as EmittingActor<TestTypes, ProductPayload>>::on_issued(
+            &mut actor, &2,
+        );
 
         let completed =
             <ToolExecutorActor<u16, u64> as EmittingActor<TestTypes, ProductPayload>>::on_outcome(
@@ -680,30 +838,33 @@ mod tests {
                 &EffectOutcome::new(1, Ok(OutcomePayload::WrittenLength(5))),
                 &context,
             );
-        assert!(matches!(actor.state(), ToolExecutorState::Idle));
         assert!(
             matches!(completed.as_slice(), [ActorEffect::Emit { port, .. }] if port.as_str() == "result")
         );
 
-        let resubmitted = <ToolExecutorActor<u16, u64> as EmittingActor<
-            TestTypes,
-            ProductPayload,
-        >>::on_event(&mut actor, &input, &context);
-        assert!(matches!(
-            resubmitted.as_slice(),
-            [ActorEffect::External(Effect::FileWrite { .. })]
-        ));
+        let unclaimed =
+            <ToolExecutorActor<u16, u64> as EmittingActor<TestTypes, ProductPayload>>::on_outcome(
+                &mut actor,
+                &EffectOutcome::new(1, Ok(OutcomePayload::WrittenLength(5))),
+                &context,
+            );
+        assert!(
+            matches!(unclaimed.as_slice(), [ActorEffect::Reject { subject, cause: ProcessingCause::OutcomeUnclaimed }] if subject.value() == &ProductValue::Null)
+        );
+
         let mismatched =
             <ToolExecutorActor<u16, u64> as EmittingActor<TestTypes, ProductPayload>>::on_outcome(
                 &mut actor,
                 &EffectOutcome::new(2, Ok(OutcomePayload::FileBytes(Box::from(&b"wrong"[..])))),
                 &context,
             );
-        assert!(matches!(actor.state(), ToolExecutorState::Idle));
         assert!(matches!(
             mismatched.as_slice(),
-            [ActorEffect::Reject {
-                cause: ProcessingCause::DomainRejected,
+            [ActorEffect::Emit {
+                result: EnvelopeResult::Err {
+                    reason: DeadLetterReason::Processing(ProcessingCause::InputOutOfDomain),
+                    ..
+                },
                 ..
             }]
         ));
@@ -714,18 +875,34 @@ mod tests {
             AgentPayload::new(Vec::new()),
         );
         let unknown = ActorInput::new(port("call"), tool_call_payload(&unknown));
-        let rejected =
+        let refused =
             <ToolExecutorActor<u16, u64> as EmittingActor<TestTypes, ProductPayload>>::on_event(
                 &mut actor, &unknown, &context,
             );
-        assert!(matches!(actor.state(), ToolExecutorState::Idle));
-        assert!(matches!(
-            rejected.as_slice(),
-            [ActorEffect::Reject {
-                cause: ProcessingCause::DomainRejected,
+        let [
+            ActorEffect::Emit {
+                port,
+                payload,
+                result: envelope,
                 ..
-            }]
-        ));
+            },
+        ] = refused.as_slice()
+        else {
+            panic!("one refusal on result: {refused:?}");
+        };
+        assert_eq!(port.as_str(), "result");
+        assert_eq!(
+            payload.value(),
+            &ProductValue::object([("call", ProductValue::Bytes(b"call-2".to_vec())),])
+                .expect("distinct refusal fields")
+        );
+        assert_eq!(
+            envelope,
+            &EnvelopeResult::Err {
+                reason: DeadLetterReason::Processing(ProcessingCause::DomainRejected),
+                failure_point: None,
+            }
+        );
     }
 
     #[test]

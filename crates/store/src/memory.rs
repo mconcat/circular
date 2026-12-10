@@ -50,7 +50,31 @@ impl<S: StoreSchema> AppendBatch<S> {
     }
 
     pub fn records(&self) -> impl ExactSizeIterator<Item = &Record<S>> + Clone {
-        self.rows.iter().map(EncodedRow::record)
+        self.rows.iter().map(|row| row.record())
+    }
+}
+
+/// The owner's admission decision, consumed after durable commit without judging again.
+/// It must be installed in the same order against the prefix used to prepare it.
+pub struct PreparedAppend<S: StoreSchema> {
+    batch: AppendBatch<S>,
+    additions: Vec<usize>,
+}
+
+impl<S: StoreSchema> PreparedAppend<S> {
+    pub fn rows(&self) -> impl Iterator<Item = &EncodedRow<S>> {
+        self.additions.iter().map(|index| &self.batch.rows[*index])
+    }
+
+    /// Batch positions of the rows this append adds, in batch order. Idempotent
+    /// repetitions are absent: they receive no position in the published prefix.
+    pub fn additions(&self) -> &[usize] {
+        &self.additions
+    }
+
+    pub fn at_commit(mut self, commit: u64) -> Self {
+        self.batch = self.batch.at_commit(commit);
+        self
     }
 }
 
@@ -124,7 +148,6 @@ pub enum AppendRejectReason<S: StoreSchema> {
         previous: circular_core::Stamp<S::Producer>,
         attempted: circular_core::Stamp<S::Producer>,
     },
-    NotAppendableOrigin(ClassKey<S>),
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -184,7 +207,8 @@ pub enum PagePolicyError {
 #[derive(Clone, Debug)]
 pub struct MemoryStore<S: StoreSchema> {
     records: crate::RecordSegments<S>,
-    checkpoint_facts: crate::RecordSegments<S>,
+    /// Global zero-based position of `records[0]` when this store holds a post-checkpoint tail.
+    origin: usize,
     applied_through: u64,
     keys: HashMap<u64, KeySlots>,
     indexed: bool,
@@ -275,7 +299,7 @@ impl<S: StoreSchema> MemoryStore<S> {
     pub fn new(page_policy: PagePolicy) -> Self {
         Self {
             records: crate::RecordSegments::default(),
-            checkpoint_facts: crate::RecordSegments::default(),
+            origin: 0,
             applied_through: 0,
             keys: HashMap::new(),
             indexed: true,
@@ -287,13 +311,88 @@ impl<S: StoreSchema> MemoryStore<S> {
         }
     }
 
+    /// Construct a post-checkpoint tail surface starting at `origin` with pre-cut producer
+    /// column heads preserved for monotonic boundary admission.
+    #[must_use]
+    pub fn with_origin(
+        page_policy: PagePolicy,
+        origin: usize,
+        applied_through: u64,
+        columns: HashMap<S::Producer, Stamp<S::Producer>>,
+    ) -> Self {
+        let mut surface = crate::surface_index::SurfaceIndex::default();
+        if origin > 0 {
+            surface.note_manifest();
+        }
+        Self {
+            records: crate::RecordSegments::default(),
+            origin,
+            applied_through,
+            keys: HashMap::new(),
+            indexed: true,
+            columns,
+            surface,
+            store_generation: Arc::new(()),
+            sealed_through: None,
+            page_policy,
+        }
+    }
+
+    #[must_use]
+    pub const fn origin(&self) -> usize {
+        self.origin
+    }
+
+    #[must_use]
+    pub const fn column_heads(&self) -> &HashMap<S::Producer, Stamp<S::Producer>> {
+        &self.columns
+    }
+
+    /// Roll the in-memory tail origin forward to `new_origin` (at most the sealed end),
+    /// retaining producer column heads and rebuilding tail-local indices over the suffix.
+    pub fn roll_origin_to(&mut self, new_origin: usize) {
+        let Some(drop_count) = new_origin.checked_sub(self.origin) else {
+            return;
+        };
+        let sealed_len = self.sealed_records().len();
+        let drop_count = drop_count.min(sealed_len);
+        if drop_count == 0 {
+            return;
+        }
+        let had_manifest = self.surface.has_manifest();
+        let preserved_columns = std::mem::take(&mut self.columns);
+        let new_sealed = self.sealed_through.and_then(|through| {
+            let old_end = usize::try_from(through.get()).unwrap_or(usize::MAX);
+            old_end
+                .checked_sub(drop_count)
+                .and_then(|remaining| remaining.checked_sub(1))
+                .map(SurfaceSequence::from_index)
+        });
+        self.records = self.records.drop_prefix(drop_count);
+        self.origin += drop_count;
+        self.sealed_through = new_sealed;
+        self.indexed = true;
+        self.keys = HashMap::new();
+        self.surface.clear();
+        if had_manifest {
+            self.surface.note_manifest();
+        }
+        self.columns = preserved_columns;
+        let records = std::mem::take(&mut self.records);
+        for (index, record) in records.iter().enumerate() {
+            self.index_record(index, &record);
+        }
+        self.records = records;
+        self.index_query_positions(0..self.sealed_records().len());
+    }
+
     /// Publish the sealed segment tree, without copying the writer's indices.
     /// A read prefix never mutates them. A caller deliberately making it writable
     /// reconstructs its indices once before the first write.
     pub fn published_prefix(&self) -> Self {
         Self {
             records: self.records.clone(),
-            checkpoint_facts: self.checkpoint_facts.clone(),
+            origin: self.origin,
             applied_through: self.applied_through,
             keys: HashMap::new(),
             indexed: false,
@@ -332,7 +431,7 @@ impl<S: StoreSchema> MemoryStore<S> {
         self.index_query_positions(0..self.sealed_records().len());
     }
 
-    fn position_of_key(&self, key: &ClassKey<S>) -> Option<usize> {
+    pub(crate) fn position_of_key(&self, key: &ClassKey<S>) -> Option<usize> {
         if !self.indexed {
             return self
                 .records
@@ -354,14 +453,6 @@ impl<S: StoreSchema> MemoryStore<S> {
     pub fn record_for_key(&self, key: &ClassKey<S>) -> Option<std::borrow::Cow<'_, Record<S>>> {
         self.position_of_key(key)
             .map(|index| self.records.row(index))
-    }
-
-    pub fn checkpoint_facts(&self) -> &crate::RecordSegments<S> {
-        &self.checkpoint_facts
-    }
-
-    pub fn push_checkpoint_fact(&mut self, record: Record<S>, commit: u64) {
-        self.checkpoint_facts.push_committed(record, commit);
     }
 
     #[must_use]
@@ -443,6 +534,37 @@ impl<S: StoreSchema> MemoryStore<S> {
         self.surface.emission_positions_between(producer, from, end)
     }
 
+    pub(crate) fn port_count(&self) -> usize {
+        self.surface.port_count()
+    }
+
+    /// Last sealed emission on each outlet whose cause is below the exclusive cut.
+    pub fn outlet_heads_before(
+        &self,
+        producer: &S::Producer,
+        through: u64,
+    ) -> impl Iterator<Item = (u64, usize)> + '_ {
+        self.surface.outlet_heads_before(producer, through)
+    }
+
+    pub(crate) fn outlet_heads_by_port_before(
+        &self,
+        producer: &S::Producer,
+        through: u64,
+    ) -> impl Iterator<Item = (&circular_core::PortId, (u64, usize))> + '_ {
+        self.surface.outlet_heads_by_port_before(producer, through)
+    }
+
+    /// Last sealed arrival on this inlet below the exclusive cut.
+    pub fn inlet_head_before(
+        &self,
+        actor: &S::ActorId,
+        port: &circular_core::PortId,
+        through: u64,
+    ) -> Option<usize> {
+        self.surface.inlet_head_before(actor, port, through)
+    }
+
     #[must_use]
     pub fn emission_first_cause(&self, producer: &S::Producer) -> Option<u64> {
         self.surface.emission_first_cause(producer)
@@ -450,34 +572,6 @@ impl<S: StoreSchema> MemoryStore<S> {
 
     pub fn note_prior_manifest(&mut self) {
         self.surface.note_manifest();
-    }
-
-    #[cfg(feature = "test-support")]
-    #[must_use]
-    pub fn published_after(&self, through: u64) -> Self {
-        let mut tail = Self::new(self.page_policy);
-        tail.note_prior_manifest();
-        let (mut records, mut commits) = (Vec::new(), Vec::new());
-        for row in self.records.rows() {
-            if row.commit() > through {
-                records.push(row.record().into_owned());
-                commits.push(row.commit());
-            }
-        }
-        if !records.is_empty() {
-            let batch = AppendBatch::try_new(records)
-                .and_then(|batch| batch.with_commits(commits))
-                .expect("a nonempty committed tail");
-            assert!(matches!(tail.append(batch), AppendResult::Committed(_)));
-        }
-        for row in self.checkpoint_facts.rows() {
-            if row.commit() > through {
-                tail.push_checkpoint_fact(row.record().into_owned(), row.commit());
-            }
-        }
-        tail.note_commit(self.applied_through);
-        tail.seal_all();
-        tail.published_prefix()
     }
 
     #[must_use]
@@ -507,6 +601,14 @@ impl<S: StoreSchema> MemoryStore<S> {
         kind: &S::ObservationKindKey,
     ) -> impl Iterator<Item = usize> + '_ {
         self.surface.lifecycle_positions_of(kind)
+    }
+
+    pub fn lifecycle_positions_since(
+        &self,
+        kind: &S::ObservationKindKey,
+        from: usize,
+    ) -> impl Iterator<Item = usize> + '_ {
+        self.surface.lifecycle_positions_since(kind, from as u64)
     }
 
     pub fn sealed_structure_positions(&self) -> impl Iterator<Item = usize> + '_ {
@@ -716,11 +818,12 @@ impl<S: StoreSchema> MemoryStore<S> {
 
     fn validate_append(
         &self,
-        rows: &[EncodedRow<S>],
-    ) -> Result<Vec<usize>, (usize, AppendRejectReason<S>)> {
+        rows: &[&EncodedRow<S>],
+        mut prior: impl FnMut(&ClassKey<S>) -> Result<Option<Record<S>>, Box<str>>,
+    ) -> Result<Vec<usize>, AppendFailure<S>> {
         let mut additions = Vec::<usize>::new();
         let mut manifest = false;
-        for record in rows.iter().map(EncodedRow::record) {
+        for record in rows.iter().map(|row| row.record()) {
             if let ClassKey::Structure(StructureKey::Manifest) = record.header().key() {
                 manifest = true;
             }
@@ -728,12 +831,9 @@ impl<S: StoreSchema> MemoryStore<S> {
         let mut added_keys = HashMap::<u64, KeySlots>::new();
         let mut added_columns = HashMap::<S::Producer, Stamp<S::Producer>>::new();
 
-        for (index, record) in rows.iter().map(EncodedRow::record).enumerate() {
+        for (index, record) in rows.iter().map(|row| row.record()).enumerate() {
             let key = record.header().key();
-            if record.header().position().stamp().is_none() {
-                return Err((index, AppendRejectReason::NotAppendableOrigin(key.clone())));
-            }
-            let existing = self
+            let existing = match self
                 .position_of_key(key)
                 .map(|found| self.records.row(found))
                 .or_else(|| {
@@ -742,10 +842,20 @@ impl<S: StoreSchema> MemoryStore<S> {
                         .iter()
                         .find(|found| rows[*found].record().header().key() == key)
                         .map(|found| std::borrow::Cow::Borrowed(rows[found].record()))
-                });
+                }) {
+                Some(existing) => Some(existing),
+                None if self.origin > 0 => match prior(key) {
+                    Ok(found) => found.map(std::borrow::Cow::Owned),
+                    Err(reason) => return Err(AppendFailure::IntegrityLost { reason }),
+                },
+                None => None,
+            };
             if let Some(existing) = existing {
                 if &*existing != record {
-                    return Err((index, AppendRejectReason::ConflictingRecord(key.clone())));
+                    return Err(AppendFailure::Rejected {
+                        index,
+                        reason: AppendRejectReason::ConflictingRecord(key.clone()),
+                    });
                 }
                 continue;
             }
@@ -755,7 +865,10 @@ impl<S: StoreSchema> MemoryStore<S> {
                     && !manifest
                     && !matches!(key, ClassKey::Structure(StructureKey::Manifest))
                 {
-                    return Err((index, AppendRejectReason::MissingManifest));
+                    return Err(AppendFailure::Rejected {
+                        index,
+                        reason: AppendRejectReason::MissingManifest,
+                    });
                 }
             }
 
@@ -767,13 +880,13 @@ impl<S: StoreSchema> MemoryStore<S> {
                     .or_else(|| self.columns.get(&column))
                     && !at.timeline_cmp(previous).is_gt()
                 {
-                    return Err((
+                    return Err(AppendFailure::Rejected {
                         index,
-                        AppendRejectReason::StampDidNotIncrease {
+                        reason: AppendRejectReason::StampDidNotIncrease {
                             previous: previous.clone(),
                             attempted: at.clone(),
                         },
-                    ));
+                    });
                 }
                 added_columns.insert(column, at.clone());
             }
@@ -791,45 +904,136 @@ impl<S: StoreSchema> MemoryStore<S> {
     }
 }
 
-impl<S: StoreSchema> Store<S> for MemoryStore<S> {
-    fn append(&mut self, batch: AppendBatch<S>) -> AppendResult<S> {
-        if !self.indexed {
-            self.reindex();
+impl<S: StoreSchema> MemoryStore<S> {
+    /// Observe only newly admitted rows, while their decoded values are still
+    /// owned here. Boot consumers share the store's idempotence decision.
+    pub(crate) fn append_observed(
+        &mut self,
+        batch: AppendBatch<S>,
+        sealed: bool,
+        mut observe: impl FnMut(&Record<S>),
+    ) -> AppendResult<S> {
+        match self.prepare_append(batch, &[]) {
+            Ok(prepared) => {
+                AppendResult::Committed(self.install_append(prepared, sealed, &mut observe))
+            }
+            Err(failure) => AppendResult::Failed(failure),
         }
-        let receipt = Receipt::for_batch(&batch);
-        let commits = batch.commits;
-        match self.validate_append(&batch.rows) {
-            Ok(additions) => {
-                let mut selected = additions.into_iter().peekable();
-                let mut kept_commits = Vec::with_capacity(commits.len());
-                let additions = batch
-                    .rows
-                    .into_vec()
-                    .into_iter()
-                    .enumerate()
-                    .filter_map(|(index, row)| {
-                        if selected.peek() == Some(&index) {
-                            selected.next();
-                            if let Some(commit) = commits.get(index) {
-                                kept_commits.push(*commit);
-                            }
-                            Some(row)
-                        } else {
-                            None
+    }
+
+    /// Judge against the owned fold and earlier accepted rows in this uncommitted group.
+    /// No state changes on rejection; the entire submitted batch is refused.
+    pub fn prepare_append(
+        &mut self,
+        batch: AppendBatch<S>,
+        preceding: &[&EncodedRow<S>],
+    ) -> Result<PreparedAppend<S>, AppendFailure<S>> {
+        self.prepare_append_with_prior(batch, preceding, |_| Ok(None))
+    }
+
+    /// Same admission judgment as [`Self::prepare_append`], resolving pre-origin keys
+    /// from the durable store when this surface holds only a post-checkpoint tail.
+    pub fn prepare_append_with_prior(
+        &mut self,
+        batch: AppendBatch<S>,
+        preceding: &[&EncodedRow<S>],
+        prior: impl FnMut(&ClassKey<S>) -> Result<Option<Record<S>>, Box<str>>,
+    ) -> Result<PreparedAppend<S>, AppendFailure<S>> {
+        if !self.indexed {
+            let had_manifest = self.surface.has_manifest();
+            let preserved_columns = std::mem::take(&mut self.columns);
+            self.reindex();
+            if had_manifest {
+                self.surface.note_manifest();
+            }
+            for (producer, stamp) in preserved_columns {
+                self.columns
+                    .entry(producer)
+                    .and_modify(|current| {
+                        if stamp.timeline_cmp(current).is_gt() {
+                            *current = stamp.clone();
                         }
                     })
-                    .collect::<Vec<_>>();
-                for (offset, row) in additions.iter().enumerate() {
-                    self.index_record(self.records.len() + offset, row.record());
-                }
-                if let Some(last) = commits.iter().copied().max() {
-                    self.note_commit(last);
-                }
-                self.records.append_committed(additions, kept_commits);
-                AppendResult::Committed(receipt)
+                    .or_insert(stamp);
             }
-            Err((index, reason)) => AppendResult::Failed(AppendFailure::Rejected { index, reason }),
         }
+        let rows = preceding
+            .iter()
+            .copied()
+            .chain(batch.rows.iter())
+            .collect::<Vec<_>>();
+        let additions = self
+            .validate_append(&rows, prior)
+            .map_err(|failure| match failure {
+                AppendFailure::Rejected { index, reason } => AppendFailure::Rejected {
+                    index: index.saturating_sub(preceding.len()),
+                    reason,
+                },
+                other => other,
+            })?
+            .into_iter()
+            .filter_map(|index| index.checked_sub(preceding.len()))
+            .collect();
+        Ok(PreparedAppend { batch, additions })
+    }
+
+    /// Publish exactly the admitted rows. This does not repeat record admission.
+    pub fn append_prepared(&mut self, prepared: PreparedAppend<S>) -> Receipt<S> {
+        self.install_append(prepared, false, &mut |_| {})
+    }
+
+    fn install_append(
+        &mut self,
+        prepared: PreparedAppend<S>,
+        sealed: bool,
+        observe: &mut impl FnMut(&Record<S>),
+    ) -> Receipt<S> {
+        let PreparedAppend { batch, additions } = prepared;
+        let receipt = Receipt::for_batch(&batch);
+        let commits = batch.commits;
+        let mut selected = additions.into_iter().peekable();
+        let mut kept_commits = Vec::with_capacity(commits.len());
+        let additions = batch
+            .rows
+            .into_vec()
+            .into_iter()
+            .enumerate()
+            .filter_map(|(index, row)| {
+                if selected.peek() == Some(&index) {
+                    selected.next();
+                    if let Some(commit) = commits.get(index) {
+                        kept_commits.push(*commit);
+                    }
+                    Some(row)
+                } else {
+                    None
+                }
+            })
+            .collect::<Vec<_>>();
+        for (offset, row) in additions.iter().enumerate() {
+            self.index_record(self.records.len() + offset, row.record());
+            observe(row.record());
+        }
+        if sealed && !additions.is_empty() {
+            let start = self.records.len();
+            self.surface.observe_sealed(
+                additions.iter().enumerate().map(|(offset, row)| {
+                    (start + offset, std::borrow::Cow::Borrowed(row.record()))
+                }),
+            );
+            self.sealed_through = Some(SurfaceSequence::from_index(start + additions.len() - 1));
+        }
+        if let Some(last) = commits.iter().copied().max() {
+            self.note_commit(last);
+        }
+        self.records.append_committed(additions, kept_commits);
+        receipt
+    }
+}
+
+impl<S: StoreSchema> Store<S> for MemoryStore<S> {
+    fn append(&mut self, batch: AppendBatch<S>) -> AppendResult<S> {
+        self.append_observed(batch, false, |_| {})
     }
 
     fn query(&self, query: &Query<S>) -> Result<Page<S>, StoreError<S>> {
@@ -906,9 +1110,7 @@ fn observation_matches<S: StoreSchema>(
         crate::query::ObservationScope::All => true,
         crate::query::ObservationScope::Stream => matches!(
             record.header().key(),
-            ClassKey::Observation(
-                ObservationKey::StreamItem(..) | ObservationKey::CheckpointItem(..)
-            )
+            ClassKey::Observation(ObservationKey::StreamItem(..))
         ),
         crate::query::ObservationScope::Origin(origin) => record.header().origin() == origin,
         crate::query::ObservationScope::Kind(kind) => key.item().kind() == kind,
@@ -925,12 +1127,12 @@ fn boundary_advances_column<S: StoreSchema>(record: &Record<S>) -> bool {
 }
 
 #[cfg(test)]
-mod checkpoint_tests {
+mod tests {
     use super::*;
     use crate::{
         BoundaryRecord, FailureParams, ManifestGroups, ManifestSchema, ObservationBucket,
         ObservationItemKey, ObservationRecord, PlacementParams, Query, RecordOrigin,
-        RevisionContext, RevisionStart, RunInputs, RunManifest, StructureRecord, TimeParams,
+        RevisionContext, RunInputs, RunManifest, StructureRecord, TimeParams,
     };
     use circular_core::{
         NonZeroTicks, ProducerIdentity, Sequence, TicksPerSecond, TimeSourceKind, TimeSourcePlan,
@@ -959,7 +1161,7 @@ mod checkpoint_tests {
         type Failure = ();
         type Versions = ();
         type RevisionId = u8;
-        type AuthoringCut = u8;
+        type Creation = u8;
         type ScopeId = u8;
         type GrantSet = ();
         type InputValue = ();
@@ -978,9 +1180,15 @@ mod checkpoint_tests {
         type ObservationKindKey = u8;
         type ObservationIdentityKey = u16;
         type ExternalOrigin = ();
+        type CapabilitySender = ();
+        type CapabilityQuestion = ();
+        type CapabilityRight = bool;
+        fn capability_is_answer(right: &bool) -> bool {
+            *right
+        }
         type EffectTerm = ();
         type EffectOutcome = ();
-        type GraphRevision = ();
+
         type DisplayPayload = ();
         type ObservationPayload = u16;
     }
@@ -990,7 +1198,7 @@ mod checkpoint_tests {
             Tick::new(tick),
             TestProducer(1),
             Sequence::new(sequence).expect("small fixture sequence"),
-            circular_core::RevisionEpochId::new(1).expect("first revision"),
+            circular_core::RevisionEpochId::new(1),
         )
     }
 
@@ -1057,12 +1265,7 @@ mod checkpoint_tests {
         assert_eq!(store.sealed_structure_count(), 0);
         assert!(matches!(
             store.append(
-                AppendBatch::try_new(vec![
-                    manifest_record(run),
-                    boundary_record(1, 1),
-                    Record::Structure(StructureRecord::graph_revision(9, stamp(2), ())),
-                ])
-                .unwrap()
+                AppendBatch::try_new(vec![manifest_record(run), boundary_record(1, 1),]).unwrap()
             ),
             AppendResult::Committed(_)
         ));
@@ -1070,7 +1273,7 @@ mod checkpoint_tests {
         store.seal_through(SurfaceSequence::from_index(0));
         assert_eq!(store.sealed_structure_count(), 1);
         store.seal_all();
-        assert_eq!(store.sealed_structure_count(), 2);
+        assert_eq!(store.sealed_structure_count(), 1);
         assert_structure_count_matches_a_linear_scan(&store);
     }
 
@@ -1180,8 +1383,8 @@ mod checkpoint_tests {
     }
 
     fn manifest_record(run: TestRun) -> Record<TestSchema> {
-        let revision = RevisionContext::try_new(RevisionStart::Fresh(1), Vec::new())
-            .expect("an empty grant sequence is valid");
+        let revision =
+            RevisionContext::try_new(1, Vec::new()).expect("an empty grant sequence is valid");
         let groups = ManifestGroups::new(
             TimeParams::new(
                 TicksPerSecond::new(TicksPerSecond::MIN).expect("the minimal resolution is valid"),
@@ -1223,6 +1426,44 @@ mod checkpoint_tests {
 
     fn observation_item(kind: u8, identity: u16) -> ObservationItemKey<TestSchema> {
         ObservationItemKey::new(kind, identity)
+    }
+
+    #[test]
+    fn an_unrecorded_display_key_is_refused_with_the_recorded_ones() {
+        let mut store = store();
+        let batch = AppendBatch::try_new(vec![Record::Display(crate::record::DisplayRecord::new(
+            stamp(1),
+            RecordOrigin::Actor(1),
+            60,
+            (),
+        ))])
+        .expect("one record makes a nonempty batch");
+        assert!(matches!(store.append(batch), AppendResult::Committed(_)));
+        store.seal_all();
+
+        let refused = store.query(&Query::DisplayRange {
+            key: 5,
+            start: ScanStart::Beginning,
+            upto: Bound::EndOfSealed,
+        });
+        let Err(StoreError::UnrecordedDisplayKey {
+            requested,
+            recorded,
+        }) = refused
+        else {
+            panic!("an unrecorded display key must be refused, got {refused:?}");
+        };
+        assert_eq!(requested, 5);
+        assert_eq!(&*recorded, &[60], "refusal lists the recorded keys");
+
+        let page = store
+            .query(&Query::DisplayRange {
+                key: 60,
+                start: ScanStart::Beginning,
+                upto: Bound::EndOfSealed,
+            })
+            .expect("a recorded display key can be queried");
+        assert_eq!(page.records().len(), 1);
     }
 
     #[test]

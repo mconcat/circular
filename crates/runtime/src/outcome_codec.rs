@@ -6,11 +6,10 @@ use crate::{
     AgentHarnessName, AgentPayload, AgentProgressRecord, AgentSessionId, AgentStepNext,
     AgentStepResult, AgentToolCall, AgentToolCallId, ApprovalRequestOutcome, ApprovalTicket,
     BindingLease, DeliveryDisposition, EffectFailure, HttpResponse, NotificationChannel,
-    NotificationReceipt, OutcomePayload, Peer, PeerActorIncarnation, PeerAdapterName, PeerAddress,
-    PeerAvailability, PeerBinding, PeerBindingCapabilities, PeerBindingId, PeerCapabilities,
-    PeerDisplayName, PeerId, PeerKind, PeerMessageId, PeerRealmId, PeerSnapshot, PeerStamp,
-    ProcessResult, ProviderMessageId, ScheduleCorrelation, SubmissionReceipt, TermCodecError,
-    ToolName, UnbindReceipt,
+    NotificationReceipt, OutcomePayload, PeerActorIncarnation, PeerAdapterName, PeerAddress,
+    PeerBinding, PeerBindingCapabilities, PeerBindingId, PeerDisplayName, PeerId, PeerMessageId,
+    PeerRealmId, PeerStamp, ProcessResult, ProviderMessageId, ScheduleCorrelation,
+    SubmissionReceipt, TermCodecError, ToolName, UnbindReceipt,
 };
 
 pub const OUTCOME_CODEC_VERSION: u8 = 1;
@@ -52,28 +51,6 @@ pub(crate) fn address(out: &mut Vec<u8>, value: &PeerAddress) -> Result<(), Outc
     bytes(out, value.adapter().as_str().as_bytes(), "address.adapter")?;
     bytes(out, value.realm().as_bytes(), "address.realm")?;
     bytes(out, value.peer().as_bytes(), "address.peer")
-}
-
-pub(crate) fn snapshot(out: &mut Vec<u8>, value: &PeerSnapshot) -> Result<(), OutcomeCodecError> {
-    bytes(out, value.realm().as_bytes(), "snapshot.realm")?;
-    out.extend_from_slice(&count(value.peers().len(), "snapshot.peers")?.to_le_bytes());
-    for peer in value.peers() {
-        address(out, peer.address())?;
-        bytes(
-            out,
-            peer.display_name().as_str().as_bytes(),
-            "peer.display_name",
-        )?;
-        out.push(peer.kind().tag());
-        out.push(peer.availability().tag());
-        out.extend_from_slice(&[
-            u8::from(peer.capabilities().receive_text()),
-            u8::from(peer.capabilities().idle_wakeup()),
-            u8::from(peer.capabilities().active_turn_inject()),
-        ]);
-    }
-    u64(out, value.observed_at().get());
-    Ok(())
 }
 
 pub(crate) fn binding(out: &mut Vec<u8>, value: &PeerBinding) -> Result<(), OutcomeCodecError> {
@@ -135,13 +112,8 @@ pub fn encode_outcome(
 ) -> Result<Vec<u8>, OutcomeCodecError> {
     let mut out = vec![OUTCOME_CODEC_VERSION];
     let payload = match value {
-        Err(failure) if failure_progress.is_empty() => {
-            out.push(2);
-            encode_effect_failure(&mut out, failure);
-            return Ok(out);
-        }
         Err(failure) => {
-            out.push(3);
+            out.push(2);
             encode_effect_failure(&mut out, failure);
             progress_column(&mut out, failure_progress, FAILURE_PROGRESS)?;
             return Ok(out);
@@ -153,8 +125,17 @@ pub fn encode_outcome(
         }
     };
     match payload {
-        OutcomePayload::PeerEnvelope(_) => {
-            return Err(rejected("peer envelope requires Receive term context"));
+        OutcomePayload::PeerEnvelope(envelope) => {
+            out.push(16);
+            let body =
+                crate::encode_peer_envelope(envelope).map_err(|_| rejected("peer.envelope"))?;
+            bytes(&mut out, &body, "peer.envelope")?;
+        }
+        OutcomePayload::PeerAcknowledged(envelope) => {
+            out.push(13);
+            let body =
+                crate::encode_peer_envelope(envelope).map_err(|_| rejected("peer.acknowledged"))?;
+            bytes(&mut out, &body, "peer.acknowledged")?;
         }
         OutcomePayload::HttpResponse(value) => {
             out.push(1);
@@ -182,6 +163,14 @@ pub fn encode_outcome(
             out.extend_from_slice(&value.exit_code().to_le_bytes());
             bytes(&mut out, value.stdout(), "process.stdout")?;
             bytes(&mut out, value.stderr(), "process.stderr")?;
+            out.extend_from_slice(
+                &count(value.egress_denied().len(), "process.egress_denied")?.to_le_bytes(),
+            );
+            for denial in value.egress_denied() {
+                bytes(&mut out, denial.at.as_bytes(), "process.egress_denied.at")?;
+                u64(&mut out, denial.count);
+            }
+            out.push(u8::from(value.truncated()));
         }
         OutcomePayload::NotificationDelivered(value) => {
             out.push(5);
@@ -190,6 +179,26 @@ pub fn encode_outcome(
                 value.channel().as_str().as_bytes(),
                 "notification.channel",
             )?;
+            out.extend_from_slice(
+                &count(value.egress_denied().len(), "notification.egress_denied")?.to_le_bytes(),
+            );
+            for denial in value.egress_denied() {
+                bytes(
+                    &mut out,
+                    denial.at.as_bytes(),
+                    "notification.egress_denied.at",
+                )?;
+                u64(&mut out, denial.count);
+            }
+        }
+        OutcomePayload::HarnessOpen { progress } => {
+            out.push(14);
+            progress_column(&mut out, progress, AGENT_PROGRESS)?;
+        }
+        OutcomePayload::HarnessSend => out.push(15),
+        OutcomePayload::EditSubmitted { question } => {
+            out.push(17);
+            bytes(&mut out, question, "edit.question")?;
         }
         OutcomePayload::AgentStepResult(value) => {
             out.push(6);
@@ -239,10 +248,6 @@ pub fn encode_outcome(
             out.push(8);
             u64(&mut out, value.get());
         }
-        OutcomePayload::PeerSnapshot(value) => {
-            out.push(9);
-            snapshot(&mut out, value)?;
-        }
         OutcomePayload::PeerBinding(value) => {
             out.push(10);
             binding(&mut out, value)?;
@@ -259,6 +264,13 @@ pub fn encode_outcome(
             }
             out.push(value.disposition().tag());
             u64(&mut out, value.accepted_at().get());
+            out.extend_from_slice(
+                &count(value.provider().iter().len(), "receipt.provider.fields")?.to_le_bytes(),
+            );
+            for (key, value) in value.provider().iter() {
+                bytes(&mut out, key.as_bytes(), "receipt.provider.key")?;
+                bytes(&mut out, value, "receipt.provider.value")?;
+            }
         }
         OutcomePayload::UnbindReceipt(value) => {
             out.push(12);
@@ -321,32 +333,6 @@ pub(crate) fn read_binding(reader: &mut TermReader<'_>) -> Result<PeerBinding, O
     Ok(PeerBinding::new(id, actor, address, name, lease, caps))
 }
 
-pub(crate) fn read_snapshot(
-    reader: &mut TermReader<'_>,
-) -> Result<PeerSnapshot, OutcomeCodecError> {
-    let realm = PeerRealmId::try_new(read_sized_bytes(reader, "snapshot.realm")?)
-        .map_err(|_| rejected("snapshot.realm"))?;
-    let count = read_count(reader, "snapshot.peers")?;
-    let mut peers = Vec::new();
-    for _ in 0..count {
-        let address = read_address(reader)?;
-        let display = PeerDisplayName::try_new(read_str(reader, "peer.display_name")?)
-            .map_err(|_| rejected("peer.display_name"))?;
-        let kind = read_tag(reader, "peer.kind", PeerKind::from_tag)?;
-        let availability = read_tag(reader, "peer.availability", PeerAvailability::from_tag)?;
-        let caps = PeerCapabilities::new(
-            read_flag(reader, "peer.receive_text")?,
-            read_flag(reader, "peer.idle_wakeup")?,
-            read_flag(reader, "peer.active_turn_inject")?,
-        );
-        peers.push(Peer::new(address, display, kind, availability, caps));
-    }
-    Ok(PeerSnapshot::new(
-        realm,
-        peers,
-        PeerStamp::new(read_u64(reader, "snapshot.observed_at")?),
-    ))
-}
 fn read_success(reader: &mut TermReader<'_>) -> Result<OutcomePayload, OutcomeCodecError> {
     Ok(match read_u8(reader, "outcome.success")? {
         1 => {
@@ -368,11 +354,31 @@ fn read_success(reader: &mut TermReader<'_>) -> Result<OutcomePayload, OutcomeCo
                 exit,
                 read_sized_bytes(reader, "process.stdout")?,
                 read_sized_bytes(reader, "process.stderr")?,
+                crate::effect_term_codec::read_egress_denied(
+                    reader,
+                    "process.egress_denied",
+                    "process.egress_denied.at",
+                    "process.egress_denied.count",
+                )?,
+                read_flag(reader, "process.truncated")?,
             ))
         }
         5 => OutcomePayload::NotificationDelivered(NotificationReceipt::delivered(
             NotificationChannel::from_normalized(read_str(reader, "notification.channel")?),
+            crate::effect_term_codec::read_egress_denied(
+                reader,
+                "notification.egress_denied",
+                "notification.egress_denied.at",
+                "notification.egress_denied.count",
+            )?,
         )),
+        14 => OutcomePayload::HarnessOpen {
+            progress: read_progress_column(reader, AGENT_PROGRESS)?,
+        },
+        15 => OutcomePayload::HarnessSend,
+        17 => OutcomePayload::EditSubmitted {
+            question: read_sized_bytes(reader, "edit.question")?.into(),
+        },
         6 => {
             let harness = AgentHarnessName::try_from_normalized(read_str(reader, "agent.harness")?)
                 .map_err(|_| rejected("agent.harness"))?;
@@ -414,7 +420,6 @@ fn read_success(reader: &mut TermReader<'_>) -> Result<OutcomePayload, OutcomeCo
             reader,
             "schedule.correlation",
         )?)),
-        9 => OutcomePayload::PeerSnapshot(read_snapshot(reader)?),
         10 => OutcomePayload::PeerBinding(read_binding(reader)?),
         11 => {
             let message = PeerMessageId::try_new(read_sized_bytes(reader, "receipt.message")?)
@@ -429,14 +434,20 @@ fn read_success(reader: &mut TermReader<'_>) -> Result<OutcomePayload, OutcomeCo
             };
             let disposition =
                 read_tag(reader, "receipt.disposition", DeliveryDisposition::from_tag)?;
+            let accepted_at = PeerStamp::new(read_u64(reader, "receipt.accepted_at")?);
+            let field_count = read_count(reader, "receipt.provider.fields")?;
+            let mut fields = Vec::new();
+            for _ in 0..field_count {
+                fields.push((
+                    read_str(reader, "receipt.provider.key")?,
+                    read_sized_bytes(reader, "receipt.provider.value")?,
+                ));
+            }
+            let fields = crate::OpaqueProviderFields::try_new(fields)
+                .map_err(|_| rejected("receipt.provider.fields"))?;
             OutcomePayload::SubmissionReceipt(
-                SubmissionReceipt::try_new(
-                    message,
-                    provider,
-                    disposition,
-                    PeerStamp::new(read_u64(reader, "receipt.accepted_at")?),
-                )
-                .map_err(|_| rejected("receipt.disposition"))?,
+                SubmissionReceipt::try_new(message, provider, disposition, accepted_at, fields)
+                    .map_err(|_| rejected("receipt.disposition"))?,
             )
         }
         12 => OutcomePayload::UnbindReceipt(UnbindReceipt::new(
@@ -445,6 +456,14 @@ fn read_success(reader: &mut TermReader<'_>) -> Result<OutcomePayload, OutcomeCo
             read_address(reader)?,
             PeerStamp::new(read_u64(reader, "unbind.closed_at")?),
         )),
+        13 => OutcomePayload::PeerAcknowledged(
+            crate::decode_peer_envelope(read_sized_bytes(reader, "peer.acknowledged")?)
+                .map_err(|_| rejected("peer.acknowledged"))?,
+        ),
+        16 => OutcomePayload::PeerEnvelope(
+            crate::decode_peer_envelope(read_sized_bytes(reader, "peer.envelope")?)
+                .map_err(|_| rejected("peer.envelope"))?,
+        ),
         found => return Err(unknown("outcome.success", found)),
     })
 }
@@ -467,13 +486,9 @@ pub fn decode_outcome(
     let mut reader = TermReader::new(&bytes[1..]);
     let settled = match read_u8(&mut reader, "outcome.result")? {
         1 => (Ok(read_success(&mut reader)?), Vec::new()),
-        2 => (Err(decode_effect_failure(&mut reader)?), Vec::new()),
-        3 => {
+        2 => {
             let failure = decode_effect_failure(&mut reader)?;
             let progress = read_progress_column(&mut reader, FAILURE_PROGRESS)?;
-            if progress.is_empty() {
-                return Err(rejected("failure.progress"));
-            }
             (Err(failure), progress)
         }
         found => return Err(unknown("outcome.result", found)),

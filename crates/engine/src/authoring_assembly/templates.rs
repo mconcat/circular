@@ -1,31 +1,52 @@
 //! Derive admitted scope prototypes from the retained command values.
 //! This is compilation, not actor activation. The authored candidate stays unchanged.
-use super::fold::EpochCandidate;
+use super::fold::{AuthoringActorPortFact, EditCandidate};
 use super::rejection::{FoldRejection, TemplateFault, TemplateSide};
 use super::verb::ContentVerb;
 use circular_core::Value;
 use circular_plan::Name;
 use circular_protocol::declaration_payload::PresentationOwner;
 use circular_protocol::declaration_payload::{
-    PlanActorKey, ScopeBoundary, ScopeDeclaration, ScopeRole, ScopeSegment,
+    PlanActorKey, ScopeDeclaration, ScopeRole, ScopeSegment,
 };
 
-impl EpochCandidate {
+impl EditCandidate {
+    /// Fold each stored body at its own root so its port facts use template-relative keys.
+    pub(crate) fn template_ports(
+        &self,
+    ) -> impl Iterator<Item = (&str, Result<Vec<AuthoringActorPortFact>, FoldRejection>)> {
+        let templates = self.tables.templates();
+        let fold = move |template: &circular_plan::Template| {
+            let mut body = EditCandidate::open(vec![])?;
+            for dependency in templates.values() {
+                body.upsert_template(dependency.name().as_str().to_owned(), dependency.commands())?;
+            }
+            for command in template.commands() {
+                let verb =
+                    ContentVerb::from_snapshot_item(&command).map_err(TemplateFault::Command)?;
+                body.apply(&verb)?;
+            }
+            let mut ports = body.actor_ports(&[])?;
+            ports.retain(|fact| body.tables.actors().contains(&fact.actor));
+            Ok(ports)
+        };
+        templates
+            .values()
+            .map(move |template| (template.name().as_str(), fold(template)))
+    }
+
     pub(super) fn expanded_templates(&self) -> Result<Self, FoldRejection> {
         let mut expanded = self.clone();
         let mut cursor = 0;
         while cursor < expanded.tables.actors().len() {
             let (container, declaration) = expanded.tables.actors().rows()[cursor].clone();
             cursor += 1;
-            if !circular_plan::ActorType::from_str(&declaration.actor_type)
-                .is_some_and(|kind| super::fold::binds_template(kind, &declaration.config))
-            {
-                continue;
-            }
-            let Some(config) = declaration.config.as_object() else {
+            let Some(bound) = circular_plan::ActorType::from_str(&declaration.actor_type)
+                .and_then(|kind| super::fold::bound_template(kind, &declaration.config))
+            else {
                 continue;
             };
-            let Some(value) = config.get("template") else {
+            let Some(config) = declaration.config.as_object() else {
                 continue;
             };
             for key in config.keys() {
@@ -45,14 +66,14 @@ impl EpochCandidate {
                 )
                 .map_err(TemplateFault::ReplicatorConfig)?;
             }
-            let Value::String(name) = value else {
-                return Err(TemplateFault::NotAName.into());
-            };
-            let template = self
-                .tables
-                .templates()
-                .get(&Name::from_normalized(name.as_str()))
-                .ok_or_else(|| TemplateFault::Unresolved { name: name.clone() })?;
+            let name = bound?;
+            let template =
+                self.tables
+                    .templates()
+                    .get(&name)
+                    .ok_or_else(|| TemplateFault::Unresolved {
+                        name: name.as_str().to_owned(),
+                    })?;
             let mut scope = container.scope.clone();
             scope.push(ScopeSegment::Child(container.local.as_str().to_owned()));
             let segments = scope
@@ -66,19 +87,6 @@ impl EpochCandidate {
                 .collect::<Vec<_>>();
             circular_plan::ScopeId::from_segments(segments)
                 .map_err(|_| TemplateFault::ScopeDepthLimit)?;
-            if expanded
-                .tables
-                .scopes()
-                .keys()
-                .any(|existing| existing.starts_with(&scope))
-                || expanded
-                    .tables
-                    .actors()
-                    .keys()
-                    .any(|actor| actor.scope.starts_with(&scope))
-            {
-                return Err(TemplateFault::ChildrenAlsoDeclared.into());
-            }
             let addresses = expanded
                 .tables
                 .edges()
@@ -100,6 +108,9 @@ impl EpochCandidate {
                 .any(|actor| actor.scope.starts_with(&scope))
             {
                 return Err(TemplateFault::ParentAddressesChildren.into());
+            }
+            if let Some(row) = expanded.tables.first_below(&scope) {
+                return Err(TemplateFault::ChildrenAlsoDeclared { row }.into());
             }
             let start = expanded.tables.actors().len();
             let verbs = template
@@ -183,10 +194,6 @@ impl EpochCandidate {
                     } else {
                         ScopeRole::Concrete
                     },
-                    boundary: ScopeBoundary {
-                        inlets: vec![],
-                        outlets: vec![],
-                    },
                 },
             );
         }
@@ -219,9 +226,12 @@ fn placed(
         V::UpsertTemplate { .. } => return Err(TemplateFault::RegistrationOutsideRoot),
         V::UpsertActor {
             actor: mut key,
-            declaration,
+            mut declaration,
         } => {
             actor(&mut key);
+            for reference in &mut declaration.config_refs {
+                actor(&mut reference.from.0);
+            }
             V::UpsertActor {
                 actor: key,
                 declaration,
@@ -229,21 +239,9 @@ fn placed(
         }
         V::UpsertScope {
             scope: mut key,
-            mut declaration,
+            declaration,
         } => {
             scope(&mut key);
-            for binding in declaration
-                .boundary
-                .inlets
-                .iter_mut()
-                .chain(&mut declaration.boundary.outlets)
-            {
-                let old = binding.inner.1.clone();
-                endpoint(&mut binding.inner);
-                if binding.outer == old {
-                    binding.outer = binding.inner.1.clone();
-                }
-            }
             V::UpsertScope {
                 scope: key,
                 declaration,
@@ -297,7 +295,7 @@ fn placed(
                 PresentationOwner::Annotation(key) => scope(&mut key.scope),
             }
             match &mut presentation.anchor {
-                Some(Anchor::Relative { target, .. } | Anchor::Align { target, .. }) => {
+                Some(Some(Anchor::Relative { target, .. } | Anchor::Align { target, .. })) => {
                     actor(target)
                 }
                 _ => {}
@@ -307,13 +305,19 @@ fn placed(
                 presentation,
             }
         }
+        V::SetFlags {
+            actor: mut key,
+            flags,
+        } => {
+            actor(&mut key);
+            V::SetFlags { actor: key, flags }
+        }
         V::RetireActor { .. }
         | V::RetireEdge { .. }
         | V::RetireScope { .. }
         | V::MoveToScope { .. }
         | V::RetireExportMount { .. }
         | V::RetireAnnotation { .. }
-        | V::SetFlags { .. }
         | V::RetireTemplate { .. }
         | V::ReplaceAuthoringEnvironment { .. } => return Err(TemplateFault::NotAdmitted),
     })

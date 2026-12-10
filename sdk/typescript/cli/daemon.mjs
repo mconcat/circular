@@ -3,7 +3,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { spawn, spawnSync } from 'node:child_process';
-import { EXIT, TargetError, UsageError, claimPath, cliIdentity, parseFlags, programAbsent, requireState, siblingProgram, socketPath, writeJson } from './common.mjs';
+import { EXIT, TargetError, UsageError, claimPath, cleanlyRetired, cliIdentity, failure, failureReport, parseFlags, programAbsent, requireState, rootStateWords, shellQuote, siblingProgram, socketPath, writeJson } from './common.mjs';
 import { connect, plain, query, socketPresent, withSession } from './session.mjs';
 
 export const DAEMON_PROGRAM = 'circular-daemon';
@@ -16,25 +16,26 @@ export const usage = `usage: circular daemon start --state <dir> [--json]
        circular daemon install --state <dir>
        circular daemon uninstall --state <dir>
 
-start   launches ${DAEMON_PROGRAM} for this state, detached, with stdout and stderr appended to
-        the operating log below. A daemon that already answers is reported and left alone.
-        It answers once the daemon answers on its socket or its process ends, however long
-        the daemon's recovery takes; a refusal carries the operating log's last lines.
-stop    sends SIGTERM to the process holding this state's claim file and waits for that process
-        to actually leave. A daemon that is still there when the wait ends is reported, not
-        assumed gone. Stopping the process is not pausing a pipeline: use Pause for that.
+start   launches ${DAEMON_PROGRAM} in the background for this state directory and appends stdout
+        and stderr to the operating log below. If the daemon already responds, start reports it
+        and leaves it running. Otherwise, start waits for a socket response or for the process
+        to exit, with no startup time limit. On failure it shows the last lines of the log if
+        available.
+stop    sends SIGTERM to the process holding the state directory's claim file and waits for it
+        to exit. If it is still running when the wait ends, stop reports that. To pause a
+        pipeline, use Pause.
 restart is stop followed by start.
-status  separates running (a process holds the claim) from answering (daemon.health came back).
-logs    tails the daemon's own operating log. It is not the arrival journal: recorded arrivals
-        are read with the arrival queries, never from this file.
-install writes the per-user LaunchAgent that starts circular-daemon for this state; uninstall
-        removes it. Neither starts or stops a process, and neither touches state data. Both
-        exit with the registration executable's own code (0 done, 2 fix the request, 3 fix or
-        create the location).
+status  reports running if a process holds the claim and answering if the daemon responds to
+        both daemon.health and pipeline.roots.
+logs    shows the end of the daemon's operating log. Use the arrival queries to read recorded
+        arrivals from the journal.
+install writes the per-user LaunchAgent that starts circular-daemon for the specified state
+        directory. uninstall removes it. Both commands leave processes and state data alone and
+        return the registration exit code (0 for success, 2 for an invalid request, 3 to fix or
+        create the directory).
 
-The operating log is ~/Library/Logs/Circular/direct/<digest>.log — outside the state directory,
-at the same destination the desktop application uses for this state.
-Options come only from arguments; no environment variable supplies one.
+The desktop app and this command use the same log for this state directory, at
+~/Library/Logs/Circular/direct/<digest>.log.
 `;
 
 const ACTIONS = ['start', 'stop', 'restart', 'status', 'logs', 'install', 'uninstall'];
@@ -44,27 +45,95 @@ export function operatingLogPath(state, home = os.userInfo().homedir) {
   return path.join(home, 'Library', 'Logs', 'Circular', 'direct', `${digest}.log`);
 }
 
-export function holdingPid(state, run = spawnSync) {
+export function rootDiagnosticsPath(state, pipeline) {
+  return path.join(state, 'pipelines', pipeline, 'diagnostics.log');
+}
+
+const lookupFailed = message => Object.assign(new Error(`daemon.process: ${message}`), { code: 'daemon.process' });
+const processEnded = error => error?.code === 'ENOENT' || error?.code === 'ESRCH';
+const why = error => error?.code ?? error?.message;
+
+const processHost = () => ({ platform: os.platform(), spawnSync, readFileSync: fs.readFileSync, readdirSync: fs.readdirSync, statSync: fs.statSync });
+
+const HOLDER_LOOKUP = {
+  linux(claim, host) {
+    let target;
+    try { target = host.statSync(claim, { bigint: true }); }
+    catch (error) { if (error?.code === 'ENOENT') return []; throw error; }
+    let table;
+    try { table = host.readFileSync('/proc/locks', 'utf8'); }
+    catch (error) { throw lookupFailed(`could not read /proc/locks: ${why(error)}`); }
+    const candidates = new Set();
+    for (const line of table.split('\n')) {
+      const fields = line.trim().split(/\s+/);
+      if (fields[1] !== 'FLOCK') continue;
+      const [, , , access, pid, where] = fields;
+      const inode = /^[0-9a-f]+:[0-9a-f]+:(\d+)$/.exec(where ?? '')?.[1];
+      if (inode === undefined) throw lookupFailed(`unexpected /proc/locks line: ${line.trim()}`);
+      if (access !== 'WRITE' || BigInt(inode) !== target.ino) continue;
+      if (!/^[1-9]\d*$/.test(pid) || !Number.isSafeInteger(Number(pid)))
+        throw lookupFailed(`invalid PID in /proc/locks for ${claim}: ${line.trim()}`);
+      candidates.add(Number(pid));
+    }
+    return [...candidates].filter(pid => opensClaim(pid, target, host));
+  },
+  darwin(claim, host) {
+    const result = host.spawnSync('/usr/sbin/lsof', ['-t', '--', claim], { encoding: 'utf8', timeout: 5000 });
+    if (result.error) throw result.error;
+    const output = result.stdout?.trim();
+    if (result.status === 1 && output === '' && !result.stderr?.trim() && !result.signal) return [];
+    const pids = typeof output === 'string' ? output.split('\n').map(line => Number(line.trim())) : [];
+    if (result.status !== 0 || result.signal || result.stderr?.trim()
+      || pids.length === 0 || pids.some(pid => !Number.isSafeInteger(pid) || pid <= 0)) {
+      throw lookupFailed(`could not inspect ${claim} with lsof: ${result.stderr?.trim() || result.signal || `exit ${result.status}, invalid PID output`}`);
+    }
+    return pids;
+  },
+};
+
+function opensClaim(pid, target, host) {
+  let status;
+  try { status = host.readFileSync(`/proc/${pid}/status`, 'utf8'); }
+  catch (error) { if (processEnded(error)) return false; throw lookupFailed(`could not read /proc/${pid}/status: ${why(error)}`); }
+  const euid = /^Uid:\s+\d+\s+(\d+)/m.exec(status)?.[1];
+  if (euid === undefined) throw lookupFailed(`no valid effective UID in /proc/${pid}/status`);
+  if (BigInt(euid) !== target.uid) return false;
+  let fds;
+  try { fds = host.readdirSync(`/proc/${pid}/fd`); }
+  catch (error) { if (processEnded(error)) return false; throw lookupFailed(`could not list /proc/${pid}/fd: ${why(error)}`); }
+  for (const fd of fds) {
+    let opened;
+    try { opened = host.statSync(`/proc/${pid}/fd/${fd}`, { bigint: true }); }
+    catch (error) { if (error?.code === 'ENOENT') continue; throw lookupFailed(`could not inspect /proc/${pid}/fd/${fd}: ${why(error)}`); }
+    if (opened.dev === target.dev && opened.ino === target.ino) return true;
+  }
+  return false;
+}
+
+export function holdingPid(state, host = processHost()) {
   const claim = claimPath(state);
   if (!fs.existsSync(claim)) return null;
-  const result = run('/usr/sbin/lsof', ['-t', '--', claim], { encoding: 'utf8', timeout: 5000 });
-  if (result.error || typeof result.stdout !== 'string') return null;
-  const pids = result.stdout.split('\n').map(line => Number(line.trim())).filter(Number.isSafeInteger).filter(pid => pid > 0);
-  return pids.length ? pids[0] : null;
+  if (!Object.hasOwn(HOLDER_LOOKUP, host.platform)) throw lookupFailed(`cannot check the claim file on ${host.platform}`);
+  const pids = [...new Set(HOLDER_LOOKUP[host.platform](claim, host))];
+  if (pids.length > 1) throw lookupFailed(`possible holders of ${claim}: PIDs ${pids.join(', ')}`);
+  return pids[0] ?? null;
 }
 
 const alive = pid => { try { process.kill(pid, 0); return true; } catch (error) { return error.code === 'EPERM'; } };
 const sleep = ms => new Promise(resolve => { setTimeout(resolve, ms); });
 
 export async function healthOf(state, transport) {
-  if (!socketPresent(state)) return { answering: false, diagnostic: 'no socket file at this state' };
+  if (!socketPresent(state)) return { answering: false, diagnostic: 'daemon socket file missing' };
   try {
     return await withSession(state, async session => {
       const health = plain(await query(session, 'daemon.health'));
-      return { answering: true, health };
-    }, { transport });
+      const pipelines = plain((await query(session, 'pipeline.roots')).items);
+      return { answering: true, health, pipelines };
+    }, { transport, target: { kind: 'Daemon' } });
   } catch (error) {
-    return { answering: false, diagnostic: error.message };
+    const report = failureReport(error, { state });
+    return { answering: false, diagnostic: [report.text, report.next].filter(Boolean).join('\n'), cause: error,
+      ...(error.rejection || error.code === 'ESTABLISHMENT_REJECTED' ? { error: report.error } : {}) };
   }
 }
 
@@ -76,11 +145,18 @@ export function installedDaemon(launcher) {
   return { program: found.path, version, source: found.source };
 }
 
+export function daemonVersionFinding(program, version, missing = { detail: 'circular-daemon not found', remedy: null }) {
+  if (program === null) return missing;
+  if (!version) {
+    return { detail: 'circular-daemon version unavailable', remedy: `run ${shellQuote(program)} --version to check the executable` };
+  }
+  return { detail: version, remedy: null };
+}
+
 async function statusValue(state, launcher) {
   const pid = holdingPid(state);
   const reachable = await healthOf(state);
   const installed = installedDaemon(launcher);
-  const anchor = reachable.answering ? reachable.health?.anchor ?? null : null;
   return {
     state,
     running: pid !== null,
@@ -90,10 +166,10 @@ async function statusValue(state, launcher) {
     log: operatingLogPath(state),
     installedDaemon: installed.program,
     installedDaemonVersion: installed.version,
-    lifecycle: reachable.answering ? (anchor?.lifecycle ?? null) : null,
-    storage: reachable.answering ? (anchor?.storage ?? null) : null,
-    health: reachable.answering ? (reachable.health?.items ?? []) : null,
+    pipelines: reachable.answering ? reachable.pipelines : null,
     diagnostic: reachable.answering ? null : reachable.diagnostic,
+    ...(reachable.error && { error: reachable.error }),
+    ...(reachable.cause === undefined ? {} : { cause: plain(reachable.cause) }),
   };
 }
 
@@ -145,9 +221,9 @@ async function start(state, options, io, launcher) {
     : ended.error !== undefined
       ? `could not execute ${installed.program}: ${ended.error.message}`
       : ended.code === 4
-        ? 'another instance already holds this state'
+        ? 'daemon startup failed with exit code 4'
         : `the daemon did not publish its socket (${ended.code === null ? `signal ${ended.signal}` : `exit ${ended.code}`})`;
-  if (options.json) writeJson(io, { ...await statusValue(state, launcher), started: false, reason, logTail: tail });
+  if (options.json) writeJson(io, { ...await statusValue(state, launcher), started: false, reason, ...(answer?.error && { error: answer.error }), logTail: tail });
   else io.stderr.write(`circular daemon start: ${reason}; log ${log}\n${tail ?? ''}\n`);
   return EXIT.FAILED;
 }
@@ -157,7 +233,7 @@ async function stop(state, options, io, launcher) {
   if (pid === null) {
     const now = await statusValue(state, launcher);
     if (options.json) writeJson(io, { ...now, stopped: false, reason: 'no process holds this state' });
-    else io.stdout.write(`no daemon holds ${state}\n`);
+    else io.stdout.write(`no daemon process holds the claim for ${state}\n`);
     return EXIT.OK;
   }
   try { process.kill(pid, 'SIGTERM'); }
@@ -166,7 +242,7 @@ async function stop(state, options, io, launcher) {
     if (!alive(pid) && holdingPid(state) === null) {
       const now = await statusValue(state, launcher);
       if (options.json) writeJson(io, { ...now, stopped: true, reason: null, pid });
-      else io.stdout.write(`daemon ${pid} left ${state}\n`);
+      else io.stdout.write(`daemon ${pid} stopped for ${state}\n`);
       return EXIT.OK;
     }
     await sleep(100);
@@ -182,7 +258,7 @@ async function logs(state, options, io) {
   const lines = options.lines === undefined ? 200 : Number(options.lines);
   if (!Number.isSafeInteger(lines) || lines <= 0) throw new UsageError('--lines must be a positive integer');
   if (!fs.existsSync(file)) {
-    io.stderr.write(`circular daemon logs: no operating log at ${file}; a daemon started by launchd writes to its LaunchAgent log instead\n`);
+    io.stderr.write(`circular daemon logs: no operating log at ${file}. If launchd started the daemon, check its LaunchAgent log. If you started it in a terminal, check that terminal's stderr.\n`);
     return EXIT.FAILED;
   }
   io.stdout.write(`${logTail(file, lines)}`);
@@ -211,6 +287,21 @@ function registration(action, state, io, launcher) {
 }
 
 export async function main(argv, io = process, launcher = process.argv[1]) {
+  const reportError = error => {
+    if (error.rejection || ['SOCKET_MISSING', 'ESTABLISHMENT_REJECTED'].includes(error.code)) {
+      return failure(io, 'circular daemon', error, { ...options, argv });
+    }
+    const usageError = error instanceof UsageError;
+    if (argv.includes('--json')) writeJson(io, { error: plain({
+      code: error.code ?? (usageError ? 'UsageError' : error instanceof TargetError ? 'TargetError' : error.name),
+      message: error.message, hint: error.hint ?? null,
+    }) });
+    else {
+      const code = error.code != null && !error.message.startsWith(`${error.code}:`) ? `${error.code}: ` : '';
+      io.stderr.write(`circular daemon: ${code}${error.message}\n${usageError ? usage : ''}`);
+    }
+    return usageError ? EXIT.USAGE : EXIT.FAILED;
+  };
   let options;
   try {
     options = parseFlags(argv, {
@@ -219,11 +310,10 @@ export async function main(argv, io = process, launcher = process.argv[1]) {
     });
     if (options.help) { io.stdout.write(usage); return EXIT.OK; }
     if (options.positional.length !== 1 || !ACTIONS.includes(options.positional[0])) {
-      throw new UsageError(`one of ${ACTIONS.join('|')} is required`);
+      throw new UsageError(`choose one of ${ACTIONS.join(', ')}`);
     }
   } catch (error) {
-    io.stderr.write(`circular daemon: ${error.message}\n${usage}`);
-    return EXIT.USAGE;
+    return reportError(error);
   }
   const action = options.positional[0];
   try {
@@ -243,23 +333,41 @@ export async function main(argv, io = process, launcher = process.argv[1]) {
           `answering   ${value.answering ? 'yes' : `no (${value.diagnostic})`}`,
           `socket      ${value.socket}`,
           `cli         ${identity.version} (${identity.commit})`,
-          `daemon      ${value.installedDaemonVersion ?? 'not installed'} (installed binary${value.installedDaemon ? ` ${value.installedDaemon}` : ''})`,
-          `lifecycle   ${value.answering ? (value.lifecycle ?? 'none') : 'unknown'}`,
-          `health      ${value.answering ? `${value.health.length} actor row(s)` : 'unknown'}`,
-          `recorder    ${value.answering ? (value.storage === null ? 'standing' : `stopped (code ${value.storage})`) : 'unknown'}`,
+          `daemon      ${daemonVersionFinding(value.installedDaemon, value.installedDaemonVersion).detail}${value.installedDaemon ? ` (installed binary ${value.installedDaemon})` : ''}`,
+          ...(value.answering ? (value.pipelines.length ? value.pipelines.map(root => `pipeline    ${root.project ?? `site ${root.site}`}  ${rootStateWords(root).join('  ')}`
+            + (root.failure === null ? '' : cleanlyRetired(root)
+              ? `  (code ${root.failure}, ${root.failure_detail?.code})`
+              : `  failed (code ${root.failure}, ${root.failure_detail?.code})`)
+            + (root.name == null ? '' : `  ${JSON.stringify(root.name)}`)) : ['pipeline    none listed'])
+            : ['pipeline    unknown']),
           `log         ${value.log}`,
         ].join('\n') + '\n');
       }
-      return value.answering ? EXIT.OK : EXIT.FAILED;
+      return value.answering && value.pipelines.every(root => root.failure === null || cleanlyRetired(root))
+        ? EXIT.OK : EXIT.FAILED;
     }
     if (action === 'start') return await start(state, options, io, launcher);
     if (action === 'stop') return await stop(state, options, io, launcher);
-    const stopped = await stop(state, options, io, launcher);
-    if (stopped !== EXIT.OK) return stopped;
-    return await start(state, options, io, launcher);
+    if (!options.json) {
+      const stopped = await stop(state, options, io, launcher);
+      if (stopped !== EXIT.OK) return stopped;
+      return await start(state, options, io, launcher);
+    }
+    let stopOut = '';
+    const stopIo = { ...io, stdout: { write: chunk => { stopOut += chunk; } } };
+    const stopped = await stop(state, options, stopIo, launcher);
+    if (stopped !== EXIT.OK) {
+      io.stdout.write(stopOut);
+      return stopped;
+    }
+    let startOut = '';
+    const startIo = { ...io, stdout: { write: chunk => { startOut += chunk; } } };
+    const started = await start(state, options, startIo, launcher);
+    const stopValue = JSON.parse(stopOut);
+    const startValue = JSON.parse(startOut);
+    writeJson(io, { ...startValue, stopped: stopValue.stopped, previousPid: stopValue.pid ?? null });
+    return started;
   } catch (error) {
-    if (error instanceof UsageError) { io.stderr.write(`circular daemon: ${error.message}\n${usage}`); return EXIT.USAGE; }
-    io.stderr.write(`circular daemon: ${error.message}\n`);
-    return EXIT.FAILED;
+    return reportError(error);
   }
 }

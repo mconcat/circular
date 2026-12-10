@@ -5,7 +5,8 @@ use std::fmt;
 use std::marker::PhantomData;
 use std::path::{Component, Path, PathBuf};
 
-use crate::effect::{NotificationChannel, ProgramName};
+use crate::EffectFailure;
+use crate::effect::{HttpHeader, HttpUrl, NotificationChannel, ProgramName};
 use crate::{AgentHarnessName, PeerAdapterName, PeerAddress, PeerDisplayName, PeerRealmId};
 
 mod sealed {
@@ -19,7 +20,7 @@ pub trait EffectCapability: sealed::Sealed + 'static {
 }
 
 macro_rules! define_effect_capabilities {
-    ($($name:ident),+ $(,)?) => {
+    ($($name:ident => $wire:literal),+ $(,)?) => {
         #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
         pub enum Capability {
             $($name),+
@@ -35,7 +36,38 @@ macro_rules! define_effect_capabilities {
                     $(Self::$name => stringify!($name)),+
                 }
             }
+
+            #[must_use]
+            pub fn from_name(name: &str) -> Option<Self> {
+                match name {
+                    $(stringify!($name) => Some(Self::$name),)+
+                    _ => None,
+                }
+            }
+
+            #[must_use]
+            pub const fn wire_name(self) -> &'static str {
+                match self {
+                    $(Self::$name => $wire),+
+                }
+            }
+
+            #[must_use]
+            pub fn from_wire_name(name: &str) -> Option<Self> {
+                match name {
+                    $($wire => Some(Self::$name),)+
+                    _ => None,
+                }
+            }
         }
+
+        const _: () = {
+            #[deny(unreachable_patterns)]
+            let _ = |name: &str| match name {
+                $($wire => (),)+
+                _ => (),
+            };
+        };
 
         impl ::std::fmt::Display for Capability {
             fn fmt(&self, formatter: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {
@@ -57,23 +89,23 @@ macro_rules! define_effect_capabilities {
 }
 
 define_effect_capabilities! {
-    HttpFetch,
-    NetworkOutbound,
-    NetworkListen,
-    FsRead,
-    FsWrite,
-    ProcessSpawn,
-    UserNotify,
-    PeerConnect,
-    ApprovalRequest,
-    CivilTime,
-    HostedDelegation,
-    AgentHarness,
-    ModelProvider,
-    PeerDiscover,
-    PeerSend,
-    PeerAdvertise,
-    PeerReceive,
+    HttpFetch => "http_fetch",
+    NetworkOutbound => "network_outbound",
+    NetworkListen => "network_listen",
+    FsRead => "fs_read",
+    FsWrite => "fs_write",
+    ProcessSpawn => "process_spawn",
+    UserNotify => "user_notify",
+    PeerConnect => "peer_connect",
+    ApprovalRequest => "approval_request",
+    CivilTime => "civil_time",
+    HostedDelegation => "hosted_delegation",
+    AgentHarness => "agent_harness",
+    ModelProvider => "model_provider",
+    PeerSend => "peer_send",
+    PeerAdvertise => "peer_advertise",
+    PeerReceive => "peer_receive",
+    Edit => "edit",
 }
 
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
@@ -126,31 +158,52 @@ impl<C: EffectCapability, P> CapabilityGrant<C, P> {
     }
 }
 
+pub type EditGrant = CapabilityGrant<Edit, ()>;
+
+impl CapabilityGrant<Edit, ()> {
+    #[must_use]
+    pub const fn edit() -> Self {
+        Self {
+            parameters: (),
+            capability: PhantomData,
+        }
+    }
+}
+
+pub trait EditAuthorityBearer {
+    fn edit_authority(&self) -> Option<Granted<Edit>>;
+}
+
 pub trait AgentHarnessAuthorityBearer {
     fn agent_harness_authority(&self) -> Option<Granted<AgentHarness>>;
 }
 
 pub trait FilesystemAuthorityBearer {
-    fn fs_read_authority(&self) -> Option<Granted<FsRead>>;
+    fn fs_read_authority(&self, path: &NormalizedPath) -> Result<Granted<FsRead>, EffectFailure>;
 
-    fn fs_write_authority(&self) -> Option<Granted<FsWrite>>;
+    fn fs_write_authority(&self, path: &NormalizedPath) -> Result<Granted<FsWrite>, EffectFailure>;
 }
 
 pub trait ProcessAuthorityBearer {
-    fn process_spawn_authority(&self) -> Option<Granted<ProcessSpawn>>;
+    fn process_spawn_authority(
+        &self,
+        program: &ProgramName,
+    ) -> Result<Granted<ProcessSpawn>, EffectFailure>;
 }
 
 pub trait UserNotifyAuthorityBearer {
-    fn user_notify_authority(&self) -> Option<Granted<UserNotify>>;
+    fn user_notify_authority(&self, channel: &NotificationChannel) -> Option<Granted<UserNotify>>;
 }
 
 pub trait HttpFetchAuthorityBearer {
-    fn http_fetch_authority(&self) -> Option<Granted<HttpFetch>>;
+    fn http_fetch_authority(
+        &self,
+        url: &HttpUrl,
+        headers: &[HttpHeader],
+    ) -> Option<Granted<HttpFetch>>;
 }
 
 pub trait PeerAuthorityBearer {
-    fn peer_discover_authority(&self) -> Option<Granted<PeerDiscover>>;
-
     fn peer_send_authority(&self) -> Option<Granted<PeerSend>>;
 
     fn peer_advertise_authority(&self) -> Option<Granted<PeerAdvertise>>;
@@ -165,38 +218,50 @@ impl AgentHarnessAuthorityBearer for () {
 }
 
 impl FilesystemAuthorityBearer for () {
-    fn fs_read_authority(&self) -> Option<Granted<FsRead>> {
-        None
+    fn fs_read_authority(&self, _path: &NormalizedPath) -> Result<Granted<FsRead>, EffectFailure> {
+        Err(EffectFailure::ParameterDenied {
+            capability: Capability::FsRead,
+        })
     }
 
-    fn fs_write_authority(&self) -> Option<Granted<FsWrite>> {
-        None
+    fn fs_write_authority(
+        &self,
+        _path: &NormalizedPath,
+    ) -> Result<Granted<FsWrite>, EffectFailure> {
+        Err(EffectFailure::ParameterDenied {
+            capability: Capability::FsWrite,
+        })
     }
 }
 
 impl ProcessAuthorityBearer for () {
-    fn process_spawn_authority(&self) -> Option<Granted<ProcessSpawn>> {
-        None
+    fn process_spawn_authority(
+        &self,
+        _program: &ProgramName,
+    ) -> Result<Granted<ProcessSpawn>, EffectFailure> {
+        Err(EffectFailure::ParameterDenied {
+            capability: Capability::ProcessSpawn,
+        })
     }
 }
 
 impl UserNotifyAuthorityBearer for () {
-    fn user_notify_authority(&self) -> Option<Granted<UserNotify>> {
+    fn user_notify_authority(&self, _channel: &NotificationChannel) -> Option<Granted<UserNotify>> {
         None
     }
 }
 
 impl HttpFetchAuthorityBearer for () {
-    fn http_fetch_authority(&self) -> Option<Granted<HttpFetch>> {
+    fn http_fetch_authority(
+        &self,
+        _url: &HttpUrl,
+        _headers: &[HttpHeader],
+    ) -> Option<Granted<HttpFetch>> {
         None
     }
 }
 
 impl PeerAuthorityBearer for () {
-    fn peer_discover_authority(&self) -> Option<Granted<PeerDiscover>> {
-        None
-    }
-
     fn peer_send_authority(&self) -> Option<Granted<PeerSend>> {
         None
     }
@@ -402,26 +467,6 @@ impl PeerRealmScope {
     }
 }
 
-/// Finite exact realm set used by discovery grants.
-#[derive(Clone, Debug, Default, Eq, PartialEq)]
-pub struct PeerRealmScopes(BTreeSet<PeerRealmScope>);
-
-impl PeerRealmScopes {
-    #[must_use]
-    pub fn exact(scopes: impl IntoIterator<Item = PeerRealmScope>) -> Self {
-        Self(scopes.into_iter().collect())
-    }
-
-    #[must_use]
-    pub fn allows(&self, candidate: &PeerRealmScope) -> bool {
-        self.0.contains(candidate)
-    }
-
-    pub fn iter(&self) -> impl ExactSizeIterator<Item = &PeerRealmScope> {
-        self.0.iter()
-    }
-}
-
 /// Send authority over exact addresses or every address in one adapter realm.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct PeerTargetScopes {
@@ -562,7 +607,6 @@ impl PeerSenderScopes {
     }
 }
 
-pub type PeerDiscoverGrant = CapabilityGrant<PeerDiscover, PeerRealmScopes>;
 pub type PeerSendGrant = CapabilityGrant<PeerSend, PeerTargetScopes>;
 pub type PeerAdvertiseGrant = CapabilityGrant<PeerAdvertise, PeerAdvertisementScopes>;
 pub type PeerReceiveGrant = CapabilityGrant<PeerReceive, PeerSenderScopes>;
@@ -699,12 +743,23 @@ impl HttpHosts {
 }
 
 pub type HttpFetchGrant = CapabilityGrant<HttpFetch, HttpHosts>;
+pub type NetworkListenGrant = CapabilityGrant<NetworkListen, std::net::SocketAddr>;
 
 impl CapabilityGrant<HttpFetch, HttpHosts> {
     #[must_use]
     pub const fn http_fetch(hosts: HttpHosts) -> Self {
         Self {
             parameters: hosts,
+            capability: PhantomData,
+        }
+    }
+}
+
+impl CapabilityGrant<NetworkListen, std::net::SocketAddr> {
+    #[must_use]
+    pub const fn network_listen(listen: std::net::SocketAddr) -> Self {
+        Self {
+            parameters: listen,
             capability: PhantomData,
         }
     }
@@ -735,16 +790,6 @@ impl CapabilityGrant<AgentHarness, AgentHarnessNames> {
     pub fn agent_harness(names: impl IntoIterator<Item = AgentHarnessName>) -> Self {
         Self {
             parameters: AgentHarnessNames::new(names),
-            capability: PhantomData,
-        }
-    }
-}
-
-impl CapabilityGrant<PeerDiscover, PeerRealmScopes> {
-    #[must_use]
-    pub fn peer_discover(scopes: impl IntoIterator<Item = PeerRealmScope>) -> Self {
-        Self {
-            parameters: PeerRealmScopes::exact(scopes),
             capability: PhantomData,
         }
     }
@@ -1020,7 +1065,7 @@ impl<T, A: CompleteAccessBoundary> ProcessSpawnParameters<T, A> {
 
 pub type ProcessSpawnGrant<T, A> = CapabilityGrant<ProcessSpawn, ProcessSpawnParameters<T, A>>;
 
-pub type WorkspaceProcessAccess = AccessBoundary<PathScopes, (), (), ()>;
+pub type WorkspaceProcessAccess = AccessBoundary<PathScopes, Vec<crate::EgressEntry>, (), ()>;
 pub type WorkspaceProcessGrant = ProcessSpawnGrant<ProcessTargets, WorkspaceProcessAccess>;
 
 impl CapabilityGrant<ProcessSpawn, ProcessSpawnParameters<ProcessTargets, WorkspaceProcessAccess>> {
@@ -1028,6 +1073,7 @@ impl CapabilityGrant<ProcessSpawn, ProcessSpawnParameters<ProcessTargets, Worksp
     pub fn workspace_process(
         targets: ProcessTargets,
         files: PathScopes,
+        egress: Vec<crate::EgressEntry>,
         ceilings: ResourceCeilings,
     ) -> Self {
         Self::process_spawn(
@@ -1035,7 +1081,7 @@ impl CapabilityGrant<ProcessSpawn, ProcessSpawnParameters<ProcessTargets, Worksp
             IsolationBoundary::new(
                 AccessBoundary::new(
                     AccessAllowance::Allowed(files),
-                    AccessAllowance::None,
+                    AccessAllowance::Allowed(egress),
                     AccessAllowance::None,
                     AccessAllowance::None,
                 ),

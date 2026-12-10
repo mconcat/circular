@@ -1,0 +1,215 @@
+/* Local assets: identical TTF files are available to a native renderer. */
+@font-face {
+  font-family: "Circular Pretendard";
+  src: url("../fonts/PretendardVariable.ttf") format("truetype");
+  font-weight: 45 930;
+  font-display: swap;
+}
+@font-face {
+  font-family: "Circular Geist Mono";
+  src: url("../fonts/GeistMonoVariable.ttf") format("truetype");
+  font-weight: 100 900;
+  font-display: swap;
+}
+
+:root, .fill-sk .ins-print {
+  --paper:var(--print-surface, #dadde0);
+  --paper2:var(--print-surface, #e3e6e9);
+  --ink:var(--print-ink, #14161b);
+  --ink2:var(--print-ink, #585e6a);
+  --ink3:var(--print-ink, #959ba6);
+  --panel:var(--print-surface, #ffffff);
+  --term:var(--print-surface, #161a21);
+  --term-fg:var(--print-ink, #d4d8e0);
+  --term-dim:var(--print-ink, #7a8392);
+  --wire:var(--print-ink, #14161b);
+  --track:var(--print-surface, #e1e4e9);
+  --knob:var(--print-surface, #ffffff);
+  --none:var(--print-surface, #e1e4e8);
+  --hum-ink:var(--print-ink, #1b1406);
+  --k-req:var(--print-ink, #3f46d2);
+  --k-pass:var(--print-ink, #168a53);
+  --k-block:var(--print-ink, #d63a3f);
+  --k-moved:var(--print-ink, #2a8fb4);
+  --k-hum:var(--print-ink, #e0a41e);
+  --k-sig:var(--print-ink, #9c3f9a);
+  --kt-req:var(--print-ink, #3f46d2);
+  --kt-pass:var(--print-ink, #037041);
+  --kt-block:var(--print-ink, #ba272f);
+  --kt-moved:var(--print-ink, #046988);
+  --kt-hum:var(--print-ink, #805b02);
+  --kt-sig:var(--print-ink, #973d95);
+  --tk-req:var(--print-ink, #8796f2);
+  --tk-pass:var(--print-ink, #49c488);
+  --tk-block:var(--print-ink, #ec5a4a);
+  --tk-moved:var(--print-ink, #5dc1df);
+  --tk-hum:var(--print-ink, #e9be55);
+  --tk-sig:var(--print-ink, #d07bcc);
+  --shadow-c:var(--print-shadow, rgba(24,30,46,.20));
+  --shadow-ink:var(--print-shadow, rgb(24,30,46));
+  --term-head:var(--print-ink, #d4d8e0);
+}
+:root {
+  --line:rgba(20,22,27,.12);
+  --term-line:rgba(0,0,0,0);
+  --wire-a:.32;
+  --wire-head-a:.62;
+  --tint:.14;
+  --grid-k:1;
+  --vig-in:rgba(255,255,255,.08);
+  --vig-out:rgba(18,24,30,.08);
+  --ground-name-a:.78;
+  --shadow:0 5px 16px var(--shadow-c);
+  --sans: "Circular Pretendard", system-ui, sans-serif;
+  --mono: "Circular Geist Mono", "Circular Pretendard", ui-monospace, monospace;
+  --fs-read:12px;
+  --lh-read:16px;
+  --fs-term:11.5px;
+  --lh-term:16px;
+  --fs-grain:7.5px;
+  --lh-grain:9.5px;
+  --hero-max:72px;
+  --hero-kh:.6;
+  --hero-kw:.42;
+  --hero-track:-.065em;
+  color-scheme:light;
+}
+:root[data-theme="dark"], :root[data-theme="dark"] .fill-sk .ins-print {
+  --paper:var(--print-surface, #0d0f13);
+  --paper2:var(--print-surface, #161922);
+  --ink:var(--print-ink, #e8eaee);
+  --ink2:var(--print-ink, #9aa1ad);
+  --ink3:var(--print-ink, #5d6470);
+  --panel:var(--print-surface, #20242c);
+  --term:var(--print-surface, #0a0c10);
+  --term-fg:var(--print-ink, #d1d6df);
+  --term-dim:var(--print-ink, #7a8392);
+  --wire:var(--print-ink, #e8eaee);
+  --track:var(--print-surface, #2f333d);
+  --knob:var(--print-surface, #20242c);
+  --none:var(--print-surface, #2b2f39);
+  --hum-ink:var(--print-ink, #1b1406);
+  --k-req:var(--print-ink, #8796f2);
+  --k-pass:var(--print-ink, #49c488);
+  --k-block:var(--print-ink, #ec5a4a);
+  --k-moved:var(--print-ink, #5dc1df);
+  --k-hum:var(--print-ink, #e9be55);
+  --k-sig:var(--print-ink, #d07bcc);
+  --kt-req:var(--print-ink, #8796f2);
+  --kt-pass:var(--print-ink, #49c488);
+  --kt-block:var(--print-ink, #f58474);
+  --kt-moved:var(--print-ink, #5dc1df);
+  --kt-hum:var(--print-ink, #e9be55);
+  --kt-sig:var(--print-ink, #d07bcc);
+  --shadow-c:var(--print-shadow, rgba(0,0,0,.55));
+  --shadow-ink:var(--print-shadow, rgb(0,0,0));
+  --term-head:var(--print-ink, #d1d6df);
+}
+:root[data-theme="dark"] {
+  --line:rgba(255,255,255,.10);
+  --term-line:rgba(255,255,255,.10);
+  --grid-k:.6;
+  --vig-in:rgba(255,255,255,.03);
+  --vig-out:rgba(0,0,0,.18);
+  --ground-name-a:.7;
+  --shadow:0 6px 18px var(--shadow-c);
+  color-scheme:dark;
+}
+
+:root, .fill-sk .ins-print {
+  --well:var(--print-surface, #eaeef5);
+  --well-hi:var(--print-surface, #dfe5f0);
+  --bezel:var(--print-surface, #e4e9f2);
+  --em-core:var(--print-ink, #0d8a5e);
+  --em-halo:var(--print-shadow, rgba(13,138,94,.22));
+  --em-fill:var(--print-surface, rgba(13,138,94,.10));
+  --em-age-0:var(--print-ink, #10a36f);
+  --em-age-1:var(--print-ink, rgba(16,163,111,.72));
+  --em-age-2:var(--print-ink, rgba(16,163,111,.38));
+  --em-age-3:var(--print-ink, rgba(82,88,102,.24));
+}
+:root {
+  --well-rim:rgba(20,22,27,.13);
+  --wave-grid:rgba(20,22,27,.08);
+}
+:root[data-theme="dark"], :root[data-theme="dark"] .fill-sk .ins-print {
+  --well:var(--print-surface, #13161c);
+  --well-hi:var(--print-surface, #252b36);
+  --bezel:var(--print-surface, #262b35);
+  --em-core:var(--print-ink, #7ef0c1);
+  --em-halo:var(--print-shadow, rgba(74,222,160,.25));
+  --em-fill:var(--print-surface, rgba(74,222,160,.11));
+  --em-age-0:var(--print-ink, #6ee7b7);
+  --em-age-1:var(--print-ink, rgba(94,212,164,.72));
+  --em-age-2:var(--print-ink, rgba(94,212,164,.36));
+  --em-age-3:var(--print-ink, rgba(148,163,184,.22));
+}
+:root[data-theme="dark"] {
+  --well-rim:rgba(255,255,255,.11);
+  --wave-grid:rgba(255,255,255,.07);
+}
+
+:is(.ins, .print-ladder):not(:where(.ins-print *)), .fill-sk {
+  --pr1:color-mix(in srgb,var(--ink) 16%,transparent);--pr2:color-mix(in srgb,var(--ink) 34%,transparent);--pr3:color-mix(in srgb,var(--ink) 75%,transparent);
+  --flap:color-mix(in srgb,var(--ink) 6%,transparent);--fold:color-mix(in srgb,var(--ink) 20%,transparent);--rowh:color-mix(in srgb,var(--ink) 5.5%,transparent);--rowp:color-mix(in srgb,var(--ink) 12%,transparent)}
+:root[data-theme="dark"] .ins:not(:where(.ins-print *)), :root[data-theme="dark"] .fill-sk {
+  --flap:color-mix(in srgb,var(--ink) 8%,transparent);--rowh:color-mix(in srgb,var(--ink) 6%,transparent)}
+
+html, body {
+  height: 100%;
+  margin: 0;
+  overflow: hidden;
+  background: var(--paper);
+}
+body {
+  font: 400 var(--fs-read)/var(--lh-read) var(--sans);
+  color: var(--ink);
+  overscroll-behavior: none;
+  -webkit-font-smoothing: antialiased;
+  word-break: keep-all;
+}
+/* The stage clips and never scrolls: the camera moves what is on it (core.mjs). `clip`, not `hidden`, so it is no
+   scroll container the browser could scroll to bring a field's caret or the element Tab reaches into view. */
+.float-stage {
+  position: fixed;
+  inset: 0;
+  overflow: clip;
+  touch-action: none;
+  user-select: none;
+  -webkit-user-select: none;
+  background: var(--paper);
+  cursor: default;
+  isolation: isolate;
+}
+.float-stage[data-owner="canvas"]::after { content: ""; position: absolute; inset: 0; z-index: 2147482001;
+  pointer-events: none; border-radius: 8px; box-shadow: inset 0 0 0 1.5px var(--ink); }
+.float-stage.panning { cursor: grabbing; }
+.float-stage canvas.layer {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  pointer-events: none;
+}
+.float-bg { z-index: 0; }
+.float-wires { z-index: 1; }
+.float-fg { z-index: 2; }
+.float-nodes {
+  position: absolute;
+  inset: 0;
+  z-index: 3;
+  pointer-events: none;
+}
+.float-observation {
+  position: absolute;
+  left: calc(9px + env(safe-area-inset-left, 0px));
+  bottom: calc(9px + max(env(safe-area-inset-bottom, 0px), var(--vv-bottom, 0px)));
+  pointer-events: none;
+}
+.float-observation, .float-hands, .float-answer, .float-sheets { z-index: 2147482001; }
+.float-observation, .float-answer {
+  padding: 2px 6px;
+  font: 400 var(--fs-read)/var(--lh-read) var(--sans);
+  color: var(--ink);
+  background: var(--paper2);
+}

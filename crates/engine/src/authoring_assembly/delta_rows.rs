@@ -12,7 +12,7 @@ use super::tables::{Change, Delta};
 use super::verb::ContentKind;
 
 #[derive(Clone, Debug, PartialEq)]
-pub(super) enum RowKey {
+pub enum RowKey {
     Template(Name),
     Scope(Vec<ScopeSegment>),
     Actor(PlanActorKey),
@@ -30,12 +30,20 @@ impl RowKey {
     pub(super) fn within(&self, scope: &[ScopeSegment]) -> bool {
         match self {
             Self::Template(_) => scope.is_empty(),
-            Self::Scope(own) => own.len() > scope.len() && layer_within(own, scope),
-            Self::Actor(key) => layer_within(&key.scope, scope),
-            Self::Presentation(key) => layer_within(key.scope(), scope),
-            Self::Edge(key) => layer_within(&key.from.0.scope, scope),
-            Self::Export(key) => layer_within(&key.scope, scope),
-            Self::Annotation(key) => layer_within(&key.scope, scope),
+            Self::Scope(own) if own.len() <= scope.len() => false,
+            _ => layer_within(self.layer(), scope),
+        }
+    }
+
+    pub(super) fn layer(&self) -> &[ScopeSegment] {
+        match self {
+            Self::Template(_) => &[],
+            Self::Scope(own) => own,
+            Self::Actor(key) => &key.scope,
+            Self::Presentation(key) => key.scope(),
+            Self::Edge(key) => &key.from.0.scope,
+            Self::Export(key) => &key.scope,
+            Self::Annotation(key) => &key.scope,
         }
     }
 
@@ -66,31 +74,72 @@ impl RowKey {
         }
     }
 
-    fn retire(&self) -> Result<Value, FoldRejection> {
-        let (kind, (field, value)) = match self {
-            Self::Template(_) => (ContentKind::RetireTemplate, self.place()),
-            Self::Scope(_) => (ContentKind::RetireScope, self.place()),
-            Self::Actor(_) => (ContentKind::RetireActor, self.place()),
-            Self::Presentation(owner) => {
-                return match owner {
-                    PresentationOwner::Actor(key) => Self::Actor(key.clone()),
-                    PresentationOwner::Annotation(key) => Self::Annotation(key.clone()),
-                }
-                .retire();
+    fn retired_by(&self) -> (ContentKind, Self) {
+        let kind = match self {
+            Self::Template(_) => ContentKind::RetireTemplate,
+            Self::Scope(_) => ContentKind::RetireScope,
+            Self::Actor(_) => ContentKind::RetireActor,
+            Self::Presentation(PresentationOwner::Actor(key)) => {
+                return Self::Actor(key.clone()).retired_by();
             }
-            Self::Edge(_) => (ContentKind::RetireEdge, self.place()),
-            Self::Export(_) => (ContentKind::RetireExportMount, self.place()),
-            Self::Annotation(_) => (ContentKind::RetireAnnotation, self.place()),
+            Self::Presentation(PresentationOwner::Annotation(key)) => {
+                return Self::Annotation(key.clone()).retired_by();
+            }
+            Self::Edge(_) => ContentKind::RetireEdge,
+            Self::Export(_) => ContentKind::RetireExportMount,
+            Self::Annotation(_) => ContentKind::RetireAnnotation,
         };
+        (kind, self.clone())
+    }
+
+    fn retire(&self) -> Result<Value, FoldRejection> {
+        let (kind, owner) = self.retired_by();
+        let (field, value) = owner.place();
         Value::object([("kind", Value::string(kind.as_str())), (field, value)])
             .map_err(|error| FoldRejection::SnapshotEncode(format!("delta row: {error:?}")))
     }
+}
 
-    fn put(&self, item: Value) -> Result<Value, FoldRejection> {
+impl std::fmt::Display for RowKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        use circular_core::spelling::{ScopeText, actor};
+        match self {
+            Self::Template(name) => write!(f, "template `{}`", name.as_str())?,
+            Self::Scope(scope) => write!(f, "{}", ScopeText(scope))?,
+            Self::Actor(key) => write!(f, "actor `{key}`")?,
+            Self::Edge(key) => write!(
+                f,
+                "wire `{}.{} -> {}.{}`",
+                key.from.0, key.from.1, key.to.0, key.to.1
+            )?,
+            Self::Export(key) => write!(f, "export mount `{key}`")?,
+            Self::Annotation(key) => {
+                write!(f, "annotation `{}`", actor(&key.scope, &key.local))?;
+            }
+            Self::Presentation(PresentationOwner::Actor(key)) => {
+                write!(f, "presentation of actor `{key}`")?;
+            }
+            Self::Presentation(PresentationOwner::Annotation(key)) => write!(
+                f,
+                "presentation of annotation `{}`",
+                actor(&key.scope, &key.local)
+            )?,
+        }
+        let whom = match self {
+            Self::Presentation(PresentationOwner::Actor(_)) => "the actor",
+            Self::Presentation(PresentationOwner::Annotation(_)) => "the annotation",
+            _ => "it",
+        };
+        write!(f, ". Retire {whom} with {}", self.retired_by().0.as_str())
+    }
+}
+
+impl RowKey {
+    pub(super) fn put(&self, item: Value) -> Result<Value, FoldRejection> {
         let (field, value) = self.place();
         let Value::Object(object) = item else {
             return Err(FoldRejection::SnapshotEncode(
-                "a snapshot item is an object".to_owned(),
+                "snapshot item must be an object".to_owned(),
             ));
         };
         let mut fields = object.into_map();
@@ -99,7 +148,7 @@ impl RowKey {
     }
 }
 
-fn local_key_value(scope: &[ScopeSegment], local: &str) -> Value {
+pub(super) fn local_key_value(scope: &[ScopeSegment], local: &str) -> Value {
     plan_actor_key_value(&PlanActorKey {
         scope: scope.to_vec(),
         local: ActorLocal::parse(local),
@@ -153,41 +202,27 @@ fn reach(delta: &Delta) -> Vec<RowKey> {
     keys
 }
 
-pub(super) fn lower(
+pub(super) fn materialize_reached(
     delta: &Delta,
     scope: &[ScopeSegment],
-    items: Vec<(RowKey, Value)>,
+    mut materialize: impl FnMut(&RowKey) -> Result<bool, FoldRejection>,
 ) -> Result<Vec<Value>, FoldRejection> {
-    let mut gone: Vec<RowKey> = Vec::new();
-    let mut put: Vec<RowKey> = Vec::new();
-    for key in reach(delta).into_iter().filter(|key| key.within(scope)) {
-        if items.iter().any(|(item, _)| item == &key) {
-            put.push(key);
+    let keys: Vec<_> = reach(delta)
+        .into_iter()
+        .filter(|key| key.within(scope))
+        .collect();
+    let mut gone = Vec::new();
+    for key in &keys {
+        if materialize(key)? {
             continue;
         }
-        let key = match key {
-            RowKey::Presentation(owner) => {
-                let row = match owner {
-                    PresentationOwner::Actor(key) => RowKey::Actor(key),
-                    PresentationOwner::Annotation(key) => RowKey::Annotation(key),
-                };
-                put.push(row.clone());
-                row
+        let (_, owner) = key.retired_by();
+        if !gone.contains(&owner) {
+            if matches!(key, RowKey::Presentation(_)) && !keys.contains(&owner) {
+                materialize(&owner)?;
             }
-            key => key,
-        };
-        if !gone.contains(&key) {
-            gone.push(key);
+            gone.push(owner);
         }
     }
-    let mut rows = gone
-        .iter()
-        .map(RowKey::retire)
-        .collect::<Result<Vec<_>, _>>()?;
-    for (key, item) in items {
-        if put.contains(&key) {
-            rows.push(key.put(item)?);
-        }
-    }
-    Ok(rows)
+    gone.iter().map(RowKey::retire).collect()
 }

@@ -22,7 +22,7 @@ export declare class CanonicalFrameError extends Error {
   readonly code: string;
 }
 
-/** One frame's bytes. */
+/** The channel, operation, segment tag, and body to encode in a frame. */
 export interface CanonicalFrameParts {
   readonly channel: number;
   readonly operation: number;
@@ -33,7 +33,7 @@ export interface CanonicalFrameParts {
 /** Encodes one frame. */
 export declare function encodeCanonicalFrame(parts: CanonicalFrameParts): Uint8Array;
 
-/** Bounds a message and splits it into the frames that carry it. */
+/** Checks the message size and splits the message into frames. */
 export declare function encodeMessageFrames(
   channel: number,
   message: Uint8Array,
@@ -43,10 +43,10 @@ export declare function encodeMessageFrames(
 /** Reads a byte stream into complete messages. */
 export declare class OwnerLocalFrameReader {
   constructor(options?: { readonly maximumMessageBytes?: number });
-  /** Adds bytes and returns every message they completed. */
+  /** Adds a chunk of bytes and returns all messages completed by that chunk. */
   push(chunk: Uint8Array): readonly Uint8Array[];
-  /** Bytes held that do not yet complete a frame. */
+  /** Number of buffered bytes in an incomplete frame. */
   readonly pending: number;
-  /** Whether a message is half-arrived. */
+  /** Whether the reader is waiting for more fragments of a message. */
   readonly collecting: boolean;
 }

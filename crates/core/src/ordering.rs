@@ -164,13 +164,18 @@ impl Hlc {
 }
 
 /// Monotonic identity of an accepted graph revision inside one standing run.
+///
+/// `0` is the empty topology a created pipeline stands at before its first accepted edit.
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub struct RevisionEpochId(u64);
 
 impl RevisionEpochId {
+    /// The empty topology: a created pipeline's System stands here until it accepts an edit.
+    pub const EMPTY: Self = Self(0);
+
     #[must_use]
-    pub const fn new(value: u64) -> Option<Self> {
-        if value == 0 { None } else { Some(Self(value)) }
+    pub const fn new(value: u64) -> Self {
+        Self(value)
     }
 
     #[must_use]
@@ -436,6 +441,22 @@ impl<P: ProducerIdentity> StampIssuer<P> {
         )
     }
 
+    pub fn issue_system_arrival<'a>(
+        &mut self,
+        sample: Tick,
+        producer: P,
+        sequence: Sequence,
+        causes: impl IntoIterator<Item = &'a Stamp<P>>,
+        current: RevisionEpochId,
+    ) -> Option<Result<Stamp<P>, StampIssueError>>
+    where
+        P: crate::identity::RecordProducerIdentity + 'a,
+    {
+        producer
+            .is_record_producer()
+            .then(|| self.issue_coordinate(sample, producer, sequence, causes, current))
+    }
+
     fn issue_coordinate<'a>(
         &mut self,
         sample: Tick,
@@ -539,9 +560,9 @@ mod tests {
 
     #[test]
     fn revision_is_current_on_entry_and_maximum_of_causes_on_inheritance() {
-        let first = RevisionEpochId::new(1).unwrap();
-        let second = RevisionEpochId::new(2).unwrap();
-        let current = RevisionEpochId::new(9).unwrap();
+        let first = RevisionEpochId::new(1);
+        let second = RevisionEpochId::new(2);
+        let current = RevisionEpochId::new(9);
         let causes: [Stamp<TestProducer>; 2] = [
             Stamp::from_event_producer(Tick::ZERO, TestProducer(2), Sequence::FIRST, first),
             Stamp::from_event_producer(Tick::ZERO, TestProducer(3), Sequence::FIRST, second),
@@ -584,7 +605,7 @@ mod tests {
                 Tick::new(time),
                 TestProducer(1),
                 Sequence::new(sequence).unwrap(),
-                RevisionEpochId::new(revision).unwrap(),
+                RevisionEpochId::new(revision),
             )
         };
         let first: Stamp<TestProducer> = stamp(0, 0, 1);
@@ -607,7 +628,7 @@ mod tests {
                 producer,
                 Sequence::FIRST,
                 std::iter::empty(),
-                RevisionEpochId::new(1).expect("first revision"),
+                RevisionEpochId::new(1),
             )
             .unwrap();
         assert_eq!(first.hlc(), Hlc::new(Tick::new(10), LogicalCounter::ZERO));
@@ -618,7 +639,7 @@ mod tests {
                 producer,
                 Sequence::new(1).unwrap(),
                 std::iter::empty(),
-                RevisionEpochId::new(1).expect("first revision"),
+                RevisionEpochId::new(1),
             )
             .unwrap();
         assert_eq!(
@@ -630,7 +651,7 @@ mod tests {
             Hlc::new(Tick::new(10), LogicalCounter::new(7)),
             TestProducer(2),
             Sequence::FIRST,
-            RevisionEpochId::new(1).expect("first revision"),
+            RevisionEpochId::new(1),
         );
         let promoted = issuer
             .issue(
@@ -638,7 +659,7 @@ mod tests {
                 producer,
                 Sequence::new(2).unwrap(),
                 std::iter::once(&cause),
-                RevisionEpochId::new(1).expect("first revision"),
+                RevisionEpochId::new(1),
             )
             .unwrap();
         assert_eq!(
@@ -653,7 +674,7 @@ mod tests {
                 producer,
                 Sequence::new(3).unwrap(),
                 std::iter::empty(),
-                RevisionEpochId::new(1).expect("first revision"),
+                RevisionEpochId::new(1),
             )
             .unwrap();
         assert_eq!(
@@ -669,7 +690,7 @@ mod tests {
             Hlc::new(Tick::new(12), LogicalCounter::new(4)),
             TestProducer(2),
             Sequence::FIRST,
-            RevisionEpochId::new(1).expect("first revision"),
+            RevisionEpochId::new(1),
         );
         let issued = StampIssuer::<TestProducer>::new()
             .issue(
@@ -677,7 +698,7 @@ mod tests {
                 TestProducer(1),
                 Sequence::FIRST,
                 std::iter::once(&cause),
-                RevisionEpochId::new(1).expect("first revision"),
+                RevisionEpochId::new(1),
             )
             .unwrap();
         assert_eq!(
@@ -694,7 +715,7 @@ mod tests {
             Hlc::new(Tick::new(10), LogicalCounter::new(4)),
             TestProducer(2),
             Sequence::new(9).unwrap(),
-            RevisionEpochId::new(1).expect("first revision"),
+            RevisionEpochId::new(1),
         );
         let mut issuer = StampIssuer::<TestProducer>::new();
 
@@ -704,7 +725,7 @@ mod tests {
                 producer,
                 Sequence::FIRST,
                 std::iter::once(&sender),
-                RevisionEpochId::new(1).expect("first revision"),
+                RevisionEpochId::new(1),
             )
             .unwrap();
         let emission = issuer
@@ -713,7 +734,7 @@ mod tests {
                 producer,
                 Sequence::FIRST,
                 [&arrival],
-                RevisionEpochId::new(1).expect("first revision"),
+                RevisionEpochId::new(1),
             )
             .unwrap();
 

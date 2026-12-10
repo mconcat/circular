@@ -1,7 +1,6 @@
 
 use crate::capability::{
-    AgentHarness, ApprovalRequest, Capability, CapabilitySet, FsRead, FsWrite, Granted, HttpFetch,
-    ProcessSpawn, UserNotify,
+    AgentHarness, ApprovalRequest, FsRead, FsWrite, Granted, HttpFetch, ProcessSpawn, UserNotify,
 };
 use crate::reason::{DeclaredReason, SuppressionReason};
 use crate::{AgentInvokeSpec, ApprovalSpec, ApprovalTicket, NormalizedPath};
@@ -36,7 +35,6 @@ define_effect_ctors! {
     HostedInvoke,
     AgentInvoke,
     ModelInvoke,
-    PeerDiscover,
     PeerBind,
     PeerSend,
     PeerUnbind,
@@ -44,6 +42,10 @@ define_effect_ctors! {
 
     MutateInstance,
     Schedule,
+    PeerAcknowledge,
+    HarnessOpen,
+    HarnessSend,
+    Edit,
 }
 
 impl EffectCtor {
@@ -119,6 +121,22 @@ pub struct HttpUrl {
 }
 
 impl HttpUrl {
+    pub fn permits_transport(&self) -> bool {
+        if self.as_str().starts_with("https://") {
+            return true;
+        }
+        let authority = self.host();
+        let host = if let Some(rest) = authority.strip_prefix('[') {
+            rest.split(']').next().unwrap_or("")
+        } else {
+            authority.split(':').next().unwrap_or("")
+        };
+        host.eq_ignore_ascii_case("localhost")
+            || host
+                .parse::<std::net::IpAddr>()
+                .is_ok_and(|ip| ip.is_loopback())
+    }
+
     pub fn try_new(value: impl Into<Box<str>>) -> Result<Self, HttpUrlError> {
         let value = value.into();
         if value.contains('#') {
@@ -215,7 +233,7 @@ impl std::fmt::Display for HttpHeaderError {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::InvalidName => {
-                formatter.write_str("HTTP header name is not lowercase canonical form")
+                formatter.write_str("HTTP header name is not in canonical lowercase form")
             }
             Self::InvalidValue => formatter.write_str("HTTP header value contains a line break"),
             Self::InvalidSecretResource => formatter.write_str(
@@ -640,6 +658,19 @@ define_effect_signature! {
         ticket: Option<ApprovalTicket>,
         invoke: AgentInvokeSpec,
     },
+    HarnessOpen {
+        grant: Granted<AgentHarness>,
+        session: Option<crate::SessionResume>,
+        accounts: crate::harness_session::AccountState,
+    },
+    HarnessSend {
+        grant: Granted<AgentHarness>,
+        ticket: Option<ApprovalTicket>,
+        command: crate::HarnessCommand,
+    },
+    Edit {
+        program: String,
+    },
     RequestApproval {
         grant: Granted<ApprovalRequest>,
         spec: ApprovalSpec,
@@ -744,10 +775,13 @@ impl Effect {
             | Self::FileWrite { ticket, .. }
             | Self::Spawn { ticket, .. }
             | Self::Notify { ticket, .. }
-            | Self::AgentInvoke { ticket, .. } => ticket.as_ref(),
-            Self::RequestApproval { .. } | Self::MutateInstance { .. } | Self::Schedule { .. } => {
-                None
-            }
+            | Self::AgentInvoke { ticket, .. }
+            | Self::HarnessSend { ticket, .. } => ticket.as_ref(),
+            Self::Edit { .. }
+            | Self::HarnessOpen { .. }
+            | Self::RequestApproval { .. }
+            | Self::MutateInstance { .. }
+            | Self::Schedule { .. } => None,
         }
     }
 
@@ -759,20 +793,6 @@ impl Effect {
     #[must_use]
     pub const fn schedule(spec: ScheduleSpec) -> Self {
         Self::Schedule { spec }
-    }
-}
-
-#[must_use]
-pub fn required_capability(effect: &Effect) -> Option<Capability> {
-    match effect {
-        Effect::Http { .. } => Some(Capability::HttpFetch),
-        Effect::FileRead { .. } => Some(Capability::FsRead),
-        Effect::FileWrite { .. } => Some(Capability::FsWrite),
-        Effect::Spawn { .. } => Some(Capability::ProcessSpawn),
-        Effect::Notify { .. } => Some(Capability::UserNotify),
-        Effect::AgentInvoke { .. } => Some(Capability::AgentHarness),
-        Effect::RequestApproval { .. } => Some(Capability::ApprovalRequest),
-        Effect::MutateInstance { .. } | Effect::Schedule { .. } => None,
     }
 }
 
@@ -832,15 +852,6 @@ impl IntoIterator for Effects {
     }
 }
 
-#[must_use]
-pub fn caps(effects: &Effects) -> CapabilitySet {
-    effects.iter().fold(CapabilitySet::empty(), |set, effect| {
-        required_capability(effect).map_or(set.clone(), |capability| {
-            set.join(&CapabilitySet::singleton(capability))
-        })
-    })
-}
-
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum ActorEffect<P = ()> {
     Emit {
@@ -862,6 +873,15 @@ pub enum ActorEffect<P = ()> {
     },
     External(Effect),
     Peer(crate::PeerEffect),
+    /// Forward a consumed arrival to this incarnation's standing process.
+    WorkerSend {
+        inlet: PortId,
+        payload: P,
+    },
+    /// The actor consumed a terminal boundary event.
+    BoundaryFailed {
+        code: String,
+    },
 }
 
 impl<P> ActorEffect<P> {
@@ -906,6 +926,8 @@ impl<P> ActorEffect<P> {
             | Self::Suppress { .. }
             | Self::DeadLetter { .. }
             | Self::Reject { .. }
+            | Self::WorkerSend { .. }
+            | Self::BoundaryFailed { .. }
             | Self::Peer(_) => None,
             Self::External(effect) => Some(effect),
         }
@@ -1077,7 +1099,7 @@ mod tests {
     }
 
     #[test]
-    fn actor_effects_preserve_emit_external_emit_order_and_caps_fold_external_only() {
+    fn actor_effects_preserve_emit_external_emit_order() {
         use crate::{FsWriteGrant, GrantIssuer, PathScope, PathScopes};
 
         let path = NormalizedPath::new("/scope/output").unwrap();
@@ -1107,22 +1129,6 @@ mod tests {
             &effects.as_slice()[2],
             ActorEffect::Emit { port, payload: 2, .. } if port.as_str() == "last"
         ));
-
-        let external: Effects = effects
-            .into_iter()
-            .filter_map(|effect| match effect {
-                ActorEffect::Emit { .. }
-                | ActorEffect::Suppress { .. }
-                | ActorEffect::DeadLetter { .. }
-                | ActorEffect::Reject { .. }
-                | ActorEffect::Peer(_) => None,
-                ActorEffect::External(effect) => Some(effect),
-            })
-            .collect();
-        assert_eq!(
-            caps(&external),
-            CapabilitySet::singleton(Capability::FsWrite)
-        );
     }
 }
 
@@ -1163,18 +1169,6 @@ mod boarded_internal_effects {
                 key: InstanceKey::Scalar(InstanceScalar::normalized_text("s1")),
             },
         )
-    }
-
-    #[test]
-    fn internal_effects_require_no_outward_capability() {
-        assert_eq!(
-            required_capability(&Effect::schedule(schedule_spec())),
-            None
-        );
-        assert_eq!(
-            required_capability(&Effect::mutate_instance(mutation_spec())),
-            None
-        );
     }
 
     #[test]

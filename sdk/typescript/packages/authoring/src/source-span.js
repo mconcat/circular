@@ -1,5 +1,38 @@
+import ts from 'typescript';
 import { SourceMap } from 'node:module';
 import { callbackSourceSegments } from './callback-expression.js';
+
+/** Internal: the prepass source map is read by the installed host, not by callers. */
+
+export function sourceSpan(file, start, end) {
+  const a = file.getLineAndCharacterOfPosition(start), b = file.getLineAndCharacterOfPosition(end);
+  return { source: file.fileName, startLine: a.line + 1, startColumn: a.character + 1,
+    endLine: b.line + 1, endColumn: b.character + 1 };
+}
+
+/** Scan comment trivia, skipping parsed literal tokens (including template middles and tails). */
+export function scanRetiredNotes(file, report) {
+  const literals = [];
+  function collect(node) {
+    if (ts.isStringLiteralLike(node) || ts.isTemplateLiteralToken(node) || ts.isRegularExpressionLiteral(node)) {
+      literals.push([node.getStart(file), node.end]);
+    } else ts.forEachChild(node, collect);
+  }
+  collect(file);
+  const scanner = ts.createScanner(ts.ScriptTarget.ES2022, false, ts.LanguageVariant.Standard, file.text);
+  let literalIndex = 0;
+  for (let token = scanner.scan(); token !== ts.SyntaxKind.EndOfFileToken; token = scanner.scan()) {
+    const start = scanner.getTokenPos();
+    while (literalIndex < literals.length && literals[literalIndex][1] <= start) literalIndex++;
+    const literal = literals[literalIndex];
+    if (literal && literal[0] <= start) { scanner.setTextPos(literal[1]); continue; }
+    if ((token === ts.SyntaxKind.SingleLineCommentTrivia || token === ts.SyntaxKind.MultiLineCommentTrivia)
+      && /^\/(?:\/|\*)\s*@note(?:\s|$)/.test(scanner.getTokenText())) {
+      report(start, scanner.getTextPos(),
+        ['Use export let explanation = note({ refs: [result], text: "…" }); explanation.at(40, 20).size(240, 120).']);
+    }
+  }
+}
 
 function positionLessThanOrEqual(left, right) {
   return left.line < right.line || (left.line === right.line && left.column <= right.column);
@@ -61,6 +94,13 @@ function framePosition(stack, filename) {
   return null;
 }
 
+/**
+ * Where a thrown value left one evaluated module, in the agent's original source: the engine's frame
+ * position in the transpiled text goes back through the TypeScript source map to the prepared module
+ * text, and from there through the prepass source map to the original module. A throw
+ * with no frame in that module (a thrown non-Error has no stack) or a position no map covers has no
+ * source range, and none is guessed: the answer is null.
+ */
 export function thrownSourceSpan(error, { filename, path, transpiledSourceMap, sourceMap }) {
   const frame = framePosition(error?.stack, filename);
   if (frame === null) return null;

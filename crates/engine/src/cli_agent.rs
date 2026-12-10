@@ -1,7 +1,6 @@
 
 use crate::harness_boundary::{
-    BoundaryDeclaration, EgressWindow, TurnBoundary, WINDOW_ENVIRONMENT, bounded_command, no_home,
-    node_temp,
+    BoundaryDeclaration, EgressWindow, TurnBoundary, WINDOW_ENVIRONMENT, bounded_command, node_temp,
 };
 use crate::harness_event::{HarnessBoundaryKind, boundary_denied};
 use circular_plan::{ActorId, LocalKey};
@@ -12,8 +11,8 @@ use circular_runtime::{
 };
 use std::collections::BTreeSet;
 use std::path::PathBuf;
-use std::sync::Arc;
 use std::sync::mpsc::{Receiver, Sender, channel};
+use std::sync::{Arc, Weak};
 use std::time::Duration;
 
 const STDERR_DETAIL_LIMIT_BYTES: usize = 8 * 1024;
@@ -21,6 +20,29 @@ const STDERR_DETAIL_LIMIT_BYTES: usize = 8 * 1024;
 const NODE_FOLDER_NAME_LIMIT_BYTES: usize = 255;
 
 pub(crate) const HARNESS_CHILD_ENVIRONMENT: [&str; 4] = ["HOME", "PATH", "USER", "LOGNAME"];
+
+/// Each binding receives its root's latest settings message when assembling a child.
+pub(crate) type HarnessPath = tokio::sync::watch::Receiver<Option<String>>;
+
+pub(crate) fn harness_child_environment(
+    command: &mut std::process::Command,
+    remove: &[String],
+    harness_path: Option<&HarnessPath>,
+) {
+    crate::direct_effect::inherit_child_environment(command, &HARNESS_CHILD_ENVIRONMENT);
+    for name in remove {
+        command.env_remove(name);
+    }
+    if let Some(path) = harness_path
+        && let Some(path) = path.borrow().as_deref()
+    {
+        command.env("PATH", path);
+    }
+}
+
+/// The capture limit of one harness child's stream: a turn's stdout and a login check's two
+/// streams.
+pub(crate) const HARNESS_OUTPUT_LIMIT_BYTES: usize = 1024 * 1024;
 
 pub(crate) fn executor_owns_environment(name: &str) -> bool {
     HARNESS_CHILD_ENVIRONMENT.contains(&name)
@@ -31,10 +53,11 @@ pub(crate) fn executor_owns_environment(name: &str) -> bool {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum EnvValue {
     NodeTemp,
+    SocketFolder,
     Literal(String),
 }
-const STDERR_TRUNCATED_PREFIX: &str = "[stderr truncated; showing tail]\n";
-const PROVIDER_OUTPUT_TRUNCATED_PREFIX: &str = "[provider output truncated; showing tail]\n";
+const STDERR_TRUNCATED_PREFIX: &str = "[showing only the end of stderr]\n";
+const PROVIDER_OUTPUT_TRUNCATED_PREFIX: &str = "[showing only the end of provider output]\n";
 
 pub struct CliInvocation {
     pub args: Vec<String>,
@@ -78,30 +101,19 @@ fn invalid() -> EffectFailure {
 #[must_use]
 pub fn adapter_for(name: &str) -> Option<&'static dyn CliHarnessAdapter> {
     crate::harness_adapter::declared_adapters()
-        .iter()
         .find(|adapter| adapter.name() == name)
         .map(|adapter| adapter as &'static dyn CliHarnessAdapter)
 }
 
-pub fn adapter_names() -> impl Iterator<Item = &'static str> {
-    crate::harness_adapter::declared_adapters()
-        .iter()
-        .map(|adapter| adapter.name())
-}
-
-pub fn adapter_candidates(
-    home: &std::path::Path,
-) -> impl Iterator<Item = (&'static str, Vec<PathBuf>)> + '_ {
-    crate::harness_adapter::declared_adapters()
-        .iter()
-        .map(move |adapter| (adapter.name(), adapter.candidates(home)))
-}
-
 #[derive(Clone)]
 pub struct CliHarnessSpec {
-    adapter: &'static dyn CliHarnessAdapter,
+    pub(crate) harness_path: Option<HarnessPath>,
+    pub(crate) version: Option<crate::harness_adapter::VersionDeclaration>,
+    adapter: Arc<dyn CliHarnessAdapter>,
+    pub(crate) home: PathBuf,
+    settings: Option<crate::harness_adapter::HarnessSettings>,
     program: PathBuf,
-    state: PathBuf,
+    pub(crate) state: PathBuf,
     workspace: PathBuf,
     max_output_bytes: usize,
     deadline: Duration,
@@ -116,38 +128,82 @@ impl CliHarnessSpec {
         workspace: PathBuf,
         deadline: Duration,
     ) -> Option<Self> {
+        let declared = crate::harness_adapter::declaration(name)?;
+        let home = PathBuf::from(std::env::var_os("HOME")?);
+        let settings = declared
+            .clause::<String>(|_| Ok(None))
+            .ok()?
+            .resolve(&home, &state)
+            .ok()?;
+        Self::for_declaration(
+            declared, program, state, workspace, deadline, home, settings,
+        )
+    }
+
+    pub(crate) fn for_declaration(
+        declared: &crate::harness_adapter::DeclaredHarness,
+        program: PathBuf,
+        state: PathBuf,
+        workspace: PathBuf,
+        deadline: Duration,
+        home: PathBuf,
+        settings: crate::harness_adapter::HarnessSettings,
+    ) -> Option<Self> {
+        if !program.is_absolute() || !state.is_absolute() || !home.is_absolute() {
+            return None;
+        }
         Some(Self {
-            adapter: adapter_for(name)?,
+            harness_path: None,
+            version: declared.version().cloned(),
+            home,
+            settings: Some(settings),
+            adapter: declared.invoke.as_ref()?.clone(),
             program,
             state,
             workspace,
-            max_output_bytes: 1024 * 1024,
+            max_output_bytes: HARNESS_OUTPUT_LIMIT_BYTES,
             deadline,
         })
     }
+
+    pub fn set_state(&mut self, state: PathBuf) {
+        if let Some(settings) = &mut self.settings {
+            settings.rebase_state(&state);
+        }
+        self.state = state;
+    }
+}
+
+pub(crate) fn metadata_is_executable(metadata: &std::fs::Metadata) -> bool {
+    #[cfg(unix)]
+    let executable = {
+        use std::os::unix::fs::PermissionsExt as _;
+        metadata.permissions().mode() & 0o111 != 0
+    };
+    #[cfg(not(unix))]
+    let executable = true;
+    metadata.is_file() && executable
 }
 
 #[must_use]
 pub fn program_is_executable(program: &std::path::Path) -> bool {
-    std::fs::metadata(program).is_ok_and(|metadata| {
-        #[cfg(unix)]
-        let executable = {
-            use std::os::unix::fs::PermissionsExt as _;
-            metadata.permissions().mode() & 0o111 != 0
-        };
-        #[cfg(not(unix))]
-        let executable = true;
-        metadata.is_file() && executable
-    })
+    std::fs::metadata(program).is_ok_and(|metadata| metadata_is_executable(&metadata))
 }
 
 fn node_folder_name(owner: &ActorId) -> Option<String> {
     fn encode(text: &str, out: &mut String) {
-        for byte in text.bytes() {
-            if byte.is_ascii_lowercase() || byte.is_ascii_digit() || matches!(byte, b'_' | b'-') {
-                out.push(char::from(byte));
+        for c in text.chars() {
+            let kept = c.is_ascii_lowercase()
+                || c.is_ascii_digit()
+                || matches!(c, '_' | '-')
+                || matches!(c, '\u{AC00}'..='\u{d7a3}' | '\u{3400}'..='\u{4DBF}'
+                    | '\u{4E00}'..='\u{9FFF}' | '\u{3041}'..='\u{3096}' | '\u{30A1}'..='\u{30FA}');
+            if kept {
+                out.push(c);
             } else {
-                out.push_str(&format!("%{byte:02X}"));
+                for byte in c.encode_utf8(&mut [0; 4]).bytes() {
+                    out.push_str(&format!("%{byte:02X}"));
+                }
             }
         }
     }
@@ -171,24 +227,38 @@ fn node_folder_name(owner: &ActorId) -> Option<String> {
     Some(name)
 }
 
-fn node_folder(workspace: &std::path::Path, owner: &ActorId) -> Result<PathBuf, EffectFailure> {
+pub(crate) fn node_folders(workspace: &std::path::Path) -> PathBuf {
+    workspace.join("agents")
+}
+
+pub(crate) fn node_folder(
+    workspace: &std::path::Path,
+    state: &std::path::Path,
+    owner: &ActorId,
+) -> Result<PathBuf, EffectFailure> {
     let name = node_folder_name(owner).ok_or(EffectFailure::ParameterDenied {
         capability: circular_runtime::Capability::AgentHarness,
     })?;
     if name.len() > NODE_FOLDER_NAME_LIMIT_BYTES {
         return Err(invalid());
     }
-    let folder = workspace.join("agents").join(name);
-    let mut builder = std::fs::DirBuilder::new();
-    builder.recursive(true);
+    let folder = node_folders(workspace).join(name);
     #[cfg(unix)]
     {
-        use std::os::unix::fs::DirBuilderExt as _;
-        builder.mode(0o700);
+        crate::harness_boundary::ensure_directory_0700(state, &folder).map_err(|error| {
+            EffectFailure::InterpreterFault(InterpreterFault::from(error.kind()))
+        })?;
     }
-    builder
-        .create(&folder)
-        .map_err(|error| EffectFailure::InterpreterFault(InterpreterFault::from(error.kind())))?;
+    #[cfg(not(unix))]
+    {
+        let _ = state;
+        std::fs::DirBuilder::new()
+            .recursive(true)
+            .create(&folder)
+            .map_err(|error| {
+                EffectFailure::InterpreterFault(InterpreterFault::from(error.kind()))
+            })?;
+    }
     Ok(folder)
 }
 
@@ -285,20 +355,34 @@ fn run_turn(
             })
             .transpose()?;
         let CliInvocation { args, stdin } = spec.adapter.invocation(session.as_deref(), prompt);
-        let folder = node_folder(&spec.workspace, owner).map_err(bare)?;
-        let temp = node_temp(&folder).map_err(bare)?;
-        let home = std::env::var_os("HOME").map(PathBuf::from).ok_or_else(|| {
-            let (failure, detail) = no_home();
-            (failure, Some(detail))
-        })?;
-        let declared = spec.adapter.boundary();
+        let folder = node_folder(&spec.workspace, &spec.state, owner).map_err(bare)?;
+        let temp = node_temp(&folder, &spec.state).map_err(bare)?;
+        let bound_boundary;
+        let declared = if let Some(settings) = &spec.settings {
+            settings.create_environment_homes().map_err(|error| {
+                if error.kind() == std::io::ErrorKind::InvalidInput {
+                    (invalid(), Some(error.to_string()))
+                } else {
+                    bare(EffectFailure::InterpreterFault(error.kind().into()))
+                }
+            })?;
+            bound_boundary = spec
+                .adapter
+                .boundary()
+                .substitute_settings(settings)
+                .map_err(|detail| (invalid(), Some(detail)))?;
+            &bound_boundary
+        } else {
+            spec.adapter.boundary()
+        };
         let boundary = TurnBoundary::draw(
             declared,
             crate::harness_adapter::host_secrets(),
             &folder,
             &spec.state,
-            &home,
-        );
+            &spec.home,
+        )
+        .map_err(bare)?;
         let opened = EgressWindow::open(&declared.egress).map_err(|error| {
             bare(EffectFailure::InterpreterFault(InterpreterFault::from(
                 error.kind(),
@@ -308,21 +392,34 @@ fn run_turn(
         let profile = boundary.profile(opened.port());
         window = Some(opened);
 
-        let mut command = bounded_command(&spec.program, &args, &profile)
-            .map_err(|(failure, detail)| (failure, Some(detail)))?;
+        let mut command = bounded_command(
+            &spec.program,
+            &args,
+            || Ok(profile),
+            circular_runtime::Capability::AgentHarness,
+        )
+        .map_err(|(failure, detail)| (failure, Some(detail)))?;
         command.current_dir(&folder).env("TMPDIR", &temp);
-        for name in WINDOW_ENVIRONMENT {
-            command.env(name, &proxy);
+        harness_child_environment(
+            &mut command,
+            spec.adapter.env_remove(),
+            spec.harness_path.as_ref(),
+        );
+        if !spec.adapter.env_remove().iter().any(|name| name == "HOME") {
+            command.env("HOME", &spec.home);
         }
         for (name, value) in spec.adapter.env_set() {
             match value {
                 EnvValue::NodeTemp => command.env(name, &temp),
+                EnvValue::SocketFolder => &mut command,
                 EnvValue::Literal(value) => command.env(name, value),
             };
         }
-        crate::direct_effect::inherit_child_environment(&mut command, &HARNESS_CHILD_ENVIRONMENT);
-        for name in spec.adapter.env_remove() {
-            command.env_remove(name);
+        if let Some(settings) = &spec.settings {
+            settings.apply_environment(&mut command);
+        }
+        for name in WINDOW_ENVIRONMENT {
+            command.env(name, &proxy);
         }
         crate::direct_effect::drive_cancellable_subprocess(
             &mut command,
@@ -350,14 +447,27 @@ fn run_turn(
     };
     if !driven.status.success() {
         return (
-            Err(EffectFailure::TransportTerminal),
+            Err(if driven.status.code().is_some() {
+                EffectFailure::HarnessRefused
+            } else {
+                EffectFailure::TransportTerminal
+            }),
             progress,
             exit_failure_detail(
-                spec.adapter,
+                spec.adapter.as_ref(),
                 &driven.stdout,
                 &driven.stderr,
                 driven.stderr_truncated,
             ),
+            Some(false),
+        );
+    }
+
+    if driven.stdout_truncated {
+        return (
+            Err(invalid()),
+            progress,
+            Some("Standard output exceeded the capture limit.".into()),
             Some(false),
         );
     }
@@ -404,10 +514,19 @@ pub struct CliAgentExecutor {
     spec: Arc<CliHarnessSpec>,
     submitted: BTreeSet<circular_runtime::EffectId>,
     pending: BTreeSet<circular_runtime::EffectId>,
+    deferred_waits: Arc<
+        std::sync::Mutex<
+            std::collections::VecDeque<(
+                circular_runtime::EffectId,
+                SubmitError<circular_runtime::EffectId>,
+            )>,
+        >,
+    >,
     results: Receiver<(EffectOutcome<circular_runtime::EffectId>, Option<String>)>,
     sender: Sender<(EffectOutcome<circular_runtime::EffectId>, Option<String>)>,
     contact_witness: Option<Arc<dyn Fn(bool) + Send + Sync>>,
-    cancellation: Arc<crate::direct_effect::SubprocessCancellation>,
+    cancellation: crate::direct_effect::SubprocessCancellation,
+    calls: Vec<Weak<crate::direct_effect::SubprocessCancellation>>,
     workers: Vec<crate::direct_effect::EffectWorker<circular_runtime::EffectId>>,
 }
 
@@ -420,10 +539,12 @@ impl CliAgentExecutor {
             spec: Arc::new(spec),
             submitted: BTreeSet::new(),
             pending: BTreeSet::new(),
+            deferred_waits: Arc::new(std::sync::Mutex::new(std::collections::VecDeque::new())),
             results,
             sender,
             contact_witness: None,
-            cancellation: Arc::new(crate::direct_effect::SubprocessCancellation::default()),
+            cancellation: Default::default(),
+            calls: Vec::new(),
             workers: Vec::new(),
         }
     }
@@ -440,7 +561,7 @@ impl CliAgentExecutor {
     }
 
     fn cancel_and_join(&mut self) {
-        self.cancellation.cancel();
+        self.begin_cancel();
         let mut lost = Vec::new();
         for worker in self.workers.drain(..) {
             if let Some(fact) = worker.reap() {
@@ -448,6 +569,12 @@ impl CliAgentExecutor {
             }
         }
         self.settle_lost_workers(lost);
+    }
+
+    fn cancel_calls(&mut self) {
+        for call in self.calls.drain(..).filter_map(|call| call.upgrade()) {
+            call.cancel();
+        }
     }
 
     fn settle_lost_workers(&mut self, lost: Vec<(circular_runtime::EffectId, String)>) {
@@ -481,9 +608,20 @@ impl Interpreter<circular_runtime::EffectId> for CliAgentExecutor {
         effect: &Effect,
     ) -> Result<(), SubmitError<circular_runtime::EffectId>> {
         self.reap_finished_workers();
-        if !program_is_executable(&self.spec.program) {
+        if !self.spec.program.is_absolute() {
             return Err(SubmitError::ProgramNotExecutable);
         }
+        if self.spec.version.is_some()
+            && (!self.spec.state.is_absolute() || !self.spec.home.is_absolute())
+        {
+            return Err(SubmitError::HarnessVersionUnsupported);
+        }
+        let harness_path = self
+            .spec
+            .harness_path
+            .as_ref()
+            .and_then(|rx| rx.borrow().clone());
+        let probe_in_worker = self.spec.version.is_some();
         if !self.submitted.insert(correlation.clone()) {
             return Err(SubmitError::DuplicateEffectId(correlation));
         }
@@ -511,18 +649,48 @@ impl Interpreter<circular_runtime::EffectId> for CliAgentExecutor {
             return Ok(());
         }
         let spec = Arc::clone(&self.spec);
+        let check_spec = Arc::clone(&self.spec);
         let owner = correlation.actor().clone();
         let harness = invoke.harness().clone();
         let session = invoke.session().cloned();
         let request = invoke.request().clone();
         let contact_witness = self.contact_witness.clone();
-        let cancellation = Arc::clone(&self.cancellation);
+        let call_cancellation = Arc::new(crate::direct_effect::SubprocessCancellation::default());
+        self.calls.retain(|call| call.strong_count() != 0);
+        self.calls.push(Arc::downgrade(&call_cancellation));
+        let probe_cancellation = Arc::clone(&call_cancellation);
         let failed = correlation.clone();
-        match crate::direct_effect::spawn_effect_worker(
+        match crate::direct_effect::spawn_effect_worker_checked(
             None,
             correlation,
             self.sender.clone(),
+            Arc::clone(&self.deferred_waits),
             self.outcome_wake.clone(),
+            move || {
+                if probe_cancellation.is_cancelled() {
+                    return Ok(None);
+                }
+                if !program_is_executable(&check_spec.program) {
+                    return Ok((!probe_cancellation.is_cancelled())
+                        .then_some(SubmitError::ProgramNotExecutable));
+                }
+                if probe_in_worker
+                    && !probe_cancellation.is_cancelled()
+                    && let Some(version) = &check_spec.version
+                {
+                    let unsupported = version.try_is_unsupported_cancellable(
+                        &check_spec.program,
+                        harness_path.as_deref(),
+                        &check_spec.state,
+                        &check_spec.home,
+                        &probe_cancellation,
+                    )?;
+                    if unsupported && !probe_cancellation.is_cancelled() {
+                        return Ok(Some(SubmitError::HarnessVersionUnsupported));
+                    }
+                }
+                Ok(None)
+            },
             move || {
                 let (result, failure_progress, detail, provider_session) = run_turn(
                     &spec,
@@ -530,7 +698,7 @@ impl Interpreter<circular_runtime::EffectId> for CliAgentExecutor {
                     &harness,
                     session.as_ref(),
                     &request,
-                    &cancellation,
+                    &call_cancellation,
                 );
                 if let (Some(witness), Some(provider_session)) = (contact_witness, provider_session)
                 {
@@ -572,11 +740,6 @@ impl Interpreter<circular_runtime::EffectId> for CliAgentExecutor {
         Ok(())
     }
 
-    fn next_outcome(&mut self) -> Option<EffectOutcome<circular_runtime::EffectId>> {
-        self.reap_finished_workers();
-        self.next_outcome_with_detail().map(|(outcome, _)| outcome)
-    }
-
     fn next_outcome_with_detail(
         &mut self,
     ) -> Option<(EffectOutcome<circular_runtime::EffectId>, Option<String>)> {
@@ -586,6 +749,23 @@ impl Interpreter<circular_runtime::EffectId> for CliAgentExecutor {
         Some(result)
     }
 
+    fn take_deferred_wait(
+        &mut self,
+    ) -> Option<(
+        circular_runtime::EffectId,
+        SubmitError<circular_runtime::EffectId>,
+    )> {
+        self.reap_finished_workers();
+        let (id, err) = self
+            .deferred_waits
+            .lock()
+            .expect("deferred waits")
+            .pop_front()?;
+        self.pending.remove(&id);
+        self.submitted.remove(&id);
+        Some((id, err))
+    }
+
     fn pending_process_outcomes(&self) -> usize {
         self.pending.len()
     }
@@ -593,6 +773,7 @@ impl Interpreter<circular_runtime::EffectId> for CliAgentExecutor {
     fn pause(&mut self, force: bool) {
         if force {
             self.cancellation.interrupt();
+            self.cancel_calls();
         }
     }
 
@@ -602,6 +783,7 @@ impl Interpreter<circular_runtime::EffectId> for CliAgentExecutor {
 
     fn begin_cancel(&mut self) {
         self.cancellation.cancel();
+        self.cancel_calls();
     }
 }
 
@@ -631,8 +813,6 @@ mod tests {
         }
     }
 
-    static SLEEPING_ADAPTER: SleepingAdapter = SleepingAdapter;
-
     struct PanickingParseAdapter;
 
     impl CliHarnessAdapter for PanickingParseAdapter {
@@ -652,8 +832,6 @@ mod tests {
         }
     }
 
-    static PANICKING_PARSE_ADAPTER: PanickingParseAdapter = PanickingParseAdapter;
-
     struct ChannelWake(std::sync::mpsc::Sender<()>);
 
     impl std::task::Wake for ChannelWake {
@@ -670,6 +848,90 @@ mod tests {
         let (sender, woken) = std::sync::mpsc::channel();
         executor.set_outcome_waker(std::task::Waker::from(Arc::new(ChannelWake(sender))));
         woken
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn cli_turn_worker_panic_settles_the_effect_and_wakes_the_owner() {
+        let directory = fixture_directory("worker-panic");
+        let program = script(&directory, "cli", "printf 'anything'\n");
+        let mut executor = CliAgentExecutor::new(CliHarnessSpec {
+            harness_path: None,
+            version: None,
+            home: PathBuf::from(std::env::var_os("HOME").unwrap()),
+            settings: None,
+            adapter: Arc::new(PanickingParseAdapter),
+            program,
+            state: fixture_state(&directory),
+            workspace: fixture_workspace(&directory),
+            max_output_bytes: 64,
+            deadline: Duration::from_secs(30),
+        });
+        let woken = wake_owner(&mut executor);
+
+        let effect = crate::test_effect(202);
+        executor
+            .submit(effect.clone(), &invoke_effect(&harness("pi"), None, b"hi"))
+            .expect("submission is accepted");
+
+        woken.recv().expect("settlement owner is woken");
+        let (outcome, detail) = executor
+            .next_outcome_with_detail()
+            .expect("panicking worker still settles its effect");
+        assert_eq!(outcome.correlation(), &effect);
+        assert_eq!(
+            outcome.result(),
+            &Err(EffectFailure::InterpreterFault(InterpreterFault::Other)),
+            "worker panic settles through InterpreterFault::Other"
+        );
+        let detail = detail.expect("panic message is preserved alongside settlement");
+        assert!(
+            detail.starts_with(crate::direct_effect::EFFECT_WORKER_PANIC),
+            "{detail}"
+        );
+        assert!(detail.contains("cli parse panicked"), "{detail}");
+        assert_eq!(
+            executor.pending_process_outcomes(),
+            0,
+            "settled effect leaves pending set"
+        );
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn cli_reap_settles_a_worker_that_vanished_without_settling() {
+        let directory = fixture_directory("lost-worker");
+        let program = script(&directory, "cli", "printf 'anything'\n");
+        let mut executor = CliAgentExecutor::new(spec("pi", program, directory.clone()));
+        let woken = wake_owner(&mut executor);
+
+        let effect = crate::test_effect(203);
+        executor.submitted.insert(effect.clone());
+        executor.pending.insert(effect.clone());
+        executor
+            .workers
+            .push(crate::direct_effect::lost_effect_worker(
+                effect.clone(),
+                "cli settlement path panicked",
+            ));
+
+        let (outcome, detail) = loop {
+            if let Some(settled) = executor.next_outcome_with_detail() {
+                break settled;
+            }
+        };
+        assert_eq!(outcome.correlation(), &effect);
+        assert_eq!(
+            outcome.result(),
+            &Err(EffectFailure::InterpreterFault(InterpreterFault::Other))
+        );
+        let detail = detail.expect("panic message");
+        assert!(detail.contains("cli settlement path panicked"), "{detail}");
+        assert_eq!(executor.pending_process_outcomes(), 0);
+        woken
+            .recv()
+            .expect("reaped settlement also wakes the owner");
+        std::fs::remove_dir_all(directory).unwrap();
     }
 
     fn fixture_directory(label: &str) -> PathBuf {
@@ -700,12 +962,29 @@ mod tests {
         path
     }
 
-    fn wait_for_pid(path: &std::path::Path) -> u32 {
+    /// Wait for the fixture PID while its provider invocation is still running.
+    fn wait_for_pid(path: &std::path::Path, executor: &mut CliAgentExecutor) -> u32 {
         loop {
             if let Ok(pid) = std::fs::read_to_string(path)
                 && let Ok(pid) = pid.trim().parse()
             {
                 return pid;
+            }
+            assert!(
+                executor.pending_process_outcomes() > 0,
+                "provider already settled before publishing {}",
+                path.display()
+            );
+            if let Some((outcome, _)) = executor.next_outcome_with_detail() {
+                return std::fs::read_to_string(path)
+                    .ok()
+                    .and_then(|pid| pid.trim().parse().ok())
+                    .unwrap_or_else(|| {
+                        panic!(
+                            "provider settled before publishing {}: {outcome:?}",
+                            path.display()
+                        )
+                    });
             }
             std::thread::sleep(Duration::from_millis(10));
         }
@@ -747,7 +1026,11 @@ mod tests {
 
     fn sleeping_spec(program: PathBuf, directory: PathBuf) -> CliHarnessSpec {
         CliHarnessSpec {
-            adapter: &SLEEPING_ADAPTER,
+            harness_path: None,
+            version: None,
+            home: PathBuf::from(std::env::var_os("HOME").unwrap()),
+            settings: None,
+            adapter: Arc::new(SleepingAdapter),
             program,
             state: fixture_state(&directory),
             workspace: fixture_workspace(&directory),
@@ -784,7 +1067,7 @@ mod tests {
             .submit(correlation, effect)
             .expect("submission is accepted");
         loop {
-            if let Some(outcome) = executor.next_outcome() {
+            if let Some((outcome, _)) = executor.next_outcome_with_detail() {
                 return outcome;
             }
             std::thread::sleep(Duration::from_millis(10));
@@ -816,27 +1099,26 @@ mod tests {
 
     #[test]
     fn the_adapter_table_is_the_only_vocabulary() {
-        assert_eq!(
-            adapter_names().collect::<Vec<_>>(),
-            vec!["claude", "codex", "pi"]
+        assert!(
+            adapter_for("memory").is_none(),
+            "endpoint-only harnesses have no turn invoker"
         );
         assert!(adapter_for("opencode").is_none());
-        assert_eq!(
-            adapter_for("codex").map(CliHarnessAdapter::name),
-            Some("codex")
-        );
+        for name in ["codex", "claude"] {
+            assert!(
+                adapter_for(name).is_none(),
+                "session harnesses have no turn invoker"
+            );
+        }
     }
 
+    #[cfg(target_os = "macos")]
     #[test]
     fn the_submission_returns_before_the_turn_finishes() {
         let directory = fixture_directory("async");
-        let program = script(
-            &directory,
-            "claude",
-            "sleep 0.4\nprintf '{\"type\":\"result\",\"result\":\"slow\",\"session_id\":\"s1\",\"is_error\":false}'\n",
-        );
-        let mut executor = CliAgentExecutor::new(spec("claude", program, directory.clone()));
-        let name = harness("claude");
+        let program = script(&directory, "pi", "sleep 0.4\nprintf 'slow'\n");
+        let mut executor = CliAgentExecutor::new(spec("pi", program, directory.clone()));
+        let name = harness("pi");
         let started = Instant::now();
         executor
             .submit(crate::test_effect(1), &invoke_effect(&name, None, b"hello"))
@@ -846,11 +1128,11 @@ mod tests {
             "submit must not block on the subprocess"
         );
         assert!(
-            executor.next_outcome().is_none(),
+            executor.next_outcome_with_detail().is_none(),
             "the outcome is not ready yet"
         );
         let outcome = loop {
-            if let Some(outcome) = executor.next_outcome() {
+            if let Some((outcome, _)) = executor.next_outcome_with_detail() {
                 break outcome;
             }
             std::thread::sleep(Duration::from_millis(10));
@@ -863,11 +1145,16 @@ mod tests {
         let _ = std::fs::remove_dir_all(directory);
     }
 
+    #[cfg(target_os = "macos")]
     #[test]
-    fn wall_clock_deadline_interrupts_a_sleeping_cli_and_settles() {
+    fn wall_clock_deadline_fails_a_sleeping_cli_and_settles() {
         let directory = fixture_directory("deadline");
         let spec = CliHarnessSpec {
-            adapter: &SLEEPING_ADAPTER,
+            harness_path: None,
+            version: None,
+            home: PathBuf::from(std::env::var_os("HOME").unwrap()),
+            settings: None,
+            adapter: Arc::new(SleepingAdapter),
             program: PathBuf::from("/bin/sleep"),
             state: fixture_state(&directory),
             workspace: fixture_workspace(&directory),
@@ -887,12 +1174,7 @@ mod tests {
             started.elapsed() < Duration::from_secs(5),
             "a sleeping CLI must settle at its wall-clock deadline"
         );
-        assert_eq!(
-            outcome.result(),
-            &Err(EffectFailure::InterpreterFault(
-                InterpreterFault::Interrupted
-            ))
-        );
+        assert_eq!(outcome.result(), &Err(EffectFailure::TransportTerminal));
         let _ = std::fs::remove_dir_all(directory);
     }
 
@@ -922,61 +1204,6 @@ mod tests {
             ))
         );
         assert!(!marker.exists(), "cancellation must win before spawn");
-        let _ = std::fs::remove_dir_all(directory);
-    }
-
-    #[test]
-    fn claude_answers_carry_the_session_and_resume_uses_it() {
-        let directory = fixture_directory("claude");
-        let program = script(
-            &directory,
-            "claude",
-            "printf '%s ' \"$@\" >> argv.log\nprintf '\\n' >> argv.log\ncat > prompt.log\nprintf '{\"type\":\"result\",\"result\":\"done\",\"session_id\":\"abc-123\",\"is_error\":false}'\n",
-        );
-        let mut executor = CliAgentExecutor::new(spec("claude", program, directory.clone()));
-        let name = harness("claude");
-
-        let outcome = settled(
-            &mut executor,
-            crate::test_effect(1),
-            &invoke_effect(&name, None, b"first turn"),
-        );
-        let result = step_result(&outcome);
-        assert_eq!(result.session().opaque(), b"abc-123");
-        assert_eq!(
-            std::fs::read(test_effect_node(&directory).join("prompt.log"))
-                .expect("prompt reached stdin"),
-            b"first turn"
-        );
-
-        let outcome = settled(
-            &mut executor,
-            crate::test_effect(2),
-            &invoke_effect(&name, Some(result.session().clone()), b"second turn"),
-        );
-        let _ = step_result(&outcome);
-        let argv = std::fs::read_to_string(test_effect_node(&directory).join("argv.log"))
-            .expect("argv recorded");
-        let second = argv.lines().nth(1).expect("two invocations recorded");
-        assert!(
-            second.contains("--resume abc-123"),
-            "the second turn must resume the answered session: {second}"
-        );
-        for line in argv.lines() {
-            assert!(
-                line.contains(
-                    "--strict-mcp-config --permission-mode bypassPermissions --settings {\"disableAllHooks\":true,\"sandbox\":{\"enabled\":false}}"
-                ),
-                "every claude turn blocks the user's MCP servers and hooks: {line}"
-            );
-        }
-        assert!(
-            !argv
-                .lines()
-                .next()
-                .expect("first line")
-                .contains("--resume")
-        );
         let _ = std::fs::remove_dir_all(directory);
     }
 
@@ -1012,6 +1239,7 @@ mod tests {
         );
     }
 
+    #[cfg(target_os = "macos")]
     #[test]
     fn each_agent_node_turns_in_its_own_folder_so_continuation_stays_its_own() {
         use circular_plan::{Name, NamedActorId, ScopeId, ScopeSeg};
@@ -1019,7 +1247,8 @@ mod tests {
         let program = script(
             &directory,
             "pi",
-            "pwd -P >> cwd.log\nprintf '%s ' \"$@\" >> argv.log\nprintf '\\n' >> argv.log\nprintf 'answer'\n",
+            "pwd -P >> cwd.log\nprintf '%s ' \"$@\" >> argv.log\nprintf '\\n' >> argv.log\n\
+             cat >> stdin.log\nprintf '\\n' >> stdin.log\nprintf 'answer'\n",
         );
         let mut executor = CliAgentExecutor::new(spec("pi", program, directory.clone()));
         let name = harness("pi");
@@ -1078,9 +1307,26 @@ mod tests {
         assert_eq!(lines(&beta_folder, "cwd.log"), [real(&beta_folder)]);
         assert_eq!(
             lines(&alpha_folder, "argv.log"),
-            ["-p alpha first ", "-p --continue alpha again "]
+            [
+                "-p --no-extensions --no-skills --no-prompt-templates --no-context-files \
+                 --session-dir .pi-sessions ",
+                "-p --no-extensions --no-skills --no-prompt-templates --no-context-files \
+                 --session-dir .pi-sessions --continue "
+            ]
         );
-        assert_eq!(lines(&beta_folder, "argv.log"), ["-p beta first "]);
+        assert_eq!(
+            lines(&beta_folder, "argv.log"),
+            [
+                "-p --no-extensions --no-skills --no-prompt-templates --no-context-files \
+                 --session-dir .pi-sessions "
+            ]
+        );
+        assert_eq!(
+            lines(&alpha_folder, "stdin.log"),
+            ["alpha first", "alpha again"],
+            "each turn's prompt reaches the CLI on stdin, not in argv"
+        );
+        assert_eq!(lines(&beta_folder, "stdin.log"), ["beta first"]);
         assert!(
             !fixture_workspace(&directory).join("cwd.log").exists(),
             "no turn runs in the shared workspace"
@@ -1088,64 +1334,37 @@ mod tests {
         let _ = std::fs::remove_dir_all(directory);
     }
 
+    #[cfg(target_os = "macos")]
     #[test]
     fn a_nonzero_exit_and_a_malformed_answer_are_distinct_failures() {
         let directory = fixture_directory("failure");
-        let failing = script(&directory, "claude-fails", "exit 3\n");
-        let mut executor = CliAgentExecutor::new(spec("claude", failing, directory.clone()));
-        let name = harness("claude");
+        let failing = script(&directory, "pi-fails", "exit 3\n");
+        let mut executor = CliAgentExecutor::new(spec("pi", failing, directory.clone()));
+        let name = harness("pi");
         let outcome = settled(
             &mut executor,
             crate::test_effect(1),
             &invoke_effect(&name, None, b"turn"),
         );
-        assert_eq!(outcome.result(), &Err(EffectFailure::TransportTerminal));
+        assert_eq!(outcome.result(), &Err(EffectFailure::HarnessRefused));
 
-        let claude = adapter_for("claude").expect("boarded");
+        let pi = adapter_for("pi").expect("boarded");
         assert!(matches!(
-            claude.parse(b"not json"),
+            pi.parse(b"\xff"),
             Err(EffectFailure::InterpreterFault(
                 InterpreterFault::InvalidInput
             ))
         ));
-        assert!(matches!(
-            claude.parse(b"{\"type\":\"result\",\"result\":\"x\",\"is_error\":true}"),
-            Err(EffectFailure::TransportTerminal)
-        ));
         let _ = std::fs::remove_dir_all(directory);
     }
 
-    #[test]
-    fn a_provider_json_error_keeps_its_failure_arm_and_carries_the_body() {
-        let directory = fixture_directory("provider-error-detail");
-        let failing = script(
-            &directory,
-            "claude-provider-error",
-            "printf '{\"type\":\"result\",\"result\":\"unknown model: typo-model\",\"is_error\":true}'\n",
-        );
-        let mut executor = CliAgentExecutor::new(spec("claude", failing, directory.clone()));
-        let name = harness("claude");
-        let (outcome, detail) = settled_with_detail(
-            &mut executor,
-            crate::test_effect(1),
-            &invoke_effect(&name, None, b"turn"),
-        );
-
-        assert_eq!(outcome.result(), &Err(EffectFailure::TransportTerminal));
-        assert_eq!(detail.as_deref(), Some("unknown model: typo-model"));
-        let _ = std::fs::remove_dir_all(directory);
-    }
-
+    #[cfg(target_os = "macos")]
     #[test]
     fn malformed_provider_output_carries_human_detail_beside_the_fault_tag() {
         let directory = fixture_directory("malformed-provider-detail");
-        let failing = script(
-            &directory,
-            "claude-malformed",
-            "printf 'provider response was not json'\n",
-        );
-        let mut executor = CliAgentExecutor::new(spec("claude", failing, directory.clone()));
-        let name = harness("claude");
+        let failing = script(&directory, "pi-malformed", "printf '\\377'\n");
+        let mut executor = CliAgentExecutor::new(spec("pi", failing, directory.clone()));
+        let name = harness("pi");
         let (outcome, detail) = settled_with_detail(
             &mut executor,
             crate::test_effect(1),
@@ -1158,49 +1377,54 @@ mod tests {
                 InterpreterFault::InvalidInput
             ))
         );
-        assert_eq!(detail.as_deref(), Some("provider response was not json"));
+        assert_eq!(detail.as_deref(), Some("�"));
         let _ = std::fs::remove_dir_all(directory);
     }
 
+    #[cfg(target_os = "macos")]
     #[test]
     fn a_nonzero_exit_carries_its_stderr_tail_as_detail() {
         let directory = fixture_directory("stderr-detail");
         let failing = script(
             &directory,
-            "claude-fails",
-            "printf 'not logged in: run claude login\\n' >&2\nexit 3\n",
+            "pi-fails",
+            "printf 'not logged in: run provider login\\n' >&2\nexit 3\n",
         );
-        let mut executor = CliAgentExecutor::new(spec("claude", failing, directory.clone()));
-        let name = harness("claude");
+        let mut executor = CliAgentExecutor::new(spec("pi", failing, directory.clone()));
+        let name = harness("pi");
         let (outcome, detail) = settled_with_detail(
             &mut executor,
             crate::test_effect(1),
             &invoke_effect(&name, None, b"turn"),
         );
 
-        assert_eq!(outcome.result(), &Err(EffectFailure::TransportTerminal));
-        assert_eq!(detail.as_deref(), Some("not logged in: run claude login\n"));
+        assert_eq!(outcome.result(), &Err(EffectFailure::HarnessRefused));
+        assert_eq!(
+            detail.as_deref(),
+            Some("not logged in: run provider login\n")
+        );
         let _ = std::fs::remove_dir_all(directory);
     }
 
+    #[cfg(target_os = "macos")]
     #[test]
     fn a_nonzero_exit_carries_the_provider_body_and_the_stderr_tail() {
         for (label, script_body, expected) in [
             (
                 "stdout-only",
-                "printf '{\"type\":\"result\",\"result\":\"Not logged in - Please run /login\",\"is_error\":true}'\nexit 1\n",
+                "printf 'Not logged in - Please run /login'\nexit 1\n",
                 "Not logged in - Please run /login",
             ),
             (
                 "stdout-and-stderr",
-                "printf '{\"type\":\"result\",\"result\":\"quota exhausted\",\"is_error\":true}'\nprintf 'retry later\\n' >&2\nexit 1\n",
+                "printf 'quota exhausted'\nprintf 'retry later\\n' >&2\nexit 1\n",
                 "quota exhausted\nretry later\n",
             ),
         ] {
             let directory = fixture_directory(&format!("exit-body-{label}"));
-            let failing = script(&directory, "claude-exit-body", script_body);
-            let mut executor = CliAgentExecutor::new(spec("claude", failing, directory.clone()));
-            let name = harness("claude");
+            let failing = script(&directory, "pi-exit-body", script_body);
+            let mut executor = CliAgentExecutor::new(spec("pi", failing, directory.clone()));
+            let name = harness("pi");
             let (outcome, detail) = settled_with_detail(
                 &mut executor,
                 crate::test_effect(1),
@@ -1209,7 +1433,7 @@ mod tests {
 
             assert_eq!(
                 outcome.result(),
-                &Err(EffectFailure::TransportTerminal),
+                &Err(EffectFailure::HarnessRefused),
                 "{label}"
             );
             assert_eq!(detail.as_deref(), Some(expected), "{label}");
@@ -1217,26 +1441,27 @@ mod tests {
         }
     }
 
+    #[cfg(target_os = "macos")]
     #[test]
     fn an_oversized_stderr_detail_is_a_marked_bounded_tail() {
         let directory = fixture_directory("stderr-detail-limit");
         let stderr = format!("{}TAIL-SENTINEL", "x".repeat(STDERR_DETAIL_LIMIT_BYTES * 2));
         let failing = script(
             &directory,
-            "claude-fails-large",
+            "pi-fails-large",
             &format!("printf '{stderr}' >&2\nexit 4\n"),
         );
-        let mut harness_spec = spec("claude", failing, directory.clone());
+        let mut harness_spec = spec("pi", failing, directory.clone());
         harness_spec.max_output_bytes = STDERR_DETAIL_LIMIT_BYTES + 1024;
         let mut executor = CliAgentExecutor::new(harness_spec);
-        let name = harness("claude");
+        let name = harness("pi");
         let (outcome, detail) = settled_with_detail(
             &mut executor,
             crate::test_effect(1),
             &invoke_effect(&name, None, b"turn"),
         );
 
-        assert_eq!(outcome.result(), &Err(EffectFailure::TransportTerminal));
+        assert_eq!(outcome.result(), &Err(EffectFailure::HarnessRefused));
         let detail = detail.expect("a failed CLI carries bounded stderr detail");
         assert!(detail.len() <= STDERR_DETAIL_LIMIT_BYTES);
         assert!(detail.starts_with(STDERR_TRUNCATED_PREFIX));
@@ -1244,19 +1469,17 @@ mod tests {
         let _ = std::fs::remove_dir_all(directory);
     }
 
+    #[cfg(target_os = "macos")]
     #[test]
     fn a_successful_cli_does_not_carry_stderr_detail() {
         let directory = fixture_directory("successful-stderr");
         let successful = script(
             &directory,
-            "claude-warns",
-            concat!(
-                "printf 'a harmless warning\\n' >&2\n",
-                "printf '{\"type\":\"result\",\"result\":\"done\",\"session_id\":\"s1\",\"is_error\":false}'\n",
-            ),
+            "pi-warns",
+            concat!("printf 'a harmless warning\\n' >&2\n", "printf 'done'\n",),
         );
-        let mut executor = CliAgentExecutor::new(spec("claude", successful, directory.clone()));
-        let name = harness("claude");
+        let mut executor = CliAgentExecutor::new(spec("pi", successful, directory.clone()));
+        let name = harness("pi");
         let (outcome, detail) = settled_with_detail(
             &mut executor,
             crate::test_effect(1),

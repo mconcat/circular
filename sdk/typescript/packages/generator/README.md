@@ -1,12 +1,12 @@
 # `@circular/generator`
 
 Prints compacted declaration commands as ordinary SDK source without a TypeScript dependency.
-The journal remains the authority; generated source is a reconstruction for reading and editing.
+The journal holds the original declarations. Use the generated source to inspect the declarations. In an edit session, write changes in a separate SDK program.
 
 ```js
 import { generateProgram, generatorEnvironment } from '@circular/generator';
 
-const result = generateProgram(commands, { ...generatorEnvironment, specSet, catalog, admissions });
+const result = generateProgram(commands, { ...generatorEnvironment, specSet, catalog, admissions, templateAdmissions });
 ```
 
 The result is complete source or structured rejection diagnostics. The package owns
@@ -14,16 +14,16 @@ The result is complete source or structured rejection diagnostics. The package o
 source and diagnostic types. Use `@circular/authoring` to prepare and execute source.
 
 
-`generateProgram(commands, { bindings, sdkVersion, specSet, catalog, admissions })` reconstructs
-flat programs. Catalog rows supply static primary ports; admission rows,
-keyed by binding name, supply config-dependent ports. Unknown ports are emitted explicitly.
-Concrete scopes reconstruct as `main.ts` plus `scopes/<name>.ts` modules, recursively. The installed host validates the whole bundle and merges parent topic name lists with child project boundaries. Template scopes use `templates/<name>.ts` with one project input and zero or more project outputs. `replicator` carries exactly `at`, `ttl`, and `capacity`; the installed host tries create-admission and records any container rejection before using the catalog path with the validated policy. This implements authoring round trips; cell execution remains outside this host.
+`generateProgram(commands, { bindings, sdkVersion, specSet, catalog, admissions, templateAdmissions })` reconstructs a flat program as one module. For a pipeline with child scopes or stored templates it produces a source bundle. Catalog rows describe static ports. Placed actors take their admission rows from
+`admissions`, keyed by binding path. Each stored template takes its own relative rows from
+`templateAdmissions`, the port query's `templates` map. The generator prints the port label if present. Otherwise it prints the port ID. An endpoint without a matching row or a template with
+missing or rejected admissions produces a diagnostic.
+The generator writes the root scope to `main.ts` and recursively writes child scopes to `scopes/<name>.ts`. The installed host validates the whole bundle and merges parent topic name lists with child project boundaries. Template scopes use `templates/<name>.ts` with one project input and zero or more project outputs. `replicator` carries exactly `at`, `ttl`, and `capacity`; the installed host tries create-admission and records any container rejection before using the catalog path with the validated policy. This implements authoring round trips; cell execution remains outside this host.
 The root entry exports `generateProgram` and `generatorEnvironment`; the latter supplies the installed SDK version and constructor bindings.
 
 Reconstruction preserves mounts at their authored scope and resolves descendant endpoints relative
-to that module. Presentation `size`/`board` zero extents and every existing wire `view.config` Value can be
-printed and executed without loss. This is a codec round trip, not an admission promise: the current
-engine rejects zero-extent boards and non-Null view configs. `operations` without an export
-surface is outside the cross-edit set shared by the SDK and the canvas; no new spelling is introduced, and closing daemon
-admission belongs to a separate engine change. Unknown commands, raw moves and combinator actor declarations remain
-outside the compacted-state reconstruction domain; combinators are printed as edge preprocessing.
+to that module. The generator prints zero dimensions in `size` and `board`, and includes `view.config` in
+the generated source. The SDK checks reserved fields when that source runs. For example,
+a numeric `heading` is rejected. The engine accepts a view with a text heading and refuses
+a board with zero width or height. An export with `operations` needs a surface, even when
+`operations` is explicitly null. The generator cannot reconstruct unknown commands, raw moves, or combinator actor declarations from compacted state. It prints preprocessing steps on the wire.

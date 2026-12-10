@@ -5,6 +5,17 @@ extern crate self as engine;
 mod engine_modules;
 pub use engine_modules::*;
 
+#[allow(unsafe_code)]
+mod child_exit;
+
+#[cfg(unix)]
+#[allow(unsafe_code)]
+mod atomic_rename;
+
+#[allow(unsafe_code)]
+mod pty_process;
+mod terminal_screen;
+
 #[path = "bin/circular-daemon/daemon.rs"]
 mod daemon;
 
@@ -17,4 +28,3 @@ pub mod closed_tables;
 pub fn run_owner_local_daemon() -> std::process::ExitCode {
     daemon::run()
 }
-

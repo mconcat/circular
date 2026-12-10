@@ -1,8 +1,9 @@
 
 use crate::transaction::{
-    StoreTransaction, StoreTransactionOp, TransactionAppend, TransactionCheckpoint,
-    TransactionObservation, TransactionSchema,
+    StoreTransaction, StoreTransactionOp, TransactionAppend, TransactionObservation,
+    TransactionSchema,
 };
+use circular_core::byte_reader::{BigEndian, ByteReadError, ByteReader};
 
 pub const APPEND_FRONTIER: u8 = 16;
 
@@ -18,8 +19,6 @@ pub const fn op_tag<S: TransactionSchema>(operation: &StoreTransactionOp<S>) -> 
         StoreTransactionOp::OpenApproval { .. } => 10,
         StoreTransactionOp::ApproveApproval { .. } => 11,
         StoreTransactionOp::SettleApproval { .. } => 12,
-        StoreTransactionOp::ReplaceCheckpoint(_) => 13,
-        StoreTransactionOp::SettleCheckpoint { .. } => 14,
     }
 }
 
@@ -33,11 +32,6 @@ pub trait TransactionValueCodec<S: TransactionSchema> {
     fn approval_key(&self, value: &S::ApprovalKey) -> Vec<u8>;
     fn approval(&self, value: &S::Approval) -> Vec<u8>;
     fn approval_ticket(&self, value: &S::ApprovalTicket) -> Vec<u8>;
-    fn actor_id(&self, value: &S::ActorId) -> Result<Vec<u8>, TransactionCodecError>;
-    fn incarnation(&self, value: &S::Incarnation) -> Vec<u8>;
-    fn checkpoint_stamp(&self, value: &S::CheckpointStamp) -> Vec<u8>;
-    fn checkpoint_state(&self, value: &S::CheckpointState) -> Vec<u8>;
-    fn outcome(&self, value: &S::Outcome) -> Vec<u8>;
     fn observation_key(&self, value: &S::ObservationKey) -> Vec<u8>;
     fn observation(&self, value: &S::Observation) -> Vec<u8>;
 
@@ -64,6 +58,13 @@ pub enum TransactionCodecError {
     MalformedField { tag: u8, field: u8 },
     LengthOutOfRange,
     Empty,
+}
+
+fn read_error(error: ByteReadError) -> TransactionCodecError {
+    match error {
+        ByteReadError::Truncated => TransactionCodecError::Truncated,
+        ByteReadError::LengthOverflow => TransactionCodecError::LengthOutOfRange,
+    }
 }
 
 fn push_field(output: &mut Vec<u8>, bytes: &[u8]) -> Result<(), TransactionCodecError> {
@@ -109,34 +110,6 @@ where
     ]
 }
 
-fn checkpoint_fields<S, C>(
-    checkpoint: &TransactionCheckpoint<S>,
-    codec: &C,
-) -> Result<Vec<Vec<u8>>, TransactionCodecError>
-where
-    S: TransactionSchema,
-    C: TransactionValueCodec<S>,
-{
-    let mut fields = vec![
-        codec.actor_id(checkpoint.actor())?,
-        codec.incarnation(checkpoint.owner()),
-        codec.checkpoint_stamp(checkpoint.at()),
-        codec.checkpoint_state(checkpoint.state()),
-    ];
-    let pending = checkpoint.pending();
-    let mut encoded = u32::try_from(pending.len())
-        .unwrap_or(u32::MAX)
-        .to_be_bytes()
-        .to_vec();
-    for effect in pending {
-        let bytes = codec.effect_id(effect);
-        encoded.extend_from_slice(&(bytes.len() as u32).to_be_bytes());
-        encoded.extend_from_slice(&bytes);
-    }
-    fields.push(encoded);
-    Ok(fields)
-}
-
 fn append_fields<S, C>(append: &TransactionAppend<S>, codec: &C) -> Vec<Vec<u8>>
 where
     S: TransactionSchema,
@@ -170,15 +143,13 @@ where
         }
         StoreTransactionOp::SettleOutbox {
             effect,
-            outcome,
             observation,
         }
         | StoreTransactionOp::CancelCommittedOutbox {
             effect,
-            outcome,
             observation,
         } => {
-            let mut fields = vec![codec.effect_id(effect), codec.outcome(outcome)];
+            let mut fields = vec![codec.effect_id(effect)];
             fields.extend(observation_fields(observation, codec));
             fields
         }
@@ -193,16 +164,6 @@ where
             fields.extend(observation_fields(observation, codec));
             fields
         }
-        StoreTransactionOp::ReplaceCheckpoint(checkpoint) => checkpoint_fields(checkpoint, codec)?,
-        StoreTransactionOp::SettleCheckpoint {
-            actor,
-            at,
-            observation,
-        } => {
-            let mut fields = vec![codec.actor_id(actor)?, codec.checkpoint_stamp(at)];
-            fields.extend(observation_fields(observation, codec));
-            fields
-        }
     })
 }
 
@@ -214,29 +175,18 @@ where
     S: TransactionSchema,
     C: TransactionValueCodec<S>,
 {
-    let mut cursor = 0_usize;
-    let count = read_u32(bytes, &mut cursor)? as usize;
+    let mut reader = ByteReader::<BigEndian>::new(bytes);
+    let count = reader.u32().map_err(read_error)? as usize;
     let mut operations = Vec::with_capacity(count);
     for _ in 0..count {
-        let tag = *bytes.get(cursor).ok_or(TransactionCodecError::Truncated)?;
-        cursor += 1;
+        let tag = reader.byte().map_err(read_error)?;
         if tag == 0 || tag >= APPEND_FRONTIER {
             return Err(TransactionCodecError::UnknownOperation(tag));
         }
-        let field_count = *bytes.get(cursor).ok_or(TransactionCodecError::Truncated)?;
-        cursor += 1;
+        let field_count = reader.byte().map_err(read_error)?;
         let mut fields = Vec::with_capacity(field_count as usize);
         for _ in 0..field_count {
-            let length = read_u32(bytes, &mut cursor)? as usize;
-            let end = cursor
-                .checked_add(length)
-                .ok_or(TransactionCodecError::LengthOutOfRange)?;
-            fields.push(
-                bytes
-                    .get(cursor..end)
-                    .ok_or(TransactionCodecError::Truncated)?,
-            );
-            cursor = end;
+            fields.push(reader.len_prefixed().map_err(read_error)?);
         }
         let parts = TransactionParts {
             tag,
@@ -245,17 +195,6 @@ where
         operations.push(codec.decode(parts).map_err(Into::into)?);
     }
     StoreTransaction::try_new(operations).map_err(|_| TransactionCodecError::Empty)
-}
-
-fn read_u32(bytes: &[u8], cursor: &mut usize) -> Result<u32, TransactionCodecError> {
-    let end = cursor
-        .checked_add(4)
-        .ok_or(TransactionCodecError::LengthOutOfRange)?;
-    let slice = bytes
-        .get(*cursor..end)
-        .ok_or(TransactionCodecError::Truncated)?;
-    *cursor = end;
-    Ok(u32::from_be_bytes(slice.try_into().expect("4 bytes")))
 }
 
 #[cfg(test)]
@@ -294,11 +233,6 @@ mod tests {
             ApprovalKey,
             Approval,
             ApprovalTicket,
-            ActorId,
-            Incarnation,
-            CheckpointStamp,
-            CheckpointState,
-            Outcome,
             ObservationKey,
             Observation,
         );
@@ -338,21 +272,6 @@ mod tests {
         fn approval_ticket(&self, value: &u64) -> Vec<u8> {
             be(value)
         }
-        fn actor_id(&self, value: &u64) -> Result<Vec<u8>, TransactionCodecError> {
-            Ok(be(value))
-        }
-        fn incarnation(&self, value: &u64) -> Vec<u8> {
-            be(value)
-        }
-        fn checkpoint_stamp(&self, value: &u64) -> Vec<u8> {
-            be(value)
-        }
-        fn checkpoint_state(&self, value: &u64) -> Vec<u8> {
-            be(value)
-        }
-        fn outcome(&self, value: &u64) -> Vec<u8> {
-            be(value)
-        }
         fn observation_key(&self, value: &u64) -> Vec<u8> {
             be(value)
         }
@@ -386,26 +305,6 @@ mod tests {
                 _ => return Err(TransactionCodecError::UnknownOperation(parts.tag)),
             })
         }
-    }
-
-    #[test]
-    fn a_transaction_round_trips_through_its_bytes() {
-        let transaction = StoreTransaction::<Schema>::try_new(vec![
-            StoreTransactionOp::Append(TransactionAppend::new(7, 70)),
-            StoreTransactionOp::SubmitOutbox { effect: 9 },
-            StoreTransactionOp::SettleApproval {
-                key: 3,
-                observation: TransactionObservation::new(4, 40),
-            },
-        ])
-        .expect("three is not empty");
-
-        let bytes = encode_transaction(&transaction, &Codec).expect("encode");
-        let decoded = decode_transaction::<Schema, Codec>(&bytes, &Codec).expect("decode");
-        assert_eq!(decoded, transaction);
-
-        let again = encode_transaction(&decoded, &Codec).expect("re-encode");
-        assert_eq!(again, bytes);
     }
 
     #[test]

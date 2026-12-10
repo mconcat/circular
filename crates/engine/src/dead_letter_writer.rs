@@ -1,7 +1,7 @@
 
 use circular_core::{BuiltinObservationName, ProducerIdentity, Stamp, Value};
 use circular_protocol::dead_letter::{DeadLetterReasonRejection, decode_dead_letter_reason};
-use circular_runtime::{DeadLetterLane, DeadLetterRecord};
+use circular_runtime::DeadLetterRecord;
 use circular_store::{
     ClassKey, ObservationBucket, ObservationFact, ObservationItemKey, ObservationKey,
     ObservationRecord, ProductStore, Record, RecordOrigin, StoreSchema,
@@ -24,17 +24,21 @@ impl fmt::Display for DeadLetterValueRejection {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::FactIsNotDeadLetter => {
-                formatter.write_str("dead-letter entry is not a DeadLetter observation")
+                formatter.write_str("rejected input entry is not a DeadLetter observation")
             }
             Self::PayloadNotCanonical => {
-                formatter.write_str("dead-letter payload is not a canonical Value")
+                formatter.write_str("rejected input payload is not a canonical Value")
             }
-            Self::CarrierIsNotObject => formatter.write_str("dead-letter payload is not an object"),
-            Self::MissingReason => formatter.write_str("dead-letter payload has no reason"),
+            Self::CarrierIsNotObject => {
+                formatter.write_str("rejected input payload is not an object")
+            }
+            Self::MissingReason => formatter.write_str("rejected input payload has no reason"),
             Self::InvalidReason(reason) => {
-                write!(formatter, "invalid dead-letter reason: {reason:?}")
+                write!(formatter, "invalid rejected input reason: {reason:?}")
             }
-            Self::MissingDropped => formatter.write_str("dead-letter payload has no dropped stamp"),
+            Self::MissingDropped => {
+                formatter.write_str("rejected input payload has no dropped stamp")
+            }
             Self::InvalidDropped(reason) => write!(formatter, "invalid dropped stamp: {reason}"),
         }
     }
@@ -74,36 +78,6 @@ where
         ObservationItemKey::new(kind(BuiltinObservationName::DeadLetterEntry), identity),
         encode(record),
     ))
-}
-
-#[must_use]
-pub fn dead_letter_batch<S, P, D>(
-    lane: &DeadLetterLane<P, D>,
-    mut coordinates: impl FnMut(usize, &DeadLetterRecord<P, D>) -> DeadLetterCoordinates<S>,
-    mut kind: impl FnMut(BuiltinObservationName) -> S::ObservationKindKey,
-    mut encode: impl FnMut(&DeadLetterRecord<P, D>) -> S::ObservationPayload,
-) -> Option<circular_store::AppendBatch<S>>
-where
-    S: StoreSchema,
-    P: ProducerIdentity,
-{
-    let records = lane
-        .records()
-        .iter()
-        .enumerate()
-        .map(|(index, record)| {
-            project_dead_letter::<S, P, D>(
-                record,
-                coordinates(index, record),
-                &mut kind,
-                &mut encode,
-            )
-        })
-        .collect::<Vec<_>>();
-    if records.is_empty() {
-        return None;
-    }
-    Some(circular_store::AppendBatch::try_new(records).expect("non-emptiness was checked above"))
 }
 
 /// The validated carrier used by the daemon's `dead.letters` answer.
@@ -153,11 +127,7 @@ mod tests {
     use circular_core::{EncodedPayload, PayloadVersionTag, Sequence, Tick};
     use circular_plan::{ActorId, Name, ScopeId};
     use circular_runtime::{DeadLetterOrigin, DeadLetterReason};
-    use circular_store::{
-        Bound, IncarnationId, MemoryStore, ObservationScope, PagePolicy, ProductStore, Query,
-        ScanStart, Store,
-    };
-    use std::num::NonZeroUsize;
+    use circular_store::{IncarnationId, ProductStore};
 
     fn actor(value: &str) -> ActorId {
         ActorId::from(circular_plan::NamedActorId::new(
@@ -170,31 +140,6 @@ mod tests {
         circular_plan::NamedActorId::new(ScopeId::root(), Name::from_normalized(value))
     }
 
-    fn lane() -> DeadLetterLane<ActorId, u8> {
-        let mut lane = DeadLetterLane::new(ScopeId::root());
-        for (index, reason) in [
-            DeadLetterReason::Poisoned,
-            DeadLetterReason::DestinationGone,
-            DeadLetterReason::OutcomeUnclaimed,
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            lane.write(DeadLetterRecord::new(
-                u8::try_from(index).unwrap(),
-                DeadLetterOrigin::new(actor("sink"), None),
-                reason,
-                circular_core::Stamp::from_event_producer(
-                    Tick::ZERO,
-                    named("sink"),
-                    Sequence::new(u64::try_from(index).unwrap() + 1).unwrap(),
-                    circular_core::RevisionEpochId::new(1).expect("first revision"),
-                ),
-            ));
-        }
-        lane
-    }
-
     fn coordinates(
         index: usize,
         _record: &DeadLetterRecord<ActorId, u8>,
@@ -205,7 +150,7 @@ mod tests {
                 Tick::new(ordinal),
                 named("sink"),
                 Sequence::new(ordinal).unwrap(),
-                circular_core::RevisionEpochId::new(1).expect("first revision"),
+                circular_core::RevisionEpochId::new(1),
             ),
             bucket: ObservationBucket::from_millis(ordinal),
             identity: circular_store::OpaqueId::new(ordinal),
@@ -213,27 +158,19 @@ mod tests {
         }
     }
 
-    fn encode(record: &DeadLetterRecord<ActorId, u8>) -> EncodedPayload {
-        EncodedPayload::new(PayloadVersionTag::FIRST, &[*record.subject()])
-    }
-
-    #[test]
-    fn an_empty_lane_writes_nothing() {
-        assert!(
-            dead_letter_batch::<ProductStore, ActorId, u8>(
-                &DeadLetterLane::new(ScopeId::root()),
-                coordinates,
-                |name| name,
-                encode,
-            )
-            .is_none()
-        );
-    }
-
     #[test]
     fn a_named_dead_letter_with_an_unknown_reason_is_rejected_not_skipped() {
-        let lane = lane();
-        let runtime_record = &lane.records()[0];
+        let runtime_record = &DeadLetterRecord::new(
+            0_u8,
+            DeadLetterOrigin::new(actor("sink"), None),
+            DeadLetterReason::Poisoned,
+            Stamp::from_event_producer(
+                Tick::ZERO,
+                named("sink"),
+                Sequence::FIRST,
+                circular_core::RevisionEpochId::new(1),
+            ),
+        );
         let unknown_reason = Value::object([
             ("code", Value::String("future_reason".to_owned())),
             ("detail", Value::Null),
@@ -297,12 +234,12 @@ pub fn product_dead_letter_payload(
         &circular_actors::types::to_unnamed_shape(record.subject().shape().as_shape()),
     );
     let shape = circular_protocol::port_type::encode_port_shape(&shape)
-        .map_err(|error| format!("dead-letter subject shape is not publishable: {error}"))?;
+        .map_err(|error| format!("rejected input subject shape is not publishable: {error}"))?;
     let origin = Value::object([
         (
             "actor",
             circular_store::actor_value(record.origin().actor())
-                .map_err(|error| format!("dead-letter origin is not publishable: {error}"))?,
+                .map_err(|error| format!("rejected input origin is not publishable: {error}"))?,
         ),
         (
             "port",
@@ -312,12 +249,12 @@ pub fn product_dead_letter_payload(
                 .map_or(Value::Null, |port| Value::String(port.as_str().to_owned())),
         ),
     ])
-    .map_err(|error| format!("dead-letter origin carrier is invalid: {error:?}"))?;
+    .map_err(|error| format!("rejected input origin carrier is invalid: {error:?}"))?;
     let subject = Value::object([
         ("shape", shape),
         ("value", record.subject().value().clone()),
     ])
-    .map_err(|error| format!("dead-letter subject carrier is invalid: {error:?}"))?;
+    .map_err(|error| format!("rejected input subject carrier is invalid: {error:?}"))?;
     let mut fields = vec![
         (
             "dropped",
@@ -334,33 +271,22 @@ pub fn product_dead_letter_payload(
         (
             "scope",
             circular_store::scope_value(scope)
-                .map_err(|error| format!("dead-letter scope is not publishable: {error}"))?,
+                .map_err(|error| format!("rejected input scope is not publishable: {error}"))?,
         ),
         ("subject", subject),
     ];
-    if let Some(target) = record.target() {
-        let target = match target {
-            circular_runtime::DeadLetterTarget::Delivery(edge) => circular_store::edge_value(edge)
-                .map_err(|error| format!("dead-letter target edge: {error}"))?,
-            circular_runtime::DeadLetterTarget::Outlet { actor, port } => Value::object([
-                (
-                    "actor",
-                    circular_store::actor_value(actor)
-                        .map_err(|error| format!("dead-letter target actor: {error}"))?,
-                ),
-                ("port", Value::string(port.as_str())),
-            ])
-            .map_err(|error| format!("dead-letter target outlet: {error:?}"))?,
-        };
+    if let Some(edge) = record.target() {
+        let target = circular_store::edge_value(edge)
+            .map_err(|error| format!("rejected input target wire: {error}"))?;
         fields.push(("target", target));
     }
     let value = Value::object(fields)
-        .map_err(|error| format!("dead-letter carrier is invalid: {error:?}"))?;
+        .map_err(|error| format!("rejected input carrier is invalid: {error:?}"))?;
     let bytes = circular_core::encode(
         &value,
         circular_core::Ceilings::for_boundary(circular_core::Boundary::Journal),
     )
-    .map_err(|error| format!("dead-letter carrier does not encode: {error}"))?;
+    .map_err(|error| format!("could not encode the rejected input record: {error}"))?;
     Ok(circular_core::EncodedPayload::new(
         circular_core::PayloadVersionTag::FIRST,
         &bytes,

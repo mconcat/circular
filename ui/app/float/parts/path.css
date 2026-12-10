@@ -1,0 +1,53 @@
+.float-observation.run .path { display: inline-flex; flex-wrap: wrap; gap: 6px; row-gap: 4px; align-items: baseline; min-width: 0; }
+.float-observation.run .pseg {
+  font: 600 var(--fs-read)/16px var(--sans); color: var(--ink); background: transparent; border: 0; padding: 0; margin: 0;
+  cursor: pointer; text-decoration: underline 1px dotted rgb(from var(--ink) r g b / .42); text-underline-offset: 3px;
+}
+.float-observation.run .pseg:not(.pipe), .float-observation.run .pseg.unnamed { font-weight: 400; color: var(--ink2); }
+.float-observation.run b.pseg.here { text-decoration: none; cursor: default; font-weight: 600; color: var(--ink); }
+.float-observation.run b.pseg.here.unnamed { font-weight: 400; color: var(--ink2); }
+.float-observation.run .pseg:focus-visible { outline: 2px solid var(--ink); outline-offset: 1px; }
+.float-observation.run .pseg code { font: 400 10.5px/14px var(--mono); color: var(--ink2); }
+.float-observation.run .psep { font-style: normal; color: var(--ink3); }
+.float-observation.run .psub { font-style: normal; font-weight: 400; color: var(--ink2); }
+.float-observation.run .ppre { color: var(--ink2); }
+@media (hover: hover) { .float-observation.run button.pseg:hover { text-decoration-style: solid; color: var(--ink); } }
+@media (pointer: coarse) {
+  .float-observation.run button.pseg { position: relative; }
+  .float-observation.run button.pseg::after { content: ''; position: absolute; inset: -10px -3px; }
+}
+
+.pipeline-toggle, .pipeline-more, .pipeline-alert {
+  color: var(--ink2); border: 1px solid var(--line); border-radius: 2px; background: transparent;
+  font: inherit; cursor: pointer; padding: 0 4px;
+}
+.pipeline-toggle[aria-expanded=true], .pipeline-toggle:hover, .pipeline-more:hover {
+  background: color-mix(in srgb, var(--ink) 7%, transparent); color: var(--ink);
+}
+.float-list.pipeline-list {
+  left: 9px; z-index: 2147482002; width: min(310px, calc(100% - 18px)); min-height: 0;
+}
+.pipeline-row { display: flex; align-items: center; }
+.pipeline-row .r { display: flex; align-items: baseline; gap: 8px; flex-wrap: wrap; flex: 1; min-width: 0; }
+.pipeline-row .pipeline-name { flex: 1; overflow-wrap: anywhere; }
+.pipeline-row [aria-current=true]:disabled { color: var(--ink); font-weight: 600; }
+.pipeline-row button.r:not(:disabled):hover, .pipeline-list > button:hover { background: var(--line); }
+.pipeline-row code, .pipeline-refusal code { font: 400 10.5px/14px var(--mono); }
+.pipeline-row small { flex-basis: 100%; }
+.pipeline-state, .pipeline-name code { color: var(--ink2); }
+.pipeline-more { margin-right: 6px; }
+.pipeline-actions { border-top: 1px solid var(--line); padding: 6px 8px; }
+.pipeline-actions label { display: flex; align-items: baseline; gap: 8px; padding-bottom: 6px; }
+.pipeline-actions .hp-op { margin-right: 5px; }
+.pipeline-list > button { border-top: 1px solid var(--line); font-weight: 600; }
+.pipeline-refusal { padding: 4px 8px; color: var(--kt-block); overflow-wrap: anywhere; }
+.pipeline-refusal code { margin-inline-start: 5px; }
+.float-observation.run { max-width: calc(100% - 18px); }
+.float-observation.run .l { flex-wrap: wrap; row-gap: 4px; max-width: 100%; box-sizing: border-box; }
+.float-observation.run .path { max-width: 100%; }
+.float-observation.run .pseg { max-width: 100%; overflow-wrap: anywhere; white-space: normal; }
+.pipeline-toggle { min-width: 16px; min-height: 16px; line-height: 1; }
+@media (pointer: coarse) {
+  .pipeline-toggle { position: relative; }
+  .pipeline-toggle::after { content: ''; position: absolute; inset: -8px -3px; }
+}

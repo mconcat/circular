@@ -20,11 +20,14 @@ pub(crate) struct SystemTime {
 }
 
 impl SystemTime {
-    pub(crate) fn stand() -> std::io::Result<Arc<Self>> {
+    pub(crate) fn stand(
+        execution: &engine::execution_profile::ProductExecutionProfile,
+    ) -> std::io::Result<Arc<Self>> {
         let (deadlines, mut mailbox) = tokio::sync::mpsc::unbounded_channel::<Deadline>();
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_time()
             .build()?;
+        let execution = execution.clone();
         std::thread::Builder::new()
             .name("system-time".to_owned())
             .spawn(move || {
@@ -36,6 +39,7 @@ impl SystemTime {
                     let time = Arc::new(engine::TimeActor::spawn(
                         &tokio::runtime::Handle::current(),
                         source,
+                        &execution,
                     ));
                     while let Some(deadline) = mailbox.recv().await {
                         let time = time.clone();
@@ -72,28 +76,3 @@ impl SystemTime {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn a_registered_deadline_is_answered_by_message_after_it_passes() {
-        let time = SystemTime::stand().expect("the time actor stands");
-        let wake = Arc::new(engine::wake::Wake::new().expect("wake"));
-        let (reply, answers) = mpsc::channel();
-        let started = std::time::Instant::now();
-        assert!(time.register(Tick::new(0), 1, reply.clone(), wake.clone()));
-        assert!(started.elapsed() < std::time::Duration::from_millis(50));
-        let first = answers
-            .recv_timeout(std::time::Duration::from_secs(5))
-            .expect("the first answer arrives");
-        assert_eq!(first.generation, 1);
-        let now = first.now.expect("the time actor answers");
-        assert!(time.register(Tick::new(now.get() + 40), 2, reply, wake));
-        let second = answers
-            .recv_timeout(std::time::Duration::from_secs(5))
-            .expect("the deadline answer arrives");
-        assert_eq!(second.generation, 2);
-        assert!(second.now.expect("answers").get() >= now.get() + 40);
-    }
-}

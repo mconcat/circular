@@ -2,6 +2,8 @@
 
 mod actor;
 mod agent;
+pub mod harness_session;
+pub use harness_session::{HarnessCommand, HarnessSessionEvent, SessionResume};
 mod approval;
 mod arrival;
 mod capability;
@@ -9,6 +11,7 @@ mod effect;
 mod effect_identity;
 mod effect_identity_codec;
 mod effect_term_codec;
+mod egress;
 mod failure;
 mod folded_config;
 mod instance;
@@ -35,7 +38,7 @@ pub use actor::{
 pub use agent::{
     AgentHarnessName, AgentInvokeSpec, AgentInvokeSpecError, AgentPayload, AgentProgressRecord,
     AgentSessionId, AgentStepNext, AgentStepRequest, AgentStepRequestError, AgentStepResult,
-    AgentStepResultError, AgentToolCall, AgentToolCallId, AgentToolResult,
+    AgentStepResultError, AgentTerminalName, AgentToolCall, AgentToolCallId, AgentToolResult,
     ConcreteExternalEffectTag, ConcreteOutcomeMismatch, ConcreteOutcomePayload, EmptyAgentName,
     EmptyAgentToolCallId, ToolName,
 };
@@ -45,27 +48,25 @@ pub use approval::{
     ApprovalState, ApprovalTicket, OpenApprovalState,
 };
 pub use arrival::{
-    ActorArrivals, ArrivalOrigin, ArrivalSource, ArrivalStep, ArrivalStepError, ArrivalStepOutput,
-    Checked, ConsumeStep, EmptyExternalOrigin, ExternalOrigin, IndexRule, IngressEdges, LogCut,
-    RecordStep, RecordedArrival,
+    ArrivalOrigin, CapabilityQuestion, CapabilityRight, CapabilitySender, EmptyExternalOrigin,
+    ExternalOrigin, LogCut,
 };
 #[cfg(any(test, feature = "test-support"))]
 pub use capability::GrantIssuer;
 pub use capability::{
     AccessAllowance, AccessBoundary, AgentHarness, AgentHarnessAuthorityBearer, AgentHarnessGrant,
     AgentHarnessNames, ApprovalRequest, Capability, CapabilityGrant, CapabilitySet, Ceiling,
-    CivilTime, CompleteAccessBoundary, CpuTime, EffectCapability, FilesystemAuthorityBearer,
-    FsRead, FsReadGrant, FsWrite, FsWriteGrant, Granted, HostedDelegation, HttpFetch,
-    HttpFetchAuthorityBearer, HttpFetchGrant, HttpHosts, IsolationBoundary, MemoryBytes,
-    ModelProvider, NetworkListen, NetworkOutbound, NormalizedPath, NotificationChannels,
-    PathNormalizationError, PathScope, PathScopes, PeerAdvertise, PeerAdvertiseGrant,
-    PeerAdvertisementScope, PeerAdvertisementScopes, PeerAuthorityBearer, PeerConnect,
-    PeerDiscover, PeerDiscoverGrant, PeerRealmScope, PeerRealmScopes, PeerReceive,
-    PeerReceiveGrant, PeerSend, PeerSendGrant, PeerSenderScopes, PeerTargetScopes,
-    ProcessAuthorityBearer, ProcessCount, ProcessSpawn, ProcessSpawnGrant, ProcessSpawnParameters,
-    ProcessTargets, ResourceCeilings, ResourceUsage, UserNotify, UserNotifyAuthorityBearer,
-    UserNotifyGrant, WorkspaceProcessAccess, WorkspaceProcessGrant, authority_admits,
-    authority_entry_is_valid, authority_host,
+    CivilTime, CompleteAccessBoundary, CpuTime, Edit, EditAuthorityBearer, EditGrant,
+    EffectCapability, FilesystemAuthorityBearer, FsRead, FsReadGrant, FsWrite, FsWriteGrant,
+    Granted, HostedDelegation, HttpFetch, HttpFetchAuthorityBearer, HttpFetchGrant, HttpHosts,
+    IsolationBoundary, MemoryBytes, ModelProvider, NetworkListen, NetworkListenGrant,
+    NetworkOutbound, NormalizedPath, NotificationChannels, PathNormalizationError, PathScope,
+    PathScopes, PeerAdvertise, PeerAdvertiseGrant, PeerAdvertisementScope, PeerAdvertisementScopes,
+    PeerAuthorityBearer, PeerConnect, PeerRealmScope, PeerReceive, PeerReceiveGrant, PeerSend,
+    PeerSendGrant, PeerSenderScopes, PeerTargetScopes, ProcessAuthorityBearer, ProcessCount,
+    ProcessSpawn, ProcessSpawnGrant, ProcessSpawnParameters, ProcessTargets, ResourceCeilings,
+    ResourceUsage, UserNotify, UserNotifyAuthorityBearer, UserNotifyGrant, WorkspaceProcessAccess,
+    WorkspaceProcessGrant, authority_admits, authority_entry_is_valid, authority_host,
 };
 pub use circular_core::{Millis, NonZeroMillis, RecordedInstant, ZeroMillisError};
 pub use circular_plan::PreprocessKind;
@@ -78,59 +79,53 @@ pub use effect::{
     ActorEffect, ActorEffects, ByteRange, Effect, EffectCtor, Effects, FileReadSpec, FileWriteMode,
     FileWriteSpec, HttpHeader, HttpHeaderError, HttpHeaderValue, HttpMethod, HttpRequestSpec,
     HttpRequestSpecError, HttpUrl, HttpUrlError, NotificationChannel, NotificationSpec,
-    ProcessSpec, ProgramName, ScheduleCorrelation, ScheduleSpec, caps, required_capability,
+    ProcessSpec, ProgramName, ScheduleCorrelation, ScheduleSpec,
 };
 pub use effect_term_codec::{
-    TERM_CODEC_VERSION, TermApproval, TermCodecError, decode_term, decode_term_approval,
-    encode_term, try_encode_term,
+    TERM_CODEC_VERSION, TermCodecError, decode_term, encode_term, try_encode_term,
 };
+pub use egress::EgressEntry;
 pub use failure::{
-    DeadLetterLane, DeadLetterLaneActivationError, DeadLetterLanes, DeadLetterOrigin,
-    DeadLetterReason, DeadLetterRecord, DeadLetterTarget, IncarnationState, IncarnationTransition,
-    IncarnationTransitionError, PreprocessFailurePoint, ProcessingCause, ProcessingFailureEmission,
-    ProcessingFailureRoute, RestartBudget, RestartBudgetError, RestartController,
-    RestartDisposition, RestartParameters, RestartableActorFailure, classify_effect_failure,
-    processing_letter, route_processing_failure,
+    DeadLetterOrigin, DeadLetterReason, DeadLetterRecord, IncarnationTransition,
+    PreprocessFailurePoint, ProcessingCause, classify_effect_failure,
 };
 pub use folded_config::{FoldedConfig, FoldedConfigMismatch};
 pub use instance::{
-    InstanceAuthority, InstanceAuthorityBearer, InstanceDisposition, InstanceGovernor,
-    InstanceIntent, InstanceMutationSpec, InstanceRegistry,
+    InstanceAuthority, InstanceAuthorityBearer, InstanceDisposition, InstanceIntent,
+    InstanceMutationSpec,
 };
 pub use interpreter::{
-    ApprovalGate, ApprovalGateDisposition, EffectTerm, Interpreter, LiveInterpreter,
-    RecordedOutcome, SubmitError, VirtualizedBuildError, VirtualizedHistoryResidual,
-    VirtualizedInterpreter,
+    ApprovalGateDisposition, EffectTerm, Interpreter, LiveInterpreter, RecordedOutcome,
+    SubmitError, VirtualizedBuildError, VirtualizedHistoryResidual, VirtualizedInterpreter,
 };
 pub use keyed::{KeyedDelivery, KeyedEmission, KeyedInlet};
 pub use lifecycle::{
-    ActorRestoreError, ActorState, Checkpoint, CheckpointRestore, ConfigChangeOutcome,
-    EditableActor,
+    ActorCheckpointError, ActorRestoreError, ActorState, Checkpoint, CheckpointRestore,
+    ConfigChangeOutcome, EditableActor,
 };
 pub use lookup::{
     ConsumedSet, DivergenceKind, LoggedOutcome, LookupKey, LookupResult, OutcomeLog,
     OutcomeLogBuildError,
 };
 pub use outcome::{
-    Divergence, EffectFailure, EffectOutcome, HttpResponse, InterpreterFault, NotificationReceipt,
-    OutcomePayload, ProcessResult,
+    Divergence, EffectFailure, EffectOutcome, EgressDenial, HttpResponse, InterpreterFault,
+    NotificationReceipt, OutcomePayload, ProcessResult,
 };
 pub use outcome_codec::{OUTCOME_CODEC_VERSION, OutcomeCodecError, decode_outcome, encode_outcome};
 pub use peer::{
-    AdmittedPeerEvent, BindRequest, BindingLease, CrashDurablePeerOutcomeArrival,
-    DeliveryDisposition, DiscoverRequest, DurablyCommittedPeerEvent, EmptyPeerIdentifier,
-    ExternalPeerSend, InboundPolicy, MemoryPeerAdapter, MemoryPeerContactCounts,
-    OpaqueProviderFields, Peer, PeerAcknowledgeError, PeerAcknowledgeFailure, PeerActorIncarnation,
-    PeerAdapter, PeerAdapterCapabilities, PeerAdapterName, PeerAddress, PeerAdvertisementMode,
-    PeerAvailability, PeerBinding, PeerBindingCapabilities, PeerBindingId, PeerBindingState,
-    PeerBody, PeerCapabilities, PeerCursor, PeerDiagnostic, PeerDiscoveryMode, PeerDisplayName,
-    PeerEffect, PeerEffectTerm, PeerEvent, PeerEventEnvelope, PeerEventStream, PeerFailure,
-    PeerFailureKind, PeerId, PeerIngressCommitError, PeerKind, PeerMessage, PeerMessageId,
+    AdmittedPeerEvent, BindRequest, BindResume, BindingLease, CrashDurablePeerOutcomeArrival,
+    DeliveryDisposition, DurablyCommittedPeerEvent, EmptyPeerIdentifier, ExternalPeerSend,
+    InboundPolicy, MemoryPeerAdapter, MemoryPeerContactCounts, OpaqueProviderFields,
+    PeerAcknowledgeError, PeerAcknowledgeFailure, PeerActorIncarnation, PeerAdapter,
+    PeerAdapterCapabilities, PeerAdapterName, PeerAddress, PeerAdvertisementMode, PeerBinding,
+    PeerBindingCapabilities, PeerBindingId, PeerBindingState, PeerBody, PeerCursor, PeerDiagnostic,
+    PeerDisplayName, PeerEffect, PeerEffectTerm, PeerEvent, PeerEventEnvelope, PeerEventStream,
+    PeerFailure, PeerFailureKind, PeerId, PeerIngressCommitError, PeerMessage, PeerMessageId,
     PeerOutcomeArrivalReceipt, PeerOutcomeArrivalStore, PeerProvenance, PeerRealmId,
-    PeerReceiveCursorMode, PeerReplayTape, PeerReplyAddressMode, PeerResolveError, PeerSnapshot,
-    PeerStamp, PeerTextError, ProviderFieldsError, ProviderIngressReceipt, ProviderMessageId,
-    SendRequest, SubmissionReceipt, SubmissionReceiptError, UnbindReceipt, commit_peer_event,
-    decode_peer_envelope, encode_peer_envelope,
+    PeerReceiveCursorMode, PeerReplayTape, PeerReplyAddressMode, PeerStamp, PeerTextError,
+    ProviderFieldsError, ProviderIngressReceipt, ProviderMessageId, SendRequest, SubmissionReceipt,
+    SubmissionReceiptError, UnbindReceipt, commit_peer_event, decode_peer_envelope,
+    encode_peer_envelope,
 };
 pub use peer_bridge::{
     BridgePeerAdapter, InvalidBridgeContractVersion, PeerBridgeContractVersion, ProviderPeerBridge,
@@ -155,7 +150,7 @@ pub(crate) fn test_effect(index: u64) -> EffectId {
         ),
         actor.clone(),
         circular_core::Sequence::new(7).expect("positive sequence"),
-        circular_core::RevisionEpochId::new(1).expect("first revision"),
+        circular_core::RevisionEpochId::new(1),
     );
     EffectId::from_components(
         actor.into(),

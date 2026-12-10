@@ -1,4 +1,7 @@
-/** Declaration of the existing value.js UInt decoder wrapper. No new runtime class or brand. */
+/**
+ * The UInt wrapper returned by the decoder in `value.js`. This declaration refers to the same runtime
+ * class and introduces no separate brand.
+ */
 export declare class CircularUInt {
   constructor(value: bigint);
   readonly value: bigint;

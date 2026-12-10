@@ -1,3 +1,12 @@
+//! Measured Claude 2.1.258 / peerProtocol 1 boundary.
+//!
+//! This module handles
+//! registry facts and message lines, not acknowledgement semantics. A successful
+//! write is not a SubmissionReceipt or an AdmittedPeerEvent.
+#[path = "claude/session.rs"]
+mod session;
+pub(crate) use session::declared_session;
+
 use serde_json::{Value, json};
 use std::{io, path::Path};
 
@@ -9,7 +18,6 @@ pub struct ClaudeRegistryEntry {
     process_start: String,
     socket: String,
     session: String,
-    name: String,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -29,7 +37,7 @@ fn string<'a>(value: &'a Value, key: &str) -> io::Result<&'a str> {
         .get(key)
         .and_then(Value::as_str)
         .filter(|text| !text.is_empty() && !text.contains('\0'))
-        .ok_or_else(|| invalid("Claude fixture requires a nonempty string field"))
+        .ok_or_else(|| invalid("field must be a nonempty string without NUL characters"))
 }
 fn attribute(value: &str) -> io::Result<()> {
     if value.is_empty()
@@ -38,7 +46,7 @@ fn attribute(value: &str) -> io::Result<()> {
             .any(|c| matches!(c, '"' | '<' | '>' | '&' | '\r' | '\n' | '\0'))
     {
         return Err(invalid(
-            "Claude tag attribute escaping has not been measured",
+            "Claude tag attribute is empty or contains an unsupported character",
         ));
     }
     Ok(())
@@ -58,9 +66,8 @@ impl ClaudeRegistryEntry {
     /// is deliberately separate so an old PID's file cannot become a live peer.
     pub fn decode(path: &Path, bytes: &[u8]) -> io::Result<Self> {
         let value: Value = serde_json::from_slice(bytes)?;
-        if value.get("version").and_then(Value::as_str) != Some(VERSION)
-            || value.get("peerProtocol").and_then(Value::as_u64) != Some(1)
-        {
+        string(&value, "version")?;
+        if value.get("peerProtocol").and_then(Value::as_u64) != Some(1) {
             return Err(invalid(
                 "Claude registry protocol version has not been measured",
             ));
@@ -85,7 +92,6 @@ impl ClaudeRegistryEntry {
             process_start: process_start.to_owned(),
             socket: socket.to_owned(),
             session: string(&value, "sessionId")?.to_owned(),
-            name: string(&value, "name")?.to_owned(),
         })
     }
 
@@ -98,50 +104,10 @@ impl ClaudeRegistryEntry {
     pub fn session(&self) -> &str {
         &self.session
     }
-    pub fn name(&self) -> &str {
-        &self.name
-    }
 
-    /// The caller supplies census and socket observations. This does not claim
-    /// ListAgents acceptance: that requires the outside socket experiment.
     pub fn matches_process(&self, process_start: Option<&str>) -> bool {
         process_start == Some(self.process_start.as_str())
     }
-}
-
-/// Read each numeric PID registry afresh. No .key file is opened. Census and
-/// socket checks belong to the adapter's discovery pass, independent of backlog.
-/// An unreadable or incompatible entry is retained as a diagnostic, not silently
-/// accepted as a peer; one bad entry does not hide later valid candidates.
-pub fn registry_candidates(
-    directory: &Path,
-) -> io::Result<Vec<(std::path::PathBuf, io::Result<ClaudeRegistryEntry>)>> {
-    let mut paths = Vec::new();
-    for entry in std::fs::read_dir(directory)? {
-        let entry = entry?;
-        let path = entry.path();
-        if path.extension().and_then(|ext| ext.to_str()) == Some("json")
-            && path
-                .file_stem()
-                .and_then(|stem| stem.to_str())
-                .is_some_and(|stem| !stem.is_empty() && stem.bytes().all(|b| b.is_ascii_digit()))
-        {
-            paths.push(path);
-        }
-    }
-    paths.sort();
-    Ok(paths
-        .into_iter()
-        .map(|path| {
-            let result = (|| {
-                if !std::fs::symlink_metadata(&path)?.file_type().is_file() {
-                    return Err(invalid("Claude registry candidate is not a regular file"));
-                }
-                ClaudeRegistryEntry::decode(&path, &std::fs::read(&path)?)
-            })();
-            (path, result)
-        })
-        .collect())
 }
 
 impl ClaudeMessage {
@@ -185,7 +151,7 @@ impl ClaudeMessage {
             || value.get("priority").and_then(Value::as_str) != Some("next")
             || value.pointer("/message/role").and_then(Value::as_str) != Some("user")
         {
-            return Err(invalid("Claude message shape has not been measured"));
+            return Err(invalid("unsupported Claude message format"));
         }
         let from = string(&value, "from")?;
         uds(from)?;
@@ -226,36 +192,126 @@ impl ClaudeMessage {
 #[cfg(unix)]
 pub mod socket;
 
-/// B-4 — the live adapter over the measured transport.
+/// The live adapter over the measured transport.
 #[cfg(unix)]
 pub mod bridge;
+#[cfg(unix)]
+pub(crate) use bridge::peer_sender;
+
+#[cfg(not(unix))]
+pub(crate) fn peer_sender(
+    _: &circular_runtime::PeerBinding,
+    _: &circular_runtime::BindResume,
+    _: &crate::diagnostics::Diagnostics,
+) -> Option<crate::harness_adapter::PeerSender> {
+    None
+}
+
+#[cfg(unix)]
+#[path = "claude/helper.rs"]
+pub mod helper;
+
+pub(crate) fn fold_resume(
+    resume: &mut circular_runtime::BindResume,
+    outcome: &circular_runtime::OutcomePayload,
+) {
+    use circular_runtime::OutcomePayload;
+    if let OutcomePayload::PeerBinding(binding) = outcome
+        && resume
+            .binding
+            .as_ref()
+            .is_none_or(|previous| previous.id() != binding.id())
+    {
+        resume.acknowledged = None;
+    }
+    if let OutcomePayload::PeerEnvelope(envelope) = outcome
+        && resume
+            .binding
+            .as_ref()
+            .is_some_and(|b| b.id() == envelope.binding())
+    {
+        resume.acknowledged = Some(
+            resume
+                .acknowledged
+                .map_or(envelope.cursor(), |cursor| cursor.max(envelope.cursor())),
+        );
+    }
+    if let OutcomePayload::PeerAcknowledged(envelope) = outcome
+        && resume
+            .binding
+            .as_ref()
+            .is_none_or(|b| b.id() != envelope.binding())
+    {
+        return;
+    }
+    resume.recorded(outcome);
+    if let circular_runtime::OutcomePayload::SubmissionReceipt(receipt) = outcome {
+        resume
+            .submissions
+            .insert(receipt.message().clone(), (receipt.clone(), None));
+    }
+}
+
+const SESSIONS_DIR: &str = "sessions_dir";
+const SOCKET_DIR: &str = "socket_dir";
+const DISPLAY_NAME: &str = "display_name";
+const FROM_MODE: &str = "from_mode";
+pub(crate) const ENDPOINT_SETTINGS: &[crate::harness_adapter::SettingReference<'static>] = {
+    use crate::harness_adapter::SettingReference::{Path, Text};
+    &[
+        Path(SESSIONS_DIR),
+        Path(SOCKET_DIR),
+        Text(DISPLAY_NAME),
+        Text(FROM_MODE),
+    ]
+};
 
 #[cfg(unix)]
 pub(crate) fn declared_bridge(
     name: circular_runtime::PeerAdapterName,
-    settings: &crate::peer_adapter::PeerSettings,
+    settings: &crate::harness_adapter::HarnessSettings,
+    _session: Option<&crate::harness_session::SessionBinding>,
 ) -> Result<crate::execution_profile::PeerAdapterFactory, String> {
-    let config = socket::ClaudeSocketConfig {
-        sessions_dir: settings.path("sessions_dir").to_path_buf(),
-        socket_dir: settings.path("socket_dir").to_path_buf(),
-        display_name: settings.text("display_name").to_owned(),
-        from_mode: settings.text("from_mode").to_owned(),
-    };
-    let slot = bridge::ClaudeAdvertisementSlot::new();
-    let factory: crate::execution_profile::PeerAdapterFactory = std::sync::Arc::new(move || {
-        Box::new(bridge::ClaudePeerBridge::register(
-            name.clone(),
-            config.clone(),
-            slot.clone(),
-        ))
-    });
+    settings.try_path(SESSIONS_DIR)?;
+    settings.try_path(SOCKET_DIR)?;
+    let display_name = settings.text(DISPLAY_NAME)?.to_owned();
+    let from_mode = settings.text(FROM_MODE)?.to_owned();
+    let base_settings = settings.clone();
+    let executable = std::env::current_exe().map_err(|error| error.to_string())?;
+    let factory: crate::execution_profile::PeerAdapterFactory =
+        std::sync::Arc::new(move |harness_binding, _, diagnostics| {
+            let mut settings = base_settings.clone();
+            if let Some(state) = &harness_binding.state {
+                settings.rebase_state(state);
+            }
+            let config = socket::ClaudeSocketConfig {
+                sessions_dir: settings
+                    .try_path(SESSIONS_DIR)
+                    .expect("admitted sessions_dir")
+                    .to_path_buf(),
+                socket_dir: settings
+                    .try_path(SOCKET_DIR)
+                    .expect("admitted socket_dir")
+                    .to_path_buf(),
+                display_name: display_name.clone(),
+                from_mode: from_mode.clone(),
+            };
+            Box::new(bridge::ClaudePeerBridge::register_with_settings(
+                name.clone(),
+                config,
+                settings,
+                executable.clone(),
+                diagnostics,
+            ))
+        });
     Ok(factory)
 }
 
 #[cfg(not(unix))]
 pub(crate) fn declared_bridge(
     _name: circular_runtime::PeerAdapterName,
-    _settings: &crate::peer_adapter::PeerSettings,
+    _settings: &crate::harness_adapter::HarnessSettings,
+    _session: Option<&crate::harness_session::SessionBinding>,
 ) -> Result<crate::execution_profile::PeerAdapterFactory, String> {
     Err("this peer bridge speaks over Unix domain sockets".to_owned())
 }

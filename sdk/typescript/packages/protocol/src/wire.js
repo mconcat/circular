@@ -1,12 +1,12 @@
 
 import { decodeValueBeta, encodeValueBeta } from "./value.js";
-import { Partition, StableVerb, RESERVED_CAPABILITY_PARTITION_TAG as RESERVED_PARTITION, RESERVED_CAPABILITY_VERB_TAG_FIRST as RESERVED_FIRST, RESERVED_CAPABILITY_VERB_TAG_COUNT as RESERVED_COUNT } from "./internal/closed-tables.js";
+import { Partition, StableVerb, MAX_LIVE_CORRELATIONS, RESERVED_CAPABILITY_PARTITION_TAG as RESERVED_PARTITION, RESERVED_CAPABILITY_VERB_TAG_FIRST as RESERVED_FIRST, RESERVED_CAPABILITY_VERB_TAG_COUNT as RESERVED_COUNT } from "./internal/closed-tables.js";
 
 export const HEADER_BYTES = 12;
 export const INITIAL_PROTOCOL_VERSION = 1;
 export const PAYLOAD_VERSION_TAG_BYTES = 2;
 export const INITIAL_PAYLOAD_VERSION_TAG = 1;
-export const MAXIMUM_LIVE_CORRELATIONS = 4096;
+export const MAXIMUM_LIVE_CORRELATIONS = MAX_LIVE_CORRELATIONS;
 
 export const RESERVED_CAPABILITY_PARTITION_TAG = RESERVED_PARTITION;
 export const RESERVED_CAPABILITY_VERB_TAG_FIRST = RESERVED_FIRST;
@@ -15,6 +15,17 @@ export const RESERVED_CAPABILITY_VERB_TAG_COUNT = RESERVED_COUNT;
 const MAX_U16 = 0xffff;
 const MAX_U32 = 0xffff_ffff;
 
+/**
+ * Partition tags, in partition declaration order. Zero is excluded.
+ *
+ * `Experimental` is here with no stable verbs of its own. Experimental verbs are negotiated rather
+ * than declared, and they take numbers from the same global verb space, which is what keeps an
+ * experimental tag from ever colliding with a stable one.
+ *
+ * The ledger is the Rust one (`PARTITION_TAGS` and `VERB_TAGS` in `crates/protocol/src/wire.rs`),
+ * read from `@circular/protocol/tables`. Vacant numbers stay vacant there: 7 is the retired
+ * HostedActor partition, 4..7, 20, 35..40, 81 and 82 are retired verbs, 45..76 is the capability reservation.
+ */
 export const PARTITION_TAGS = Object.freeze(
   Object.fromEntries(Partition.map(({ name, tag }) => [name, tag])),
 );
@@ -108,7 +119,7 @@ export function encodeEnvelopeHeader(header) {
   if (typeof correlationId !== "number") {
     fail(
       "CORRELATION_NOT_INTEGER",
-      "the head carries a u32 correlation; the SDK's string CorrelationId has no mapping onto it yet",
+      "the header requires a u32 correlation. It cannot encode the SDK string CorrelationId directly.",
     );
   }
   assertUnsigned(correlationId, MAX_U32, "CORRELATION_INVALID", "correlationId");

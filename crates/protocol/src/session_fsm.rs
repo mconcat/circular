@@ -69,6 +69,7 @@ pub struct KindRegistration<M, S, X> {
     role: RoleRequirement<S>,
     minimum_trust: TransportTrust,
     introduced_minor: M,
+    target: crate::TargetRequirement,
 }
 
 impl<M, S, X> KindRegistration<M, S, X> {
@@ -83,7 +84,13 @@ impl<M, S, X> KindRegistration<M, S, X> {
             role,
             minimum_trust,
             introduced_minor,
+            target: crate::TargetRequirement::Either,
         }
+    }
+
+    pub const fn with_target(mut self, target: crate::TargetRequirement) -> Self {
+        self.target = target;
+        self
     }
 
     #[must_use]
@@ -128,38 +135,15 @@ impl<M, S, X> KindRegistration<M, S, X> {
         )
     }
 
-    pub fn declaration(
-        verb: DeclarationVerb,
-        target: S,
-        introduced_minor: M,
-    ) -> Result<Self, KindRegistrationError> {
-        match verb {
-            DeclarationVerb::BeginEpoch
-            | DeclarationVerb::ValidateEpoch
-            | DeclarationVerb::CommitEpoch
-            | DeclarationVerb::AbortEpoch
-            | DeclarationVerb::UpsertActor
-            | DeclarationVerb::RetireActor
-            | DeclarationVerb::UpsertEdge
-            | DeclarationVerb::RetireEdge
-            | DeclarationVerb::UpsertScope
-            | DeclarationVerb::RetireScope
-            | DeclarationVerb::UpsertTemplate
-            | DeclarationVerb::RetireTemplate
-            | DeclarationVerb::MoveToScope
-            | DeclarationVerb::UpsertExportMount
-            | DeclarationVerb::RetireExportMount
-            | DeclarationVerb::UpsertAnnotation
-            | DeclarationVerb::RetireAnnotation
-            | DeclarationVerb::SetPresentation
-            | DeclarationVerb::SetFlags => Ok(Self::fixed(
-                Kind::Declaration(verb),
-                RoleRequirement::Writer { target },
-                TransportTrust::Remote,
-                introduced_minor,
-            )),
-            DeclarationVerb::CommandResult => Err(KindRegistrationError::OutboundOnly),
-        }
+    #[must_use]
+    pub const fn declaration(target: S, introduced_minor: M) -> Self {
+        Self::fixed(
+            Kind::Declaration(DeclarationVerb::Edit),
+            RoleRequirement::Writer { target },
+            TransportTrust::Remote,
+            introduced_minor,
+        )
+        .with_target(crate::TargetRequirement::Pipeline)
     }
 
     pub fn query(verb: QueryVerb, introduced_minor: M) -> Result<Self, KindRegistrationError> {
@@ -198,13 +182,18 @@ impl<M, S, X> KindRegistration<M, S, X> {
         introduced_minor: M,
     ) -> Result<Self, KindRegistrationError> {
         match verb {
-            EventInjectionVerb::Inject => Ok(Self::fixed(
+            EventInjectionVerb::Inject
+            | EventInjectionVerb::TypeKeys
+            | EventInjectionVerb::ResizeTerminal => Ok(Self::fixed(
                 Kind::EventInjection(verb),
                 RoleRequirement::Operator,
                 TransportTrust::Remote,
                 introduced_minor,
-            )),
-            EventInjectionVerb::InjectAck => Err(KindRegistrationError::OutboundOnly),
+            )
+            .with_target(crate::TargetRequirement::Pipeline)),
+            EventInjectionVerb::InjectAck
+            | EventInjectionVerb::TypeKeysAck
+            | EventInjectionVerb::ResizeTerminalAck => Err(KindRegistrationError::OutboundOnly),
         }
     }
 
@@ -216,6 +205,7 @@ impl<M, S, X> KindRegistration<M, S, X> {
             TransportTrust::LocalOwner,
             introduced_minor,
         )
+        .with_target(crate::TargetRequirement::Pipeline)
     }
 
     #[must_use]
@@ -226,6 +216,7 @@ impl<M, S, X> KindRegistration<M, S, X> {
             TransportTrust::LocalOwner,
             introduced_minor,
         )
+        .with_target(crate::TargetRequirement::Pipeline)
     }
 
     #[must_use]
@@ -236,6 +227,51 @@ impl<M, S, X> KindRegistration<M, S, X> {
             TransportTrust::LocalOwner,
             introduced_minor,
         )
+        .with_target(crate::TargetRequirement::Daemon)
+    }
+
+    #[must_use]
+    pub const fn agent_terminal(introduced_minor: M) -> Self {
+        Self::fixed(
+            Kind::LedgerTransition(LedgerTransitionVerb::SetAgentTerminal),
+            RoleRequirement::Operator,
+            TransportTrust::LocalOwner,
+            introduced_minor,
+        )
+        .with_target(crate::TargetRequirement::Daemon)
+    }
+
+    #[must_use]
+    pub const fn create_pipeline(introduced_minor: M) -> Self {
+        Self::fixed(
+            Kind::LedgerTransition(LedgerTransitionVerb::CreatePipeline),
+            RoleRequirement::Operator,
+            TransportTrust::LocalOwner,
+            introduced_minor,
+        )
+        .with_target(crate::TargetRequirement::Daemon)
+    }
+
+    #[must_use]
+    pub const fn rename_pipeline(root: S, introduced_minor: M) -> Self {
+        Self::fixed(
+            Kind::LedgerTransition(LedgerTransitionVerb::RenamePipeline),
+            RoleRequirement::Writer { target: root },
+            TransportTrust::Remote,
+            introduced_minor,
+        )
+        .with_target(crate::TargetRequirement::Pipeline)
+    }
+
+    #[must_use]
+    pub const fn retire_pipeline(root: S, introduced_minor: M) -> Self {
+        Self::fixed(
+            Kind::LedgerTransition(LedgerTransitionVerb::RetirePipeline),
+            RoleRequirement::Writer { target: root },
+            TransportTrust::Remote,
+            introduced_minor,
+        )
+        .with_target(crate::TargetRequirement::Pipeline)
     }
 
     pub fn replay_control(
@@ -250,7 +286,8 @@ impl<M, S, X> KindRegistration<M, S, X> {
                 RoleRequirement::Reader,
                 TransportTrust::Remote,
                 introduced_minor,
-            )),
+            )
+            .with_target(crate::TargetRequirement::Pipeline)),
             ReplayControlVerb::ReplayResult => Err(KindRegistrationError::OutboundOnly),
         }
     }
@@ -266,7 +303,8 @@ impl<M, S, X> KindRegistration<M, S, X> {
                 RoleRequirement::Operator,
                 TransportTrust::LocalOwner,
                 introduced_minor,
-            )),
+            )
+            .with_target(crate::TargetRequirement::Pipeline)),
             LifecycleVerb::LifecycleResult => Err(KindRegistrationError::OutboundOnly),
         }
     }
@@ -287,7 +325,16 @@ where
         RoleRequirement::EstablishedSession => true,
         RoleRequirement::Reader => roles.contains(&SessionRole::Reader),
         RoleRequirement::Writer { target } => roles.iter().any(|role| match role {
-            SessionRole::Writer { scope } => scope.covers(target),
+            SessionRole::Writer { scope } => {
+                matches!(
+                    registration.kind(),
+                    Kind::Declaration(DeclarationVerb::Edit)
+                        | Kind::LedgerTransition(
+                            LedgerTransitionVerb::RenamePipeline
+                                | LedgerTransitionVerb::RetirePipeline
+                        )
+                ) || scope.covers(target)
+            }
             _ => false,
         }),
         RoleRequirement::Operator => roles.contains(&SessionRole::Operator),
@@ -305,6 +352,7 @@ pub trait EstablishmentPolicy<S, T> {
 
     fn establish_roles(
         &mut self,
+        target: crate::SessionTarget,
         requested: &SessionRoles<S>,
         trust: TransportTrust,
     ) -> Result<SessionRoles<S>, Self::Error>;
@@ -442,7 +490,7 @@ impl<V, M, S, T> ServerSession<V, M, S, T> {
         }
 
         let negotiated = hello.features().negotiate(&self.supported_features);
-        let roles = match policy.establish_roles(hello.requested_roles(), trust) {
+        let roles = match policy.establish_roles(hello.target(), hello.requested_roles(), trust) {
             Ok(roles) => roles,
             Err(error) => {
                 return Ok(self.reject(EstablishmentRejection::RolePolicy(error)));
@@ -463,6 +511,7 @@ impl<V, M, S, T> ServerSession<V, M, S, T> {
         };
 
         let established = EstablishedSession::new(
+            hello.target(),
             self.protocol_version.clone(),
             negotiated,
             roles,
@@ -476,22 +525,31 @@ impl<V, M, S, T> ServerSession<V, M, S, T> {
     pub fn accepts<X>(
         &self,
         registration: &KindRegistration<M, S, X>,
-    ) -> Result<bool, SessionTransitionError>
+    ) -> Result<(), crate::AdmissionRejection>
     where
         M: Ord,
         S: Ord + ScopeCoverage,
     {
         let established = self
             .established()
-            .ok_or(SessionTransitionError::NotEstablished {
-                phase: self.phase(),
-            })?;
-        Ok(accepts(
+            .ok_or(crate::AdmissionRejection::Transition(
+                SessionTransitionError::NotEstablished {
+                    phase: self.phase(),
+                },
+            ))?;
+        if !registration.target.allows(established.target()) {
+            return Err(crate::AdmissionRejection::TargetMismatch);
+        }
+        if accepts(
             registration,
             established.roles(),
             established.trust(),
             established.features(),
-        ))
+        ) {
+            Ok(())
+        } else {
+            Err(crate::AdmissionRejection::Unauthorized)
+        }
     }
 
     pub fn receive_goodbye(&mut self) -> Result<(), SessionTransitionError> {
@@ -555,6 +613,7 @@ mod tests {
 
         fn establish_roles(
             &mut self,
+            _target: crate::SessionTarget,
             _requested: &SessionRoles<Scope>,
             _trust: TransportTrust,
         ) -> Result<SessionRoles<Scope>, Self::Error> {
@@ -581,10 +640,16 @@ mod tests {
         features: FeatureSet<u8>,
         roles: SessionRoles<Scope>,
     ) -> Hello<u8, u8, Scope> {
-        Hello::new(version, features, roles)
+        Hello::new(
+            crate::SessionTarget::Pipeline([1; 32]),
+            version,
+            features,
+            roles,
+        )
     }
 
     fn established_session(
+        target: crate::SessionTarget,
         trust: TransportTrust,
         roles: SessionRoles<Scope>,
     ) -> ServerSession<u8, u8, Scope, &'static str> {
@@ -597,7 +662,7 @@ mod tests {
             calls: Vec::new(),
         };
         let ack = session
-            .receive_hello(hello(3, features, roles), trust, &mut policy)
+            .receive_hello(Hello::new(target, 3, features, roles), trust, &mut policy)
             .expect("first Hello");
         assert!(matches!(ack, HelloAck::Established(_)));
         session
@@ -610,6 +675,7 @@ mod tests {
             type Error = &'static str;
             fn establish_roles(
                 &mut self,
+                _target: crate::SessionTarget,
                 roles: &SessionRoles<Scope>,
                 _: TransportTrust,
             ) -> Result<SessionRoles<Scope>, Self::Error> {
@@ -670,10 +736,8 @@ mod tests {
 
         type Registration = KindRegistration<u8, Scope, ()>;
 
-        let child_write = Registration::declaration(DeclarationVerb::UpsertActor, child, 0)
-            .expect("request verb");
-        let sibling_write = Registration::declaration(DeclarationVerb::UpsertActor, sibling, 0)
-            .expect("request verb");
+        let child_write = Registration::declaration(child, 0);
+        let sibling_write = Registration::declaration(sibling, 0);
         let approval = Registration::approval_decide(0);
         let future_query = Registration::query(QueryVerb::Query, 2).expect("request verb");
 
@@ -683,7 +747,7 @@ mod tests {
             TransportTrust::Remote,
             &features
         ));
-        assert!(!accepts(
+        assert!(accepts(
             &sibling_write,
             &roles,
             TransportTrust::LocalOwner,
@@ -732,24 +796,26 @@ mod tests {
     #[test]
     fn fixed_local_owner_kinds_reject_remote_and_local_user_sessions() {
         let roles = SessionRoles::reader_only().with_role(SessionRole::Operator);
-        let registrations: [KindRegistration<u8, Scope, ()>; 4] = [
-            KindRegistration::approval_decide(0),
-            KindRegistration::observation_control(0),
-            KindRegistration::agent_harness(0),
-            KindRegistration::experimental((), 0),
+        use crate::SessionTarget::{Daemon, Pipeline};
+        let registrations: [(KindRegistration<u8, Scope, ()>, crate::SessionTarget); 4] = [
+            (KindRegistration::approval_decide(0), Pipeline([1; 32])),
+            (KindRegistration::observation_control(0), Pipeline([1; 32])),
+            (KindRegistration::agent_harness(0), Daemon),
+            (KindRegistration::experimental((), 0), Pipeline([1; 32])),
         ];
-
         for trust in [TransportTrust::Remote, TransportTrust::LocalUser] {
-            let session = established_session(trust, roles.clone());
-            for registration in &registrations {
+            for (registration, target) in &registrations {
+                let session = established_session(*target, trust, roles.clone());
                 assert_eq!(registration.minimum_trust(), TransportTrust::LocalOwner);
-                assert!(!session.accepts(registration).expect("established session"));
+                assert_eq!(
+                    session.accepts(registration),
+                    Err(crate::AdmissionRejection::Unauthorized)
+                );
             }
         }
-
-        let owner = established_session(TransportTrust::LocalOwner, roles);
-        for registration in &registrations {
-            assert!(owner.accepts(registration).expect("established session"));
+        for (registration, target) in &registrations {
+            let owner = established_session(*target, TransportTrust::LocalOwner, roles.clone());
+            assert_eq!(owner.accepts(registration), Ok(()));
         }
     }
 
@@ -761,14 +827,6 @@ mod tests {
         );
         assert_eq!(
             KindRegistration::<u8, Scope, ()>::event_injection(EventInjectionVerb::InjectAck, 0,),
-            Err(KindRegistrationError::OutboundOnly)
-        );
-        assert_eq!(
-            KindRegistration::<u8, Scope, ()>::declaration(
-                DeclarationVerb::CommandResult,
-                Scope(&[]),
-                0,
-            ),
             Err(KindRegistrationError::OutboundOnly)
         );
     }
@@ -783,9 +841,11 @@ mod tests {
 
         assert_eq!(
             session.accepts(&query),
-            Err(SessionTransitionError::NotEstablished {
-                phase: SessionPhase::AwaitingHello
-            })
+            Err(crate::AdmissionRejection::Transition(
+                SessionTransitionError::NotEstablished {
+                    phase: SessionPhase::AwaitingHello
+                }
+            ))
         );
         assert_eq!(session.phase(), SessionPhase::AwaitingHello);
     }

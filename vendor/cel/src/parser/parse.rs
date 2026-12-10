@@ -5,12 +5,15 @@ use std::str::Chars;
 /// Error type of [parse_string].
 #[derive(Debug, PartialEq)]
 pub enum ParseSequenceError {
+    // #[error("invalid escape {escape} at {index} in {string}")]
     InvalidEscape {
         escape: String,
         index: usize,
         string: String,
     },
+    // #[error("\\u could not be parsed at {index} in {string}: {source}")]
     InvalidUnicode {
+        // #[source]
         source: ParseUnicodeError,
         index: usize,
         string: String,
@@ -22,14 +25,18 @@ pub enum ParseSequenceError {
 /// Source error type of [`ParseSequenceError::InvalidUnicode`].
 #[derive(Debug, PartialEq, Clone)]
 pub enum ParseUnicodeError {
+    // #[error("could not parse {string} as u32 hex: {source}")]
     Hex {
+        // #[source]
         source: ParseIntError,
         string: String,
     },
     Oct {
+        // #[source]
         source: ParseIntError,
         string: String,
     },
+    // #[error("could not parse {value} as a unicode char")]
     Unicode {
         value: u32,
     },
@@ -346,6 +353,7 @@ fn parse_quoted_string(
         res.push(c);
     }
 
+    // Ensure string has a closing quote
     if in_single_quotes || in_double_quotes {
         return Err(ParseSequenceError::MissingClosingQuote);
     }
@@ -420,6 +428,7 @@ mod tests {
                 "'Missing closing quote",
                 Err(ParseSequenceError::MissingClosingQuote),
             ),
+            // Testing octal value is out of range
             (
                 "'\\440'",
                 Err(ParseSequenceError::InvalidEscape {
@@ -464,6 +473,7 @@ mod tests {
                 "\"Missing closing quote",
                 Err(ParseSequenceError::MissingClosingQuote),
             ),
+            // Testing octal value is out of range
             (
                 "\"\\440\"",
                 Err(ParseSequenceError::InvalidEscape {
@@ -483,6 +493,9 @@ mod tests {
     #[test]
     fn raw_string_does_not_interpret_escapes() {
         let tests: Vec<(&str, Result<String, ParseSequenceError>)> = vec![
+            // Raw string in double quotes
+            // r"Hello \a \" ' \' \U0001f431 " => Hello \a " ' \' \U0001f431
+            // R"Hello \a \" ' \' \U0001f431 " => Hello \a " ' \' \U0001f431
             (
                 "r\"Hello \\a \\\" ' \\' \\U0001f431 \"",
                 Ok(String::from("Hello \\a \" ' \\' \\U0001f431 ")),
@@ -491,6 +504,9 @@ mod tests {
                 "R\"Hello \\a \\\" ' \\' \\U0001f431 \"",
                 Ok(String::from("Hello \\a \" ' \\' \\U0001f431 ")),
             ),
+            // Raw string in single quotes
+            // r'Hello \a \" " \' \U0001f431 ' => Hello \a \" " ' \U0001f431
+            // R'Hello \a \" " \' \U0001f431 ' => Hello \a \" " ' \U0001f431
             (
                 "r'Hello \\a \\\" \" \\' \\U0001f431 '",
                 Ok(String::from("Hello \\a \\\" \" ' \\U0001f431 ")),

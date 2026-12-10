@@ -43,7 +43,7 @@ impl Lenses {
         match key {
             None => Ok(None),
             Some(key) => self.get(key).map(Some).ok_or_else(|| {
-                format!("this read names replay lens {key}, and that correlation holds no open replay lens")
+                format!("this read requested replay lens {key}, but no replay lens is open for that correlation")
             }),
         }
     }
@@ -53,9 +53,10 @@ impl Lenses {
         server: Option<&ledger::ServerRead>,
         time: &SystemTime,
         wake: &Arc<engine::wake::Wake>,
+        output: &crate::daemon::session::Output,
     ) {
         for lens in self.0.values_mut() {
-            lens.drain(server, time, wake);
+            lens.drain(server, time, wake, output);
         }
     }
 }
@@ -113,13 +114,16 @@ impl ReplayLens {
         server: Option<&ledger::ServerRead>,
         time: &SystemTime,
         wake: &Arc<engine::wake::Wake>,
+        output: &crate::daemon::session::Output,
     ) {
         while let Ok(answer) = self.answers.try_recv() {
             if answer.generation != self.generation {
                 continue;
             }
             let Some(now) = answer.now else {
-                eprintln!("circular-daemon: replay clock — the time actor is gone; the lens holds");
+                output.send(format!(
+                    "circular-daemon: replay clock — the time actor is gone; the lens holds"
+                ));
                 self.pacing = None;
                 continue;
             };
@@ -129,7 +133,7 @@ impl ReplayLens {
                 continue;
             };
             if let Err(reason) = self.step(server, now, time, wake) {
-                eprintln!("circular-daemon: replay clock — {reason}");
+                output.send(format!("circular-daemon: replay clock — {reason}"));
                 self.pacing = None;
             }
         }
@@ -191,7 +195,8 @@ impl ReplayLens {
             Pace::Realtime { num, den } => {
                 if *num == 0 || *den == 0 {
                     return Err(malformed(
-                        "a realtime multiplier has a nonzero numerator and denominator".to_owned(),
+                        "a realtime multiplier requires a nonzero numerator and denominator"
+                            .to_owned(),
                     ));
                 }
                 let recorded = match server
@@ -229,6 +234,28 @@ fn unresolved(message: String) -> CommandResult {
     CommandResult::Rejected(RejectionReason::Unresolved.reject(Partition::ReplayControl, message))
 }
 
+fn own_coordinates<'a>(
+    project: [u8; 32],
+    origin: Option<&'a ReplayTarget>,
+    pace: &'a Pace,
+) -> Result<(), CommandResult> {
+    let step = match pace {
+        Pace::Step { upto } => Some(upto),
+        Pace::Free | Pace::Paused | Pace::Realtime { .. } => None,
+    };
+    if origin
+        .into_iter()
+        .chain(step)
+        .any(|target| target.cut.project != project)
+    {
+        let reason = RejectionReason::ForeignPipeline;
+        return Err(CommandResult::Rejected(
+            reason.reject(Partition::ReplayControl, reason.message()),
+        ));
+    }
+    Ok(())
+}
+
 fn resolve_target(
     server: &ledger::ServerRead,
     stream: u64,
@@ -251,7 +278,7 @@ fn resolve_target(
             CommandResult::Rejected(
                 RejectionReason::Unresolved
                     .reject(Partition::ReplayControl, reason)
-                    .hint("choose a coordinate of this stream — a timeline.at answer or a timeline checkpoint".to_owned()),
+                    .hint("choose a coordinate returned by timeline.at for this stream".to_owned()),
             )
         })?;
     server.read_bound(&cut).map_err(unresolved)
@@ -261,31 +288,48 @@ pub(crate) fn answer_replay(
     stream: &mut impl circular_transport::LocalByteStream<Error = std::io::Error>,
     header: EnvelopeHeader,
     result: CommandResult,
-) {
-    answer_with(stream, header, REPLAY_RESULT, result);
+) -> Result<(), circular_transport::SessionIoError> {
+    answer_with(stream, header, REPLAY_RESULT, result)
 }
 
 pub(crate) fn replay_start(
     payload: &[u8],
+    project: [u8; 32],
     server: Option<&ledger::ServerRead>,
     time: &SystemTime,
     wake: &Arc<engine::wake::Wake>,
 ) -> Result<ReplayLens, CommandResult> {
     let start = decode_replay_start(payload, Ceilings::for_boundary(Boundary::Wire))
         .map_err(|rejection| malformed(format!("ReplayStart payload is malformed: {rejection}")))?;
+    let origin = match &start.arrangement {
+        Arrangement::Observational { from } | Arrangement::Counterfactual { from } => Some(from),
+        Arrangement::Divergent { at, .. } => Some(at),
+        Arrangement::DryRun => None,
+    };
+    own_coordinates(project, origin, &start.pace)?;
     let from = match start.arrangement {
         Arrangement::Observational { from } => from,
         other => {
             return Err(unresolved(format!(
-                "only observational replay is supported; this arrangement is outside that contract: {other:?}"
+                "only observational replay is supported. Unsupported arrangement: {other:?}"
             )));
         }
     };
     let Some(server) = server.filter(|standing| standing.stream().get() == from.stream) else {
-        return Err(CommandResult::Rejected(RejectionReason::Unresolved.reject(Partition::ReplayControl, format!(
-                "stream {} is not the stream this daemon holds; its records are not open for reading",
-                from.stream
-            )).hint("choose a coordinate of the held stream — a timeline.at answer or a timeline checkpoint".to_owned())));
+        return Err(CommandResult::Rejected(
+            RejectionReason::Unresolved
+                .reject(
+                    Partition::ReplayControl,
+                    format!(
+                        "the daemon does not have stream {} open, so its records cannot be read",
+                        from.stream
+                    ),
+                )
+                .hint(
+                    "choose a coordinate returned by timeline.at for the stream held by the daemon"
+                        .to_owned(),
+                ),
+        ));
     };
     let origin = resolve_target(server, from.stream, &from)?;
     let (replies, answers) = mpsc::channel();
@@ -305,6 +349,7 @@ pub(crate) fn replay_start(
 
 pub(crate) fn replay_rewind(
     payload: &[u8],
+    project: [u8; 32],
     server: Option<&ledger::ServerRead>,
     lens: Option<&mut ReplayLens>,
     time: &SystemTime,
@@ -313,9 +358,10 @@ pub(crate) fn replay_rewind(
     let rewind = decode_replay_rewind(payload, Ceilings::for_boundary(Boundary::Wire)).map_err(
         |rejection| malformed(format!("ReplayRewind payload is malformed: {rejection}")),
     )?;
+    own_coordinates(project, rewind.to.as_ref(), &rewind.pace)?;
     let Some(lens) = lens else {
         return Err(unresolved(
-            "this correlation names no live replay session".to_owned(),
+            "there is no live replay session for this correlation".to_owned(),
         ));
     };
     let Some(server) = server.filter(|standing| standing.stream().get() == lens.stream) else {
@@ -323,9 +369,12 @@ pub(crate) fn replay_rewind(
             RejectionReason::Unresolved
                 .reject(
                     Partition::ReplayControl,
-                    "the stream this replay reads is no longer held".to_owned(),
+                    "the stream used by this replay is no longer available".to_owned(),
                 )
-                .hint("end the replay and start one from a held checkpoint".to_owned()),
+                .hint(
+                    "end the replay and start one from a timeline.at coordinate of the held stream"
+                        .to_owned(),
+                ),
         ));
     };
     let before = lens.position.clone();
@@ -346,7 +395,7 @@ pub(crate) fn replay_end(payload: &[u8], replay_open: bool) -> CommandResult {
             if replay_open {
                 CommandResult::Accepted(Accepted::Nothing)
             } else {
-                unresolved("this correlation names no live replay session".to_owned())
+                unresolved("there is no live replay session for this correlation".to_owned())
             }
         }
         Err(rejection) => malformed(format!("{rejection:?}")),
@@ -358,6 +407,7 @@ pub(crate) const fn accepted() -> CommandResult {
 }
 
 pub(crate) fn replay_wire_cut(
+    project: [u8; 32],
     cut: &circular_runtime::LogCut,
 ) -> Result<circular_protocol::replay_payload::LogCut, String> {
     use circular_plan::{ActorId, LocalKey};
@@ -378,7 +428,10 @@ pub(crate) fn replay_wire_cut(
             index: index.get(),
         });
     }
-    Ok(circular_protocol::replay_payload::LogCut { components })
+    Ok(circular_protocol::replay_payload::LogCut {
+        project,
+        components,
+    })
 }
 
 fn plan_cut_actor(

@@ -1,12 +1,10 @@
 import { EXIT, UsageError, cliIdentity, parseFlags, requireState, writeJson } from './common.mjs';
-import { installedDaemon } from './daemon.mjs';
+import { daemonVersionFinding, installedDaemon } from './daemon.mjs';
 
 export const usage = `usage: circular version [--state <dir>] [--json]
 
-Prints this command line's version and the commit it was built from. With --state it also
-prints the version of the circular-daemon executable installed beside it. No query publishes
-the version of a daemon that is already running, so a running daemon's build is not claimed
-here — restarting from this installation is what makes the two agree.
+Prints the CLI version and build commit. With --state, it also runs circular-daemon --version,
+looking beside the launcher first and then on PATH. The running daemon is not queried.
 
 circular --version prints the first line alone.
 `;
@@ -16,7 +14,7 @@ export async function main(argv, io = process, launcher = process.argv[1]) {
   try {
     options = parseFlags(argv, { values: { '--state': 'state' }, flags: { '--json': 'json' } });
     if (options.help) { io.stdout.write(usage); return EXIT.OK; }
-    if (options.positional.length) throw new UsageError('version takes no positional argument');
+    if (options.positional.length) throw new UsageError('version takes no positional arguments');
   } catch (error) {
     io.stderr.write(`circular version: ${error.message}\n${usage}`);
     return EXIT.USAGE;
@@ -34,7 +32,7 @@ export async function main(argv, io = process, launcher = process.argv[1]) {
       writeJson(io, { state, cli: cli.version, commit: cli.commit, installedDaemon: daemon.program, installedDaemonVersion: daemon.version });
     } else {
       io.stdout.write(`circular ${cli.version} (${cli.commit})\n`
-        + `${daemon.version ?? 'circular-daemon not installed'}${daemon.program ? ` (installed binary ${daemon.program})` : ''}\n`);
+        + `${daemonVersionFinding(daemon.program, daemon.version).detail}${daemon.program ? ` (installed binary ${daemon.program})` : ''}\n`);
     }
     return EXIT.OK;
   } catch (error) {

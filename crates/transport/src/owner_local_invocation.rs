@@ -90,14 +90,15 @@ impl OwnerLocalInvocation {
 
 /// Renders the common English help shape from the canonical option table.
 ///
-/// `leading_arguments` accounts for a program's already-existing verb, while
-/// every option spelling and value placeholder comes from [`DAEMON_OPTIONS`].
+/// `leading_options` describes flags already shown in `leading_arguments`.
+/// The shared state option comes from [`DAEMON_OPTIONS`].
 #[must_use]
 pub fn owner_local_usage(
     program: &str,
     summary: &str,
     leading_arguments: &str,
     example_leading_arguments: &str,
+    leading_options: &[(&str, &str)],
 ) -> String {
     render_usage(
         program,
@@ -105,13 +106,14 @@ pub fn owner_local_usage(
         leading_arguments,
         example_leading_arguments,
         &DAEMON_OPTIONS[..1],
+        leading_options,
     )
 }
 
 /// Renders daemon help, including its explicit reference-executor opt-in.
 #[must_use]
 pub fn daemon_usage(program: &str, summary: &str) -> String {
-    render_usage(program, summary, "", "", DAEMON_OPTIONS)
+    render_usage(program, summary, "", "", DAEMON_OPTIONS, &[])
 }
 
 fn render_usage(
@@ -120,6 +122,7 @@ fn render_usage(
     leading_arguments: &str,
     example_leading_arguments: &str,
     options: &[DaemonOption],
+    leading_options: &[(&str, &str)],
 ) -> String {
     fn push_arguments(text: &mut String, leading_arguments: &str, options: &[DaemonOption]) {
         if !leading_arguments.is_empty() {
@@ -147,10 +150,14 @@ fn render_usage(
         .map(|option| {
             option.flag.len() + usize::from(!option.value.is_empty()) + option.value.len()
         })
+        .chain(leading_options.iter().map(|(head, _)| head.len()))
         .max()
         .unwrap_or(0)
         .max("-h, --help".len())
         .max(OWNER_LOCAL_VERSION_OPTION.len());
+    for (head, meaning) in leading_options {
+        text.push_str(&format!("  {head:<width$}  {meaning}\n"));
+    }
     for option in options {
         let head = if option.value.is_empty() {
             option.flag.to_owned()
@@ -198,6 +205,17 @@ pub fn current_effective_user() -> u32 {
 }
 
 const INLINE_STATE_PREFIX: &str = "--state=";
+
+circular_core::closed_table! {
+    pub enum Exit: u8 {
+        None = 0,
+        Failed = 1,
+        FixRequest = 2,
+        ChooseLocation = 3,
+        Wait = 4,
+    }
+    retired: [5];
+}
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct DaemonArguments {
@@ -345,10 +363,9 @@ pub enum DaemonArgumentsError {
 impl fmt::Display for DaemonArgumentsError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::MissingStateOption => write!(
-                formatter,
-                "daemon argv must carry exactly one {CANONICAL_STATE_OPTION} option"
-            ),
+            Self::MissingStateOption => {
+                write!(formatter, "specify {CANONICAL_STATE_OPTION} exactly once")
+            }
             Self::MissingStateValue => write!(
                 formatter,
                 "{CANONICAL_STATE_OPTION} must be followed by a state directory"
@@ -359,7 +376,7 @@ impl fmt::Display for DaemonArgumentsError {
             ),
             Self::InlineStateValue { token } => write!(
                 formatter,
-                "inline option values are not part of the daemon contract: {}",
+                "pass option values as separate arguments: {}",
                 Displayed(token)
             ),
             Self::StateValueLooksLikeOption { token } => write!(
@@ -419,7 +436,7 @@ impl fmt::Display for StateDirectoryRejection {
                 "state directory {path:?} is not under this user's home {home:?}"
             ),
             Self::NotADirectory { path } => {
-                write!(formatter, "state location {path:?} is not a directory")
+                write!(formatter, "expected a state directory at {path:?}")
             }
             Self::ForeignOwner {
                 path,
@@ -486,6 +503,7 @@ mod tests {
             "Register or unregister Circular's per-user LaunchAgents",
             "<register|unregister>",
             "register",
+            &[],
         );
         for option in &DAEMON_OPTIONS[..1] {
             assert!(

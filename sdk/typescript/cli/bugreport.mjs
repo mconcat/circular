@@ -1,21 +1,25 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { EXIT, UsageError, cliIdentity, packageRoot, parseFlags, requireState, siblingProgram, socketPath, writeJson } from './common.mjs';
-import { healthOf, holdingPid, installedDaemon, operatingLogPath } from './daemon.mjs';
+import { EXIT, UsageError, cliIdentity, packageRoot, parseFlags, pipelineTarget, requirePipeline, requireState, siblingProgram, socketPath, writeJson } from './common.mjs';
+import { healthOf, holdingPid, installedDaemon, operatingLogPath, rootDiagnosticsPath } from './daemon.mjs';
 import { INSTALLED_PROGRAMS, diagnose } from './doctor.mjs';
-import { withSession } from './session.mjs';
+import { withSession, query, plain } from './session.mjs';
 
-export const usage = `usage: circular bugreport [--state <dir>] [--out <absolute-file>] [--lines <n>]
+export const usage = `usage: circular bugreport [--state <dir>] [--pipeline <hex>] [--out <absolute-file>] [--lines <n>]
 
-Writes one JSON file on this machine and prints its path. Nothing is uploaded and no address
-is contacted. The default destination is ~/circular-bugreport-<timestamp>.json.
+Writes a JSON file locally and prints its path. Nothing is uploaded. The default path is
+~/circular-bugreport-<timestamp>.json. It runs the same checks as circular doctor.
+See circular doctor --help for details.
 
-It carries the doctor rows, the installed versions and their paths, daemon.health, a count of
-journal records by kind, and the tail of the daemon's operating log with obvious secrets
-redacted. It never carries the journal itself, your config.toml, your SDK sources, or a
-credential. Read the file before you attach it anywhere: the redaction is a pass over known
-shapes, not a proof that nothing sensitive is left.
+It carries the doctor rows, the installed versions and their paths, daemon.health, the
+published pipeline list, and the tail of the daemon's operating log with obvious secrets
+redacted. With --pipeline it also reports pipeline.health, how many journal records are on the
+first page, whether that page is the last, and the tail of that pipeline's lines in
+<state>/pipelines/<hex>/diagnostics.log with obvious secrets redacted; without it no pipeline's
+records or diagnostics are read.
+The report omits the journal file, config.toml and SDK source files. Only known patterns are
+redacted from log excerpts. Check the report for sensitive data before sharing it.
 `;
 
 const SECRET_PATTERNS = Object.freeze([
@@ -55,26 +59,34 @@ export function storageCensus(state) {
   return census.sort((left, right) => (left.path < right.path ? -1 : 1));
 }
 
-export async function recordCensus(state, limit = 4096) {
+export function rootDiagnosticsTail(state, pipeline, lines) {
+  const file = rootDiagnosticsPath(state, pipeline);
+  const tail = { path: file, present: fs.existsSync(file), tail: null, redacted: true };
+  if (tail.present) {
+    const head = `pipeline ${pipeline}: `;
+    const own = fs.readFileSync(file, 'utf8').split('\n')
+      .filter(line => line.startsWith(head)).map(line => line.slice(head.length));
+    tail.tail = redact(own.slice(Math.max(0, own.length - lines)).join('\n')).split('\n');
+  }
+  return tail;
+}
+
+export async function recordCensus(state, pipeline, limit = 4096) {
   try {
     return await withSession(state, async session => {
-      const answer = await session.exchange('Query', 'Query', { name: 'records', args: { scope: [] }, page: { limit: BigInt(limit) } });
-      const body = answer.payload;
-      if (body?.[0] !== 1n) return { measured: false, diagnostic: body?.[1]?.message ?? 'records was refused' };
-      const page = body[1];
-      const kinds = {};
-      for (const item of page.items ?? []) {
-        const kind = 'arrival_fact';
-        kinds[kind] = (kinds[kind] ?? 0) + 1;
-      }
-      return { measured: true, counted: (page.items ?? []).length, complete: page.terminal === 2n, kinds };
-    });
+      const { records, recordsPageFromValue } = await import('@circular/client');
+      const firstPage = {
+        exchange: (partition, verb, request) => session.exchange(partition, verb, { ...request, page: { limit: BigInt(limit) } }),
+      };
+      const page = recordsPageFromValue(await query(firstPage, records.name, { scope: [] }));
+      return { measured: true, counted: page.items.length, complete: page.terminal === 2n };
+    }, { target: pipelineTarget(pipeline) });
   } catch (error) {
-    return { measured: false, diagnostic: error.message };
+    return { measured: false, diagnostic: error.rejection?.message ?? error.message };
   }
 }
 
-export async function collect({ state, launcher, lines }) {
+export async function collect({ state, pipeline, launcher, lines }) {
   const identity = await cliIdentity();
   const report = {
     schema: 'circular-bugreport/1',
@@ -84,7 +96,7 @@ export async function collect({ state, launcher, lines }) {
     installed: Object.fromEntries(INSTALLED_PROGRAMS.map(name => [name, siblingProgram(name, launcher).path])),
     installedDaemonVersion: installedDaemon(launcher).version,
     state: state ?? null,
-    doctor: await diagnose({ state, launcher }),
+    doctor: await diagnose({ state, pipeline, launcher }),
   };
   if (state === null) return report;
   report.socket = socketPath(state);
@@ -92,8 +104,24 @@ export async function collect({ state, launcher, lines }) {
   const reachable = await healthOf(state);
   report.daemonHealth = reachable.answering ? reachable.health : null;
   report.daemonHealthDiagnostic = reachable.answering ? null : reachable.diagnostic;
+  report.pipelines = reachable.answering ? reachable.pipelines : null;
   report.storage = storageCensus(state);
-  report.records = reachable.answering ? await recordCensus(state) : { measured: false, diagnostic: 'the daemon did not answer' };
+  report.pipeline = null;
+  const opening = report.pipelines?.find(root => (root.project ?? root.site) === pipeline)?.execution === 'opening';
+  if (pipeline !== undefined && opening) {
+    const diagnostic = `pipeline ${pipeline} is opening`;
+    report.pipeline = { project: pipeline, health: null, healthDiagnostic: diagnostic,
+      records: { measured: false, diagnostic }, diagnosticsLog: rootDiagnosticsTail(state, pipeline, lines) };
+  } else if (pipeline !== undefined) {
+    report.pipeline = { project: pipeline, health: null, healthDiagnostic: null, records: null, diagnosticsLog: null };
+    try {
+      const { pipelineHealthPageFromValue } = await import('@circular/client');
+      report.pipeline.health = await withSession(state, async session =>
+        plain(pipelineHealthPageFromValue(await query(session, 'pipeline.health'))), { target: pipelineTarget(pipeline) });
+    } catch (error) { report.pipeline.healthDiagnostic = error.message; }
+    report.pipeline.records = await recordCensus(state, pipeline);
+    report.pipeline.diagnosticsLog = rootDiagnosticsTail(state, pipeline, lines);
+  }
   const log = operatingLogPath(state);
   report.operatingLog = { path: log, present: fs.existsSync(log), tail: null, redacted: true };
   if (report.operatingLog.present) {
@@ -106,10 +134,14 @@ export async function collect({ state, launcher, lines }) {
 export async function main(argv, io = process, launcher = process.argv[1]) {
   let options;
   try {
-    options = parseFlags(argv, { values: { '--state': 'state', '--out': 'out', '--lines': 'lines' }, flags: {} });
+    options = parseFlags(argv, { values: { '--state': 'state', '--pipeline': 'pipeline', '--out': 'out', '--lines': 'lines' }, flags: {} });
     if (options.help) { io.stdout.write(usage); return EXIT.OK; }
-    if (options.positional.length) throw new UsageError('bugreport takes no positional argument');
+    if (options.positional.length) throw new UsageError('bugreport takes no positional arguments');
     if (options.out !== undefined && !path.isAbsolute(options.out)) throw new UsageError('--out requires an absolute file path');
+    if (options.pipeline !== undefined) {
+      requirePipeline(options);
+      if (options.state === undefined) throw new UsageError('--pipeline requires --state');
+    }
   } catch (error) {
     io.stderr.write(`circular bugreport: ${error.message}\n${usage}`);
     return EXIT.USAGE;
@@ -121,12 +153,12 @@ export async function main(argv, io = process, launcher = process.argv[1]) {
   }
   try {
     const state = options.state === undefined ? null : requireState(options);
-    const report = await collect({ state, launcher, lines });
+    const report = await collect({ state, pipeline: options.pipeline, launcher, lines });
     const stamp = report.writtenAt.replaceAll(':', '-');
     const out = options.out ?? path.join(os.userInfo().homedir, `circular-bugreport-${stamp}.json`);
     fs.writeFileSync(out, `${JSON.stringify(report, null, 2)}\n`, { mode: 0o600 });
     io.stdout.write(`${out}\n`);
-    io.stderr.write('circular bugreport: nothing was uploaded. Read the file before you attach it anywhere.\n');
+    io.stderr.write('circular bugreport: nothing was uploaded. Review the file before sharing it.\n');
     return EXIT.OK;
   } catch (error) {
     if (error instanceof UsageError) { io.stderr.write(`circular bugreport: ${error.message}\n${usage}`); return EXIT.USAGE; }

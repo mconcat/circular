@@ -67,7 +67,7 @@ export class CircularUInt {
   constructor(value) {
     if (typeof value !== "bigint") throw new TypeError("a UInt holds a BigInt");
     if (value < 0n || value > UINT_MAX) {
-      throw new RangeError(`${value} does not fit the unsigned 64-bit integer kind`);
+      throw new RangeError(`${value} does not fit in an unsigned 64-bit integer`);
     }
     this.value = value;
     Object.freeze(this);
@@ -255,7 +255,7 @@ function writeOneValue(writer, value, ceilings, depth) {
   }
   if (typeof value === "bigint") {
     if (value < INT_MIN || value > INT_MAX) {
-      fail("INT_OUT_OF_RANGE", `${value} does not fit the signed 64-bit integer kind`);
+      fail("INT_OUT_OF_RANGE", `${value} does not fit in a signed 64-bit integer`);
     }
     writer.u8(VALUE_TAGS.int);
     writer.i64(value);
@@ -304,7 +304,7 @@ function writeOneValue(writer, value, ceilings, depth) {
       entries.push([strictUtf8Bytes(key, "Object key"), descriptor.value]);
     }
     if (Object.getOwnPropertySymbols(value).length > 0) {
-      fail("OBJECT_SYMBOL_KEY", "symbol keys have no Value image");
+      fail("OBJECT_SYMBOL_KEY", "Value cannot encode symbol keys");
     }
     assertEntries(entries.length, ceilings);
     entries.sort((left, right) => compareUtf8(left[0], right[0]));
@@ -317,7 +317,7 @@ function writeOneValue(writer, value, ceilings, depth) {
     writer.u32(entries.length);
     return { array: null, entries, index: 0, length: entries.length, depth };
   }
-  fail("UNSUPPORTED_CARRIER", `${typeof value} has no Value image`);
+  fail("UNSUPPORTED_CARRIER", `Value cannot encode values of type ${typeof value}`);
 }
 
 /**
@@ -441,7 +441,7 @@ function readObjectKey(reader, ceilings, frame) {
   if (frame.previousKey !== null) {
     const order = compareUtf8(frame.previousKey, keyBytes);
     if (order === 0) fail("OBJECT_DUPLICATE_KEY", "duplicate object key");
-    if (order > 0) fail("OBJECT_KEY_ORDER", "object keys must ascend by original UTF-8 bytes");
+    if (order > 0) fail("OBJECT_KEY_ORDER", "object keys must be in ascending order by their original UTF-8 bytes");
   }
   frame.previousKey = keyBytes.slice();
   frame.key = key;
@@ -570,6 +570,6 @@ export function decodeValueBeta(input, resourceCeilings) {
   assertTotalBytes(input.length, ceilings);
   const reader = new Reader(input);
   const value = readValue(reader, ceilings, 1);
-  if (reader.remaining() !== 0) fail("TRAILING_BYTES", "input carries bytes past one root value");
+  if (reader.remaining() !== 0) fail("TRAILING_BYTES", "extra bytes after the root value");
   return value;
 }

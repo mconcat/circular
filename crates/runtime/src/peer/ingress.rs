@@ -165,6 +165,20 @@ pub enum PeerAcknowledgeFailure {
     EventMismatch,
 }
 
+impl PeerAcknowledgeFailure {
+    /// The adapter's closed reason, without a free-form diagnostic.
+    pub const fn kind(&self) -> super::PeerFailureKind {
+        use super::PeerFailureKind as K;
+        match self {
+            Self::BindingNotFound(_) => K::BindingNotFound,
+            Self::BindingStale(_) => K::BindingStale,
+            Self::NoPendingEvent => K::NoPendingEvent,
+            Self::OutOfOrder { .. } => K::OutOfOrder,
+            Self::EventMismatch => K::EventMismatch,
+        }
+    }
+}
+
 /// Provider-free replay carrier. It cannot contact an adapter by construction.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct PeerReplayTape(Box<[AdmittedPeerEvent]>);

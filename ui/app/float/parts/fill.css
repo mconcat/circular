@@ -1,0 +1,19 @@
+.float-fill-world { position: absolute; inset: 0; z-index: 3; overflow: hidden; pointer-events: none; }
+.float-fill { position: absolute; inset: 0; z-index: 2147482001; pointer-events: none; }
+.fill-sk { position: absolute; left: 0; top: 0; }
+.fill-sk svg { display: block; overflow: visible; }
+.fill-sk rect { fill: none; stroke: color-mix(in srgb, var(--ink) 60%, transparent); stroke-width: 1; stroke-dasharray: 4 4; shape-rendering: crispEdges;
+  pointer-events: all; cursor: pointer; }
+
+/* The palette resolves on the print root. Its lighter lines and the ladder inherited
+   from the skeleton keep their board colours. */
+.fill-sk .ins-print {
+  --print-surface: transparent;
+  --print-ink: var(--pr2);
+  --print-shadow: transparent;
+  --shadow: none;
+  --w-ring: none; --w-band: none; --w-term-edge-a: 0; --w-edge-a: 0;
+  --pr3: var(--pr2); --flap: transparent; --rowh: transparent; --rowp: transparent;
+}
+/* An embedded document or bitmap holds no letters of the draft: it stands, unseen (window.css 232). */
+.fill-sk .ins-print :is(iframe, canvas, img, video) { visibility: hidden; }

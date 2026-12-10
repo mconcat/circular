@@ -1,160 +1,240 @@
-use super::socket::{
-    ClaudeInboundConnection, ClaudeSocketConfig, ClaudeSocketPeer, live_registry, protocol_uuid,
-};
-use super::{ClaudeMessage, ClaudeRegistryEntry};
+//! The Claude peer bridge, built only out of measured protocol facts.
+//!
+//! Every value this module puts on the wire was measured:
+//! registry keys, the single JSON line, the reply address `uds:<socket>`, and
+//! acknowledgement (reading one line and closing with zero response bytes).
+//! Nothing here invents a provider field, and anything the measurements do not
+//! answer is refused rather than guessed.
+//!
+//! Three consequences of those measurements shape this bridge.
+//!
+//! 1. **The reply address is the peer identity.** An inbound line carries exactly
+//!    one identifier for its sender — `from` — and it is the sender's socket. The
+//!    registry carries the same socket under `messagingSocketPath`, so the
+//!    advertisement and inbound name the same peer without a lookup that can go
+//!    stale. Each send reads only the target PID's registry file, derived from
+//!    the measured `<pid>.sock` name.
+//! 2. **One advertised peer per helper process.** Each binding owns a child with
+//!    its own PID, registry entry, socket and stdio hands. No daemon-wide slot
+//!    arbitrates advertisements.
+//! 3. **Acknowledgement is closing the connection.** The inbound connection is
+//!    therefore held open until Circular's durable custody is proven, and closed
+//!    exactly once, in `acknowledge`.
+use super::ClaudeMessage;
+use super::helper::{DEFAULT_DETACH_GRACE, Helper};
+use super::socket::ClaudeSocketConfig;
+use crate::diagnostics::Diagnostics;
+use circular_core::{Ceilings, Value, decode_frame, encode_frame};
 use circular_runtime::{
     AdmittedPeerEvent, BindRequest, BindingLease, BridgePeerAdapter, DeliveryDisposition,
-    DiscoverRequest, DurablyCommittedPeerEvent, OpaqueProviderFields, Peer, PeerAcknowledgeError,
-    PeerAcknowledgeFailure, PeerActorIncarnation, PeerAdapterCapabilities, PeerAdapterName,
-    PeerAddress, PeerAdvertisementMode, PeerAvailability, PeerBinding, PeerBindingCapabilities,
-    PeerBindingId, PeerBody, PeerBridgeContractVersion, PeerCapabilities, PeerCursor,
-    PeerDiagnostic, PeerDiscoveryMode, PeerDisplayName, PeerEvent, PeerEventEnvelope,
-    PeerEventStream, PeerFailure, PeerId, PeerKind, PeerMessage, PeerMessageId, PeerRealmId,
-    PeerReceiveCursorMode, PeerReplyAddressMode, PeerSnapshot, PeerStamp, ProviderMessageId,
-    ProviderPeerBridge, SendRequest, SubmissionReceipt, UnbindReceipt, VersionedPeerBridge,
+    DurablyCommittedPeerEvent, OpaqueProviderFields, PeerAcknowledgeError, PeerAcknowledgeFailure,
+    PeerAdapterCapabilities, PeerAdapterName, PeerAddress, PeerAdvertisementMode, PeerBinding,
+    PeerBindingCapabilities, PeerBindingId, PeerBody, PeerBridgeContractVersion, PeerCursor,
+    PeerDiagnostic, PeerDisplayName, PeerEvent, PeerEventEnvelope, PeerEventStream, PeerFailure,
+    PeerFailureKind, PeerId, PeerMessage, PeerMessageId, PeerRealmId, PeerReceiveCursorMode,
+    PeerReplyAddressMode, PeerStamp, ProviderMessageId, ProviderPeerBridge, SendRequest,
+    SubmissionReceipt, UnbindReceipt, VersionedPeerBridge,
 };
-use std::collections::{BTreeSet, VecDeque};
-use std::num::NonZeroUsize;
-use std::os::fd::{AsFd, OwnedFd};
+use std::collections::VecDeque;
+use std::ffi::OsString;
+use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::path::{Path, PathBuf};
-use std::sync::mpsc::{self, TryRecvError};
-use std::sync::{Arc, Mutex, PoisonError};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 /// The measured reply-address prefix. An inbound `from` and a registry
 /// `messagingSocketPath` name the same endpoint through it.
 const REPLY_SCHEME: &str = "uds:";
 
-/// The provider's own message ceilings are about one million
-/// characters, and one line completed within thirty seconds. The byte ceiling is
-/// that character count at the widest UTF-8 encoding. These bound this transport's
-/// frames; they are not Circular contract values and no config key exposes them.
-const MAX_LINE_BYTES: usize = 4_000_000;
-const LINE_TIMEOUT: Duration = Duration::from_secs(30);
-
-/// A healthy receiver closes with zero bytes. Anything else is unmeasured, so a
-/// small capture is kept to name it in the failure rather than to interpret it.
-const MAX_RESPONSE_BYTES: usize = 64;
-
-#[derive(Clone, Debug, Default)]
-pub struct ClaudeAdvertisementSlot(Arc<Mutex<Option<AdvertisementHolder>>>);
-
-#[derive(Clone, Debug)]
-struct AdvertisementHolder {
-    actor: PeerActorIncarnation,
-    realm: PeerRealmId,
-    name: PeerDisplayName,
-    socket: Option<PathBuf>,
-}
-
-impl ClaudeAdvertisementSlot {
-    #[must_use]
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    fn held(&self) -> std::sync::MutexGuard<'_, Option<AdvertisementHolder>> {
-        self.0.lock().unwrap_or_else(PoisonError::into_inner)
-    }
-
-    fn claim(
-        &self,
-        actor: PeerActorIncarnation,
-        realm: PeerRealmId,
-        name: PeerDisplayName,
-    ) -> Option<ClaudeAdvertisementClaim> {
-        let mut held = self.held();
-        if held.is_some() {
-            return None;
-        }
-        *held = Some(AdvertisementHolder {
-            actor,
-            realm,
-            name,
-            socket: None,
-        });
-        drop(held);
-        Some(ClaudeAdvertisementClaim(self.clone()))
-    }
-
-    fn advertised_socket(&self) -> Option<PathBuf> {
-        self.held().as_ref().and_then(|held| held.socket.clone())
-    }
-
-    #[must_use]
-    pub fn holder(&self) -> Option<(PeerActorIncarnation, PeerRealmId, PeerDisplayName)> {
-        self.held()
-            .as_ref()
-            .map(|held| (held.actor.clone(), held.realm.clone(), held.name.clone()))
-    }
-}
-
-#[derive(Debug)]
-struct ClaudeAdvertisementClaim(ClaudeAdvertisementSlot);
-
-impl ClaudeAdvertisementClaim {
-    fn attach(&self, socket: &Path) {
-        if let Some(held) = self.0.held().as_mut() {
-            held.socket = Some(socket.to_owned());
-        }
-    }
-}
-
-impl Drop for ClaudeAdvertisementClaim {
-    fn drop(&mut self) {
-        *self.0.held() = None;
-    }
-}
-
-/// One inbound envelope and, while it is still an inbound message, the open
-/// connection whose close is the provider's acknowledgement.
+/// An envelope and the helper-local pending item whose connection remains open.
 struct PendingEvent {
     envelope: PeerEventEnvelope,
-    connection: Option<ClaudeInboundConnection>,
+    item: i64,
 }
 
 struct BoundPeer {
     binding: PeerBinding,
     realm: PeerRealmId,
-    capacity: NonZeroUsize,
-    waiter: ReceiveWaiter,
-    peer: ClaudeSocketPeer,
-    claim: ClaudeAdvertisementClaim,
     pending: VecDeque<PendingEvent>,
+    reattached: bool,
 }
 
-/// The live Claude peer adapter. It never holds provider credentials, and it does
-/// not own the advertisement: it borrows this process's single slot for exactly
-/// the peer actor that claimed it (see the module header).
+/// Parent-side binding and durable custody verification. Native resources are
+/// owned by this bridge's helper.
 pub struct ClaudePeerBridge {
     config: ClaudeSocketConfig,
-    slot: ClaudeAdvertisementSlot,
+    settings: Option<crate::harness_adapter::HarnessSettings>,
+    executable: PathBuf,
+    detach_grace: Duration,
+    diagnostics: Diagnostics,
+    /// The helper's stderr goes to this binding's root output, labelled with the adapter.
+    stderr: crate::diagnostics::StderrCollector,
+    helper: Option<Helper>,
     version: PeerBridgeContractVersion,
     name: PeerAdapterName,
     capabilities: PeerAdapterCapabilities,
     bound: Option<BoundPeer>,
-    sent: BTreeSet<PeerMessageId>,
+    sender: Option<crate::harness_adapter::PeerSender>,
     next: u64,
     waker: Option<std::task::Waker>,
 }
 
+struct ResumeToken {
+    sequence: u64,
+    pid: u32,
+    proc_start: String,
+    control_socket: PathBuf,
+    socket_path: PathBuf,
+    effective_name: String,
+    config: ClaudeSocketConfig,
+    state_dir: Option<PathBuf>,
+}
+
+impl ResumeToken {
+    fn encode(&self) -> PeerBindingId {
+        let state_val = match &self.state_dir {
+            Some(dir) => Value::bytes(dir.as_os_str().as_bytes()),
+            None => Value::Null,
+        };
+        let value = Value::array([
+            Value::string("claude"),
+            Value::UInt(self.sequence),
+            Value::UInt(u64::from(self.pid)),
+            Value::string(&self.proc_start),
+            Value::bytes(self.control_socket.as_os_str().as_bytes()),
+            Value::bytes(self.socket_path.as_os_str().as_bytes()),
+            Value::string(&self.effective_name),
+            Value::bytes(self.config.sessions_dir.as_os_str().as_bytes()),
+            Value::bytes(self.config.socket_dir.as_os_str().as_bytes()),
+            Value::string(&self.config.display_name),
+            Value::string(&self.config.from_mode),
+            state_val,
+        ]);
+        let bytes = encode_frame(&value, Ceilings::UNBOUNDED).expect("resume token encodes");
+        PeerBindingId::try_new(bytes).expect("encoded resume token is nonempty")
+    }
+
+    fn decode(id: &PeerBindingId) -> Option<Self> {
+        let value = decode_frame(id.as_bytes(), Ceilings::UNBOUNDED).ok()?;
+        let arr = value.as_array()?;
+        let (
+            [
+                tag,
+                Value::UInt(sequence),
+                Value::UInt(pid),
+                proc_start,
+                control_socket,
+                socket_path,
+                effective_name,
+                sessions_dir,
+                socket_dir,
+                display_name,
+                from_mode,
+            ],
+            state_dir_val,
+        ) = (arr.get(..11)?, arr.get(11))
+        else {
+            return None;
+        };
+        if arr.len() > 12 || tag.as_str()? != "claude" {
+            return None;
+        }
+        let state_dir = match state_dir_val {
+            None | Some(Value::Null) => None,
+            Some(other) => Some(PathBuf::from(OsString::from_vec(
+                other.as_bytes()?.to_vec(),
+            ))),
+        };
+        Some(Self {
+            sequence: *sequence,
+            pid: u32::try_from(*pid).ok()?,
+            proc_start: proc_start.as_str()?.to_owned(),
+            control_socket: PathBuf::from(OsString::from_vec(control_socket.as_bytes()?.to_vec())),
+            socket_path: PathBuf::from(OsString::from_vec(socket_path.as_bytes()?.to_vec())),
+            effective_name: effective_name.as_str()?.to_owned(),
+            config: ClaudeSocketConfig {
+                sessions_dir: PathBuf::from(OsString::from_vec(sessions_dir.as_bytes()?.to_vec())),
+                socket_dir: PathBuf::from(OsString::from_vec(socket_dir.as_bytes()?.to_vec())),
+                display_name: display_name.as_str()?.to_owned(),
+                from_mode: from_mode.as_str()?.to_owned(),
+            },
+            state_dir,
+        })
+    }
+}
+
 impl ClaudePeerBridge {
+    /// Register the adapter this daemon clause describes. Directory existence is
+    /// checked when the advertisement is taken, not here: a clause for a harness
+    /// that is not running must not stop the daemon.
+    ///
+    /// `name` is the declared adapter name (`harness-adapters/claude.toml`); the bridge
+    /// is handed it and never spells it itself.
     pub fn register(
         name: PeerAdapterName,
         config: ClaudeSocketConfig,
-        slot: ClaudeAdvertisementSlot,
+        executable: PathBuf,
+        diagnostics: Diagnostics,
     ) -> BridgePeerAdapter<Self> {
-        BridgePeerAdapter::new(Self::new(name, config, slot))
+        Self::register_with_grace(name, config, executable, DEFAULT_DETACH_GRACE, diagnostics)
     }
 
+    pub(crate) fn register_with_settings(
+        name: PeerAdapterName,
+        config: ClaudeSocketConfig,
+        settings: crate::harness_adapter::HarnessSettings,
+        executable: PathBuf,
+        diagnostics: Diagnostics,
+    ) -> BridgePeerAdapter<Self> {
+        let mut inner =
+            Self::new_with_grace(name, config, executable, DEFAULT_DETACH_GRACE, diagnostics);
+        inner.settings = Some(settings);
+        BridgePeerAdapter::new(inner)
+    }
+
+    pub fn register_with_grace(
+        name: PeerAdapterName,
+        config: ClaudeSocketConfig,
+        executable: PathBuf,
+        detach_grace: Duration,
+        diagnostics: Diagnostics,
+    ) -> BridgePeerAdapter<Self> {
+        BridgePeerAdapter::new(Self::new_with_grace(
+            name,
+            config,
+            executable,
+            detach_grace,
+            diagnostics,
+        ))
+    }
+
+    #[cfg(test)]
     fn new(
         name: PeerAdapterName,
         config: ClaudeSocketConfig,
-        slot: ClaudeAdvertisementSlot,
+        executable: PathBuf,
+        diagnostics: Diagnostics,
+    ) -> Self {
+        Self::new_with_grace(name, config, executable, DEFAULT_DETACH_GRACE, diagnostics)
+    }
+
+    fn new_with_grace(
+        name: PeerAdapterName,
+        config: ClaudeSocketConfig,
+        executable: PathBuf,
+        detach_grace: Duration,
+        diagnostics: Diagnostics,
     ) -> Self {
         Self {
             config,
-            slot,
+            settings: None,
+            executable,
+            detach_grace,
+            stderr: crate::diagnostics::StderrCollector::new(
+                diagnostics.clone(),
+                format!("circular-kernel: peer adapter {} stderr", name.as_str()),
+            ),
+            diagnostics,
+            helper: None,
             version: PeerBridgeContractVersion::try_new(format!(
                 "claude-{}/peerProtocol-1",
                 super::VERSION
@@ -162,7 +242,6 @@ impl ClaudePeerBridge {
             .expect("the measured Claude version is a nonempty contract version"),
             name,
             capabilities: PeerAdapterCapabilities::new(
-                PeerDiscoveryMode::Snapshot,
                 PeerAdvertisementMode::NativePeer,
                 false,
                 false,
@@ -173,22 +252,10 @@ impl ClaudePeerBridge {
                 false,
             ),
             bound: None,
-            sent: BTreeSet::new(),
+            sender: None,
             next: 1,
             waker: None,
         }
-    }
-
-    fn stamp(&mut self) -> PeerStamp {
-        let stamp = PeerStamp::new(self.next);
-        self.next = self.next.saturating_add(1);
-        stamp
-    }
-
-    fn cursor(&mut self) -> PeerCursor {
-        let cursor = PeerCursor::new(self.next);
-        self.next = self.next.saturating_add(1);
-        cursor
     }
 
     fn bound_mut(&mut self, binding: &PeerBindingId) -> Result<&mut BoundPeer, PeerFailure> {
@@ -198,119 +265,23 @@ impl ClaudePeerBridge {
         }
     }
 
-    fn arm(&mut self, binding: &PeerBindingId) -> Result<(), PeerFailure> {
-        let Some(waker) = self.waker.clone() else {
-            return Ok(());
-        };
-        let bound = self.bound_mut(binding)?;
-        let room = bound.capacity.get().saturating_sub(bound.pending.len());
-        let (fds, deadline) = bound
-            .peer
-            .readiness(room, LINE_TIMEOUT)
-            .map_err(|_| PeerFailure::AdapterUnavailable)?;
-        if fds.is_empty() && deadline.is_none() {
-            return Ok(());
+    fn helper(&mut self) -> Result<&mut Helper, PeerFailure> {
+        if self.helper.is_none() {
+            let state_dir = self.settings.as_ref().map(|s| s.state());
+            self.helper = Some(
+                Helper::spawn(
+                    &self.executable,
+                    &self.config,
+                    state_dir,
+                    self.detach_grace,
+                    self.diagnostics.clone(),
+                    &self.stderr,
+                    self.waker.clone(),
+                )
+                .map_err(|_| PeerFailure::AdapterUnavailable)?,
+            );
         }
-        bound.waiter.arm(Armed {
-            fds,
-            deadline,
-            waker,
-        })
-    }
-}
-
-struct Armed {
-    fds: Vec<OwnedFd>,
-    deadline: Option<Instant>,
-    waker: std::task::Waker,
-}
-
-struct ReceiveWaiter {
-    arms: Option<mpsc::Sender<Armed>>,
-    wake: Arc<crate::wake::Wake>,
-    worker: Option<std::thread::JoinHandle<()>>,
-}
-
-impl ReceiveWaiter {
-    fn start() -> std::io::Result<Self> {
-        let wake = Arc::new(crate::wake::Wake::new()?);
-        let (arms, armed) = mpsc::channel();
-        let worker_wake = Arc::clone(&wake);
-        let worker = std::thread::Builder::new()
-            .name("claude-peer-wait".to_owned())
-            .spawn(move || wait_for_arrivals(&armed, &worker_wake))?;
-        Ok(Self {
-            arms: Some(arms),
-            wake,
-            worker: Some(worker),
-        })
-    }
-
-    fn arm(&self, armed: Armed) -> Result<(), PeerFailure> {
-        self.arms
-            .as_ref()
-            .ok_or(PeerFailure::AdapterUnavailable)?
-            .send(armed)
-            .map_err(|_| PeerFailure::AdapterUnavailable)?;
-        self.wake.notify();
-        Ok(())
-    }
-}
-
-impl Drop for ReceiveWaiter {
-    fn drop(&mut self) {
-        drop(self.arms.take());
-        self.wake.notify();
-        if let Some(worker) = self.worker.take() {
-            let _ = worker.join();
-        }
-    }
-}
-
-fn wait_for_arrivals(armed: &mpsc::Receiver<Armed>, wake: &crate::wake::Wake) {
-    let mut current: Option<Armed> = None;
-    loop {
-        wake.drain();
-        loop {
-            match armed.try_recv() {
-                Ok(next) => current = Some(next),
-                Err(TryRecvError::Empty) => break,
-                Err(TryRecvError::Disconnected) => return,
-            }
-        }
-        let Some(waiting) = current.as_ref() else {
-            match armed.recv() {
-                Ok(next) => current = Some(next),
-                Err(_) => return,
-            }
-            continue;
-        };
-        let mut fds = Vec::with_capacity(waiting.fds.len() + 1);
-        fds.push(wake.as_fd());
-        fds.extend(waiting.fds.iter().map(AsFd::as_fd));
-        let answered = crate::wake::wait_readable_until(&fds, waiting.deadline);
-        let deadline = waiting.deadline;
-        let descriptors = fds.len();
-        drop(fds);
-        let arrived = match answered {
-            Ok(woke) => {
-                !woke.at(0)
-                    || (1..descriptors).any(|index| woke.at(index))
-                    || deadline.is_some_and(|deadline| Instant::now() >= deadline)
-            }
-            Err(_) => {
-                if let Some(done) = current.take() {
-                    done.waker.wake();
-                }
-                return;
-            }
-        };
-        if arrived {
-            if let Some(done) = current.take() {
-                drop(done.fds);
-                done.waker.wake();
-            }
-        }
+        Ok(self.helper.as_mut().expect("helper installed"))
     }
 }
 
@@ -328,6 +299,66 @@ fn peer_socket(peer: &PeerId) -> Option<PathBuf> {
     let text = std::str::from_utf8(peer.as_bytes()).ok()?;
     let path = text.strip_prefix(REPLY_SCHEME)?;
     Path::new(path).is_absolute().then(|| PathBuf::from(path))
+}
+
+pub(crate) fn peer_sender(
+    binding: &PeerBinding,
+    _resume: &circular_runtime::BindResume,
+    diagnostics: &Diagnostics,
+) -> Option<crate::harness_adapter::PeerSender> {
+    let lease = ResumeToken::decode(binding.id())?;
+    if peer_id(&lease.socket_path).as_ref() != Some(binding.address().peer()) {
+        return None;
+    }
+    let binding = binding.clone();
+    let diagnostics = diagnostics.clone();
+    Some(Box::new(move |request| {
+        if request.binding() != binding.id() {
+            return Err(PeerFailure::BindingNotFound(request.binding().clone()));
+        }
+        if request.target().adapter() != binding.address().adapter() {
+            return Err(PeerFailure::WrongAdapter {
+                expected: binding.address().adapter().clone(),
+                actual: request.target().adapter().clone(),
+            });
+        }
+        if request.target().realm() != binding.address().realm() {
+            return Err(PeerFailure::WrongRealm {
+                expected: binding.address().realm().clone(),
+                actual: request.target().realm().clone(),
+            });
+        }
+        let socket = peer_socket(request.target().peer())
+            .ok_or_else(|| PeerFailure::PeerNotFound(request.target().clone()))?;
+        let control = lease.control_socket.clone();
+        let diagnostics = diagnostics.clone();
+        Ok(Box::new(move || {
+            Helper::send(&control, &socket, &request, &diagnostics)
+                .map_err(|reason| match reason {
+                    PeerFailureKind::PeerNotFound => {
+                        PeerFailure::PeerNotFound(request.target().clone())
+                    }
+                    PeerFailureKind::DuplicateMessage => {
+                        PeerFailure::DuplicateMessage(request.message().clone())
+                    }
+                    PeerFailureKind::SubmissionUnknown => PeerFailure::SubmissionUnknown,
+                    _ => PeerFailure::AdapterUnavailable,
+                })
+                .and_then(|(id, stamp)| {
+                    SubmissionReceipt::try_new(
+                        request.message().clone(),
+                        Some(
+                            ProviderMessageId::try_new(id.into_bytes())
+                                .map_err(|_| PeerFailure::AdapterUnavailable)?,
+                        ),
+                        DeliveryDisposition::Accepted,
+                        PeerStamp::new(stamp),
+                        OpaqueProviderFields::empty(),
+                    )
+                    .map_err(|_| PeerFailure::AdapterUnavailable)
+                })
+        }))
+    }))
 }
 
 fn diagnostic(code: &str, detail: impl AsRef<str>) -> PeerEvent {
@@ -350,74 +381,136 @@ impl VersionedPeerBridge for ClaudePeerBridge {
 
 impl ProviderPeerBridge for ClaudePeerBridge {
     fn set_receive_waker(&mut self, waker: std::task::Waker) {
+        if let Some(helper) = &self.helper {
+            helper.set_waker(waker.clone());
+        }
         self.waker = Some(waker);
     }
 
-    fn discover(&mut self, request: DiscoverRequest) -> Result<PeerSnapshot, PeerFailure> {
-        if request.adapter() != &self.name {
-            return Err(PeerFailure::WrongAdapter {
-                expected: self.name.clone(),
-                actual: request.adapter().clone(),
-            });
-        }
-        let own = self.slot.advertised_socket();
-        let candidates = live_registry(&self.config.sessions_dir)
-            .map_err(|_| PeerFailure::AdapterUnavailable)?;
-        let realm = request.realm().clone();
-        let mut peers = Vec::new();
-        for (_, candidate) in candidates {
-            let Ok(entry) = candidate else { continue };
-            if own.as_deref() == Some(entry.socket()) {
-                continue;
-            }
-            let (Some(address), Ok(display)) = (
-                peer_id(entry.socket()),
-                PeerDisplayName::try_new(entry.name()),
-            ) else {
-                continue;
-            };
-            peers.push(Peer::new(
-                PeerAddress::new(self.name.clone(), realm.clone(), address),
-                display,
-                PeerKind::Session,
-                PeerAvailability::Unknown,
-                PeerCapabilities::new(true, false, false),
+    fn bind(
+        &mut self,
+        request: BindRequest,
+        resume: &circular_runtime::BindResume,
+    ) -> Result<PeerBinding, PeerFailure> {
+        if let Some(settings) = &self.settings
+            && let Err(reason) = settings.validate_state_paths()
+        {
+            self.diagnostics.send(format!(
+                "circular-kernel: peer adapter {} settings refused: {reason}",
+                self.name.as_str()
             ));
+            return Err(PeerFailure::AdapterUnavailable);
         }
-        if let Some(name) = request.display_name() {
-            peers.retain(|peer| peer.display_name() == name);
-        }
-        peers.sort_by(|left, right| left.address().cmp(right.address()));
-        let observed_at = self.stamp();
-        Ok(PeerSnapshot::new(realm, peers, observed_at))
-    }
-
-    fn bind(&mut self, request: BindRequest) -> Result<PeerBinding, PeerFailure> {
         let effective_name = match request.requested_name().cloned() {
             Some(name) => name,
             None => PeerDisplayName::try_new(self.config.display_name.clone())
                 .map_err(|_| PeerFailure::AdapterUnavailable)?,
         };
-        let Some(claim) = self.slot.claim(
-            request.actor().clone(),
-            request.realm().clone(),
-            effective_name.clone(),
-        ) else {
+        if self.bound.is_some() {
             return Err(PeerFailure::UnsupportedCapability);
+        }
+
+        if let Some(cursor) = resume.acknowledged {
+            self.next = self.next.max(cursor.get().saturating_add(1));
+        }
+        for (receipt, _) in resume.submissions.values() {
+            self.next = self.next.max(receipt.accepted_at().get().saturating_add(1));
+        }
+        let recorded = match resume.binding.as_ref() {
+            Some(binding) => match ResumeToken::decode(binding.id()) {
+                Some(token) => Some(token),
+                None => {
+                    self.diagnostics.send(
+                        "claude_reattach_token_rejected: recorded binding token could not be decoded"
+                            .into(),
+                    );
+                    None
+                }
+            },
+            None => None,
         };
-        let peer = ClaudeSocketPeer::advertise(self.config.clone(), Some(effective_name.as_str()))
-            .map_err(|_| PeerFailure::AdapterUnavailable)?;
-        let Some(address) = peer_id(peer.socket_path()) else {
-            return Err(PeerFailure::AdapterUnavailable);
+        if let Some(previous) = &recorded {
+            self.next = self.next.max(previous.sequence.saturating_add(1));
+        }
+        let state_dir = self.settings.as_ref().map(|s| s.state().to_path_buf());
+        let mut resumed_id = None;
+        let socket = match recorded {
+            Some(previous)
+                if previous.effective_name == effective_name.as_str()
+                    && previous.config == self.config
+                    && previous.state_dir == state_dir =>
+            {
+                match Helper::reattach(
+                    previous.pid,
+                    &previous.proc_start,
+                    &previous.control_socket,
+                    &self.config,
+                    state_dir.as_deref(),
+                    effective_name.as_str(),
+                    request.inbox_capacity().get(),
+                    resume.acknowledged,
+                    self.diagnostics.clone(),
+                    self.waker.clone(),
+                ) {
+                    Ok((helper, socket)) => {
+                        resumed_id = resume.binding.as_ref().map(|b| b.id().clone());
+                        self.helper = Some(helper);
+                        Some(socket)
+                    }
+                    Err(_) => None,
+                }
+            }
+            Some(previous) => {
+                self.diagnostics.send("claude_reattach_config_mismatch: recorded name or socket configuration changed".into());
+                Helper::close_detached(
+                    previous.pid,
+                    &previous.proc_start,
+                    &previous.control_socket,
+                    self.diagnostics.clone(),
+                );
+                None
+            }
+            None => None,
         };
-        let waiter = ReceiveWaiter::start().map_err(|_| PeerFailure::AdapterUnavailable)?;
-        claim.attach(peer.socket_path());
+        let socket = match socket {
+            Some(socket) => socket,
+            None => {
+                let socket = self
+                    .helper()?
+                    .advertise(effective_name.as_str(), request.inbox_capacity().get())
+                    .map_err(|reason| {
+                        self.diagnostics.send(format!(
+                            "claude_fresh_advertise_failed: {}",
+                            reason.as_str()
+                        ));
+                        PeerFailure::AdapterUnavailable
+                    })?;
+                self.diagnostics
+                    .send("claude_fresh_advertise: registered a new native socket".into());
+                socket
+            }
+        };
+        let address = peer_id(&socket).ok_or(PeerFailure::AdapterUnavailable)?;
         let sequence = self.next;
         self.next = self.next.saturating_add(1);
-        let id = PeerBindingId::try_new(
-            format!("claude:{}:{sequence}", std::process::id()).into_bytes(),
-        )
-        .expect("a formatted binding identity is nonempty");
+        let helper = self.helper.as_mut().expect("bound helper");
+        helper
+            .resume_submissions(resume, sequence)
+            .map_err(|_| PeerFailure::AdapterUnavailable)?;
+        let reattached = resumed_id.is_some();
+        let id = resumed_id.unwrap_or_else(|| {
+            ResumeToken {
+                sequence,
+                pid: helper.pid(),
+                proc_start: helper.proc_start().to_owned(),
+                control_socket: helper.control_path().to_path_buf(),
+                socket_path: socket,
+                effective_name: effective_name.as_str().to_owned(),
+                config: self.config.clone(),
+                state_dir,
+            }
+            .encode()
+        });
         let binding = PeerBinding::new(
             id,
             request.actor().clone(),
@@ -426,75 +519,22 @@ impl ProviderPeerBridge for ClaudePeerBridge {
             BindingLease::Process,
             PeerBindingCapabilities::new(true, true),
         );
+        self.sender = peer_sender(&binding, resume, &self.diagnostics);
         self.bound = Some(BoundPeer {
             binding: binding.clone(),
             realm: request.realm().clone(),
-            capacity: request.inbox_capacity(),
-            waiter,
-            peer,
-            claim,
             pending: VecDeque::new(),
+            reattached,
         });
         Ok(binding)
     }
 
     fn send(&mut self, request: SendRequest) -> Result<SubmissionReceipt, PeerFailure> {
-        if request.target().adapter() != &self.name {
-            return Err(PeerFailure::WrongAdapter {
-                expected: self.name.clone(),
-                actual: request.target().adapter().clone(),
-            });
-        }
-        if self.sent.contains(request.message()) {
-            return Err(PeerFailure::DuplicateMessage(request.message().clone()));
-        }
-        let sessions = self.config.sessions_dir.clone();
-        let bound = self.bound_mut(request.binding())?;
-        if &bound.realm != request.target().realm() {
-            return Err(PeerFailure::WrongRealm {
-                expected: bound.realm.clone(),
-                actual: request.target().realm().clone(),
-            });
-        }
-        let Some(socket) = peer_socket(request.target().peer()) else {
-            return Err(PeerFailure::PeerNotFound(request.target().clone()));
-        };
-        let entry = live_registry(&sessions)
-            .map_err(|_| PeerFailure::AdapterUnavailable)?
-            .into_iter()
-            .filter_map(|(_, candidate)| candidate.ok())
-            .find(|entry: &ClaudeRegistryEntry| entry.socket() == socket)
-            .ok_or_else(|| PeerFailure::PeerNotFound(request.target().clone()))?;
-        let provider_id = protocol_uuid().map_err(|_| PeerFailure::AdapterUnavailable)?;
-        let response = bound
-            .peer
-            .send(
-                &entry,
-                &provider_id,
-                request.body().as_str(),
-                LINE_TIMEOUT,
-                MAX_RESPONSE_BYTES,
-            )
-            .map_err(|error| match error.kind() {
-                std::io::ErrorKind::NotFound | std::io::ErrorKind::ConnectionRefused => {
-                    PeerFailure::PeerNotFound(request.target().clone())
-                }
-                _ => PeerFailure::AdapterUnavailable,
-            })?;
-        if !response.is_empty() {
-            return Err(PeerFailure::SubmissionUnknown);
-        }
-        let provider_id = ProviderMessageId::try_new(provider_id.into_bytes())
-            .expect("a formatted provider message id is nonempty");
-        let accepted_at = self.stamp();
-        self.sent.insert(request.message().clone());
-        SubmissionReceipt::try_new(
-            request.message().clone(),
-            Some(provider_id),
-            DeliveryDisposition::Accepted,
-            accepted_at,
-        )
-        .map_err(|_| PeerFailure::AdapterUnavailable)
+        let sender = self
+            .sender
+            .as_mut()
+            .ok_or_else(|| PeerFailure::BindingNotFound(request.binding().clone()))?;
+        sender(request)?()
     }
 
     fn receive(
@@ -502,52 +542,40 @@ impl ProviderPeerBridge for ClaudePeerBridge {
         binding: &PeerBindingId,
         after: Option<PeerCursor>,
     ) -> Result<PeerEventStream, PeerFailure> {
-        {
-            let bound = self.bound_mut(binding)?;
-            let room = bound.capacity.get().saturating_sub(bound.pending.len());
-            if room > 0 {
-                let address = bound.binding.address().clone();
-                let realm = bound.realm.clone();
-                let ready = bound.peer.poll(room, MAX_LINE_BYTES, LINE_TIMEOUT);
-                let mut arrivals = Vec::with_capacity(ready.len());
-                for connection in ready {
-                    arrivals.push(match connection {
-                        Ok(connection) => {
-                            match inbound_message(&connection.message, &address, &realm) {
-                                Some(message) => (PeerEvent::Inbound(message), Some(connection)),
-                                None => (
-                                    diagnostic(
-                                        "claude_inbound_address",
-                                        "Claude inbound reply address is not an addressable peer",
-                                    ),
-                                    None,
-                                ),
-                            }
-                        }
-                        Err(error) => (diagnostic("claude_inbound_line", error.to_string()), None),
-                    });
-                }
-                for (event, connection) in arrivals {
-                    let cursor = self.cursor();
-                    let bound = self.bound_mut(binding)?;
-                    bound.pending.push_back(PendingEvent {
-                        envelope: PeerEventEnvelope::new(binding.clone(), cursor, event),
-                        connection,
-                    });
-                }
-            }
+        let bound = self.bound_mut(binding)?;
+        let address = bound.binding.address().clone();
+        let realm = bound.realm.clone();
+        let ready = self
+            .helper()?
+            .receive()
+            .map_err(|_| PeerFailure::AdapterUnavailable)?;
+        for (item, line) in ready {
+            let event = match line {
+                Ok(line) => inbound_message(&line, &address, &realm)
+                    .map(PeerEvent::Inbound)
+                    .unwrap_or_else(|| {
+                        diagnostic(
+                            "claude_inbound_address",
+                            "could not read the inbound Claude message as a peer message",
+                        )
+                    }),
+                Err(error) => diagnostic("claude_inbound_line", error),
+            };
+            let cursor =
+                PeerCursor::new(u64::try_from(item).map_err(|_| PeerFailure::AdapterUnavailable)?);
+            self.bound_mut(binding)?.pending.push_back(PendingEvent {
+                envelope: PeerEventEnvelope::new(binding.clone(), cursor, event),
+                item,
+            });
         }
         let bound = self.bound_mut(binding)?;
         let events = bound
             .pending
             .iter()
-            .filter(|pending| after.is_none_or(|cursor| pending.envelope.cursor() > cursor))
+            .filter(|item| after.is_none_or(|cursor| item.envelope.cursor() > cursor))
             .map(|pending| pending.envelope.clone())
             .collect::<Vec<_>>()
             .into_boxed_slice();
-        if events.is_empty() {
-            self.arm(binding)?;
-        }
         Ok(PeerEventStream::new(events))
     }
 
@@ -562,6 +590,29 @@ impl ProviderPeerBridge for ClaudePeerBridge {
                 PeerAcknowledgeFailure::BindingNotFound(binding),
             ));
         };
+        if bound.pending.is_empty() && bound.reattached {
+            bound.reattached = false;
+            let Ok(item) = i64::try_from(committed.cursor().get()) else {
+                return Err(PeerAcknowledgeError::refused(
+                    committed,
+                    PeerAcknowledgeFailure::NoPendingEvent,
+                ));
+            };
+            if self
+                .helper
+                .as_mut()
+                .expect("bound helper")
+                .acknowledge(item)
+                .is_err()
+            {
+                return Err(PeerAcknowledgeError::refused(
+                    committed,
+                    PeerAcknowledgeFailure::BindingStale(binding),
+                ));
+            }
+            return Ok(AdmittedPeerEvent::admit(committed));
+        }
+        bound.reattached = false;
         let Some(front) = bound.pending.front() else {
             return Err(PeerAcknowledgeError::refused(
                 committed,
@@ -582,25 +633,62 @@ impl ProviderPeerBridge for ClaudePeerBridge {
                 PeerAcknowledgeFailure::EventMismatch,
             ));
         }
-        let admitted = bound.pending.pop_front().expect("front was just inspected");
-        if let Some(connection) = admitted.connection {
-            connection.acknowledge();
+        let item = front.item;
+        if self
+            .helper
+            .as_mut()
+            .expect("bound helper")
+            .acknowledge(item)
+            .is_err()
+        {
+            return Err(PeerAcknowledgeError::refused(
+                committed,
+                PeerAcknowledgeFailure::BindingStale(binding),
+            ));
         }
+        self.bound_mut(&binding)
+            .expect("verified binding")
+            .pending
+            .pop_front();
         Ok(AdmittedPeerEvent::admit(committed))
     }
 
     fn unbind(&mut self, binding: &PeerBindingId) -> Result<UnbindReceipt, PeerFailure> {
-        let bound = self.bound_mut(binding)?;
-        if !bound.pending.is_empty() {
+        let address = self.bound_mut(binding)?.binding.address().clone();
+        let helper = self.helper.as_mut().expect("bound helper");
+        let pending = helper
+            .stop_accepting()
+            .map_err(|_| PeerFailure::AdapterUnavailable)?;
+        if pending != 0 {
             return Err(PeerFailure::BindingHasPendingEvents {
                 binding: binding.clone(),
-                count: bound.pending.len(),
+                count: pending,
             });
         }
-        let address = bound.binding.address().clone();
+        let closed_at = helper
+            .close()
+            .map_err(|_| PeerFailure::AdapterUnavailable)?;
+        self.helper = None;
         self.bound = None;
-        let closed_at = self.stamp();
-        Ok(UnbindReceipt::new(binding.clone(), address, closed_at))
+        self.sender = None;
+        self.next = self.next.max(closed_at.saturating_add(1));
+        Ok(UnbindReceipt::new(
+            binding.clone(),
+            address,
+            PeerStamp::new(closed_at),
+        ))
+    }
+
+    fn deactivate(&mut self, close_now: bool) {
+        if let Some(helper) = self.helper.as_mut() {
+            let _ = helper.stop_accepting();
+            if close_now {
+                let _ = helper.terminate();
+                self.helper = None;
+                self.bound = None;
+                self.sender = None;
+            }
+        }
     }
 }
 

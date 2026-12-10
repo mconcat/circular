@@ -1,33 +1,49 @@
-import { tagsFor } from '../../protocol/src/wire.js';
-import { runWithExecutionContext } from '@circular/core/internal';
-import { compactTemplateCommands } from '@circular/generator/internal';
+import { armName, CreateAdmission, CreateInputState } from '../../protocol/src/internal/closed-tables.js';
+import { WireError, tagsFor } from '../../protocol/src/wire.js';
+import { ValueBetaError } from '../../protocol/src/value.js';
+import { DeclarationValueError } from '../../protocol/src/declaration-values.js';
+import { circularError, exportMountName, guardHandle, runWithExecutionContext } from '@circular/core/internal';
+import { compactTemplateCommands, makeDiagnostic, orderDiagnostics } from '@circular/generator/internal';
 import ts from 'typescript';
 import vm from 'node:vm';
+import { Console } from 'node:console';
 import { createExportCollector } from './export-surfaces.js';
 import { generateProgramDeclarations } from './program-declarations.js';
 import { isDeepStrictEqual } from 'node:util';
 import * as core from '@circular/core';
 import * as exportsRuntime from '@circular/exports';
-import { deriveBoundaryPortId } from '@circular/protocol';
+import { deriveBoundaryPortId, sameValue } from '@circular/protocol';
+import { declarationRow } from '@circular/protocol/internal/declaration-rows';
 import { SCOPE_ROLES } from '@circular/core';
-import { emitDeclaration, createCurrentActorHandle, metadataOf } from '@circular/core/internal';
-import { adaptAuthoringSession, actorCatalog, actorCreateAdmission } from '@circular/client';
+import { emitDeclaration, createCurrentActorHandle } from '@circular/core/internal';
+import { actorCatalog, actorCreateAdmission, authoringEditAdmission, edit } from '@circular/client';
+import { currentBaselineRejection, commitCommands, protocolExecutionRejected } from './lowering.js';
 import { DEFAULT_EDGE_ATTRS, declarationAddressValue, edgeKeyFromDeclaration } from '@circular/protocol/declaration';
-import { semanticPrepass, isPreparedProgram, authoringError, diagnostic } from './prepass.js';
+import { semanticPrepass, isPreparedProgram, authoringError } from './prepass.js';
+import { resolvedPorts } from './actor-ports.js';
+import { candidatePorts, resolveCandidatePorts } from './candidate-ports.js';
+import { runWithCurrentNamespace } from './current-context.js';
 import { hydrateCurrentProject } from './current-module.js';
 import { exceptionDiagnostic } from './exception-diagnostic.js';
 import { thrownSourceSpan } from './source-span.js';
 import { declarationCommandFromValue, declarationPayloadValue } from '@circular/protocol/declaration';
-import { standingPresentations } from './standing-presentations.js';
 
-const fallbackSpan = { source: '<authoring>', startLine: 1, startColumn: 1, endLine: 1, endColumn: 1 };
-/** A thrown value becomes one Host diagnostic at `span`; an `authoring.*` message keeps its own key. */
-function programThrew(error, span) {
+const programConsole = new Console({ stdout: process.stderr, stderr: process.stderr });
+
+/** A thrown program value keeps its code through the shared exception key rule. */
+function programThrew(error, primary = null) {
   const wrapped = new Error(String(error?.message ?? error), { cause: error });
-  wrapped.circularDiagnostics = [exceptionDiagnostic(diagnostic(
-    typeof error?.message === 'string' && error.message.startsWith('authoring.')
-      ? error.message : 'authoring.execution-program-threw', span, 'Host'), error)];
+  wrapped.circularDiagnostics = [exceptionDiagnostic(makeDiagnostic('Host', 'authoring.execution-program-threw', primary), error)];
   return wrapped;
+}
+/** Whether `edit` threw because a codec refused a value before anything was sent. */
+const refusedValue = error => error instanceof TypeError || error instanceof ValueBetaError || error instanceof WireError || error instanceof DeclarationValueError;
+/** The key an origin is filed under: the command's own address, as its declaration row names it. */
+function commandKey(command) {
+  const row = declarationRow(command.kind);
+  if (!row) return undefined;
+  const key = declarationPayloadValue(command)[row.field];
+  return Array.isArray(key) ? key[1] : key;
 }
 /**
  * Wire values decode as null-prototype objects (hostile-key safety) while authored literals are plain
@@ -40,108 +56,110 @@ function plain(value) {
   return Object.fromEntries(Object.entries(value).map(([key, item]) => [key, plain(item)]));
 }
 export function wireDeepEqual(left, right) { return isDeepStrictEqual(plain(left), plain(right)); }
-export function resolvedPorts(inputs, outputs) {
-  const primary = list => { const selected = list.filter(p => p.primary); return selected.length === 1 ? selected[0].id : null; };
-  const lookup = (list, name) => {
-    if (!list.some(p => p.id === name)) throw new TypeError(`authoring.port.unknown: ${name}`);
-    return name;
-  };
-  return { inputs, outputs, defaultInput: primary(inputs), defaultOutput: primary(outputs),
-    input: name => lookup(inputs, name), output: name => lookup(outputs, name) };
+function withSource(detail, span) {
+  return detail.primary === null && span ? makeDiagnostic(detail.phase, detail.message, { kind: 'Source', span }, detail) : detail;
+}
+function atSource(span, action) {
+  try { return action(); }
+  catch (error) {
+    if (Array.isArray(error?.circularDiagnostics)) {
+      throw Object.assign(new Error(error.message, { cause: error }), {
+        circularDiagnostics: error.circularDiagnostics.map(detail => withSource(detail, span)) });
+    }
+    throw programThrew(error, span ? { kind: 'Source', span } : null);
+  }
 }
 async function admit(session, program, scope) {
-  const table = new Map(), pairs = [];
+  const table = new Map(), pairs = [], diagnostics = [];
+  const refuse = details => {
+    const error = new Error('authoring admission rejected');
+    error.circularDiagnostics = orderDiagnostics(details, program.source.entry);
+    throw error;
+  };
   const catalog = await actorCatalog(session);
-  if (catalog.status === 'rejected') throw authoringError(catalog.diagnostics[0].message, fallbackSpan, 'Admission', catalog.diagnostics[0]);
+  if (catalog.status === 'rejected') refuse(protocolExecutionRejected(catalog).diagnostics);
   const templateModule = module => Boolean(program.templates?.some(template => template.module === module));
+  const placedBoundaries = new Set(program.scopePlan
+    .filter(plan => plan.container !== null)
+    .flatMap(plan => plan.boundaries.map(boundary => boundary.call)));
+  const placed = [];
   for (const call of program.calls.filter(c => c.spelling)) {
-    const row = catalog.value.items.find(x => x.actor_type === call.actorType);
-    if (!row) throw authoringError(call.actorType === 'match' ? 'authoring.match.engine-capture-pending' : 'authoring.actor.not-published', call.origin);
-    let value;
-    if (call.templateName) {
-      const child = program.scopePlan.find(plan => plan.module === call.childModule);
-      const ports = direction => child.boundaries.filter(b => b.direction === direction).map(b => ({
-        id: deriveBoundaryPortId(direction === 'in' ? 'inlet' : 'outlet', { scope: [], local: program.calls[b.call].binding }, 0n), primary: false,
-      }));
-      value = { config: call.config, in_ports: call.actorType === 'replicator' ? row.in_ports : ports('in'), out_ports: ports('out') };
-    } else if (call.actorType === 'pipeline_actor') {
-      if (call.config !== null) throw authoringError('authoring.actor.config-not-empty', call.origin);
-      value = { ...row, config: row.template_config };
-    } else if (row.config_schema === 1n) {
-      if (!row.creatable) throw authoringError('authoring.actor.not-creatable', call.origin, 'Admission', { code: 0, message: row.unavailable_reason });
-      value = { ...row, config: call.config };
-    } else {
-      const key = { scope: templateModule(call.module) ? [] : [...scope, ...call.scope], local: call.binding };
-      const result = await actorCreateAdmission(session, call.actorType, call.config, key);
-      if (result.status === 'rejected') throw authoringError(result.diagnostics[0].message, call.origin, 'Admission', result.diagnostics[0]);
-      value = result.value.items[0];
-      const expectedKey = declarationAddressValue({ arm: 'absolute', value: key }, 'actor', 'mutation')[1];
-      if (result.value.items.length !== 1 || result.value.anchor !== call.actorType || value.actor_type !== call.actorType
-        || !wireDeepEqual(value.authored_actor, expectedKey)) throw authoringError('authoring.actor.admission-identity-mismatch', call.origin);
-      pairs.push({ module: call.module, binding: call.binding, actorType: call.actorType,
-        authored: call.config, admitted: value.config, equal: wireDeepEqual(call.config, value.config),
-        ...(call.actorType === 'replicator' ? { admissionPath: 'actor.create-admission' } : {}) });
-    }
-    if ((call.childModule || call.authoredConfig) && !wireDeepEqual(call.config, value.config)) {
-      throw authoringError('authoring.actor.boundary-admission-mismatch', call.origin);
-    }
-    const ports = resolvedPorts(value.in_ports, value.out_ports);
-    if (call.templateName) {
-      const child = program.scopePlan.find(plan => plan.module === call.childModule);
-      for (const [direction, method] of [['in', 'input'], ['out', 'output']]) {
-        if (call.actorType === 'replicator' && direction === 'in') continue;
-        const lookup = ports[method];
-        ports[direction === 'in' ? 'inputs' : 'outputs'] = child.boundaries.filter(b => b.direction === direction).map(b => ({ id: b.topic, primary: false }));
-        ports[method] = topic => {
-          const boundary = child.boundaries.find(b => b.direction === direction && b.topic === topic);
-          return lookup(boundary ? deriveBoundaryPortId(direction === 'in' ? 'inlet' : 'outlet', { scope: [], local: program.calls[boundary.call].binding }, 0n) : topic);
-        };
+    try {
+      const row = catalog.value.items.find(x => x.actor_type === call.actorType);
+      if (!row) throw authoringError(call.actorType === 'match' ? 'authoring.match.engine-capture-pending' : 'authoring.actor.not-published', call.origin);
+      let value;
+      let needsCandidatePorts = false;
+      if (call.childModule) {
+        needsCandidatePorts = !templateModule(call.module);
+        if (!call.templateName && call.config !== null) throw authoringError('authoring.actor.config-not-empty', call.origin);
+        value = { ...row, config: call.templateName ? call.config : row.template_config };
+      } else if (call.hasConfigRefs && row.ports_unavailable_reason == null) {
+        value = { ...row, config: call.config };
+      } else if (armName(CreateInputState, row.config_schema) === 'NotRequired') {
+        if (!row.creatable) throw authoringError('authoring.actor.not-creatable', call.origin, 'Admission', { protocol: { code: 0, message: row.unavailable_reason } });
+        value = { ...row, config: call.config };
+      } else {
+        const key = { scope: templateModule(call.module) ? [] : [...scope, ...call.scope], local: call.binding };
+        const result = await actorCreateAdmission(session, call.actorType, call.config, key);
+        if (result.status === 'rejected') refuse(protocolExecutionRejected(result).diagnostics);
+        const admission = result.value.items[0];
+        const expectedKey = declarationAddressValue({ arm: 'absolute', value: key }, 'actor', 'mutation')[1];
+        if (result.value.items.length !== 1 || result.value.anchor !== call.actorType || admission[1].actor_type !== call.actorType
+          || !wireDeepEqual(admission[1].authored_actor, expectedKey)) throw authoringError('authoring.actor.admission-identity-mismatch', call.origin);
+        value = admission[1];
+        if (armName(CreateAdmission, admission[0]) === 'Missing') {
+          throw authoringError('authoring.actor.missing-inputs', call.configOrigin, 'Admission', { args: value.missing });
+        }
+        pairs.push({ module: call.module, binding: call.binding, actorType: call.actorType,
+          authored: call.config, admitted: value.config, equal: wireDeepEqual(call.config, value.config),
+          ...(call.actorType === 'replicator' ? { admissionPath: 'actor.create-admission' } : {}) });
+        needsCandidatePorts = placedBoundaries.has(call.id);
       }
+      if ((call.childModule || call.authoredConfig) && !wireDeepEqual(call.config, value.config)) {
+        throw authoringError('authoring.actor.boundary-admission-mismatch', call.origin);
+      }
+      let ports;
+      if (needsCandidatePorts) {
+        placed.push(call);
+        ports = candidatePorts(call, row.in_ports);
+      } else if (call.templateName) {
+        const child = program.scopePlan.find(plan => plan.module === call.childModule);
+        const boundaries = direction => child.boundaries.filter(b => b.direction === direction).map(b => ({
+          id: deriveBoundaryPortId(direction === 'in' ? 'inlet' : 'outlet',
+            { scope: [], local: program.calls[b.call].binding }, 0n), label: b.topic, primary: false,
+        }));
+        ports = resolvedPorts(call.actorType === 'replicator' ? row.in_ports : boundaries('in'), boundaries('out'));
+      } else ports = resolvedPorts(value.in_ports, value.out_ports);
+      table.set(call.id, { declaration: { actorType: call.actorType, config: value.config }, ports });
+    } catch (error) {
+      if (!Array.isArray(error?.circularDiagnostics)) throw error;
+      diagnostics.push(...error.circularDiagnostics.map(detail => withSource(detail, call.configOrigin ?? call.origin)));
     }
-    table.set(call.id, { declaration: { actorType: call.actorType, config: value.config,
-      flags: { bypass: false, mute: false, pause: false } }, ports });
   }
-  for (const plan of program.scopePlan.filter(p => p.container !== null)) {
-    const topics = { inlets: new Map(), outlets: new Map() };
-    for (const item of plan.boundaries) {
-      const call = program.calls[item.call], resolution = table.get(item.call);
-      const ports = item.direction === 'in' ? resolution.ports.outputs : resolution.ports.inputs;
-      if (ports.length !== 1) throw authoringError('authoring.actor.boundary-admission-mismatch', call.origin);
-      topics[item.direction === 'in' ? 'inlets' : 'outlets'].set(item.topic, ports[0].id);
-    }
-    const resolution = table.get(plan.container);
-    const ports = resolvedPorts([...topics.inlets.keys()].map(id => ({ id, primary: false })),
-      [...topics.outlets.keys()].map(id => ({ id, primary: false })));
-    resolution.ports = { ...ports, input: name => topics.inlets.get(ports.input(name)), output: name => topics.outlets.get(ports.output(name)) };
-  }
-  return { table, pairs };
+  if (diagnostics.length) refuse(diagnostics);
+  return { table, pairs, placed, reservations: new Map() };
 }
-function preparedEvaluator(program, table, scope, currentModule, entry = program.executable.entry) {
+function preparedEvaluator(program, table, scope, currentModule, entry, origins) {
   let binding = null, call = null, allocations = 0, activeModule = entry, activeScope = [];
   const frames = [];
-  const mounts = createExportCollector(scope, message => { throw authoringError(message, call?.origin ?? fallbackSpan); });
-  const full = relative => ({ ...relative, scope: [...scope, ...relative.scope] });
-  const actorKey = name => ({ arm: 'epochLocal', value: { scope: [...scope, ...activeScope], local: name } });
-  const relativeActor = address => {
-    if (address.arm !== 'epochLocal' && address.arm !== 'absolute') throw authoringError('authoring.edge.scope-mismatch', call?.origin ?? fallbackSpan);
-    if (!isDeepStrictEqual(address.value.scope.slice(0, scope.length), scope)) throw authoringError('authoring.edge.scope-mismatch', call?.origin ?? fallbackSpan);
-    return { ...address.value, scope: address.value.scope.slice(scope.length) };
+  const failExport = (message, name, origin = call?.origin ?? null) => {
+    throw authoringError(message, origin, 'Host', { args: name === undefined ? [] : [name] });
   };
-  const edgeDeclaration = declaration => {
-    if (!isDeepStrictEqual(relativeActor(declaration.from.actor).scope, relativeActor(declaration.to.actor).scope)) {
-      throw authoringError('authoring.edge.scope-mismatch', call?.origin ?? fallbackSpan);
-    }
-    return {
-    from: { actor: full(relativeActor(declaration.from.actor)), port: declaration.from.port },
-    to: { actor: full(relativeActor(declaration.to.actor)), port: declaration.to.port },
-    ordinal: declaration.ordinal, attrs: declaration.attrs,
-    };
-  };
+  const mounts = createExportCollector(scope, failExport, origins);
+  const actorKey = name => ({ arm: 'absolute', value: { scope: [...scope, ...activeScope], local: name } });
+  const edgeDeclaration = declaration => ({
+    ...declaration,
+    from: { ...declaration.from, actor: declaration.from.actor.value },
+    to: { ...declaration.to, actor: declaration.to.actor.value },
+  });
   const instrumentation = {
     surface(id) {
       const entry = program.surfaces[id];
-      if (entry.module !== activeModule) throw authoringError('authoring.prepass.required', fallbackSpan);
-      mounts.surface(activeScope, entry.name, entry.value);
+      if (entry.module !== activeModule) throw authoringError('authoring.prepass.required', null);
+      let name;
+      try { name = exportMountName(entry.name); }
+      catch (error) { failExport(error.code, entry.name, entry.origin); }
+      mounts.surface(activeScope, name, entry.value, entry.origin);
     },
     bind(name, callback) {
       const previous = [binding, allocations]; binding = name; allocations = 0;
@@ -150,26 +168,25 @@ function preparedEvaluator(program, table, scope, currentModule, entry = program
     call(id, callback) {
       const previous = call; call = program.calls[id];
       try {
-        const handle = callback();
-        if (call.childModule && !call.templateName) {
-          const framed = openScope(call.binding);
-          try {
-            emitDeclaration({ kind: 'UpsertScope', scope: framed.scope,
-              declaration: { role: SCOPE_ROLES.concrete, boundary: { inlets: [], outlets: [] } } });
-            const children = evaluateModule(call.childModule);
-            Object.defineProperty(handle, 'actors', { value: Object.freeze(Object.assign(Object.create(null), children)), enumerable: true });
-          } finally { closeScope(); }
-        }
-        return handle;
-      } catch (error) {
-        if (Array.isArray(error?.circularDiagnostics)) throw error;
-        throw programThrew(error, call.origin);
+        return atSource(call.origin, () => {
+          const handle = callback();
+          if (call.childModule && !call.templateName) {
+            const framed = openScope(call.binding);
+            try {
+              emitDeclaration({ kind: 'UpsertScope', scope: framed.scope,
+                declaration: { role: SCOPE_ROLES.concrete } });
+              const children = evaluateModule(call.childModule);
+              Object.defineProperty(handle, 'actors', { value: Object.freeze(Object.assign(Object.create(null), children)), enumerable: true });
+            } finally { closeScope(); }
+          }
+          return handle;
+        });
       } finally { call = previous; }
     },
     forward(name) {
       const entry = program.bindings.find(b => b.module === activeModule && b.name === name);
       const resolved = table.get(entry?.call);
-      if (!resolved) throw authoringError('authoring.prepass.forward-reference-unresolved', call?.origin ?? fallbackSpan);
+      if (!resolved) throw authoringError('authoring.prepass.forward-reference-unresolved', call?.origin ?? null);
       return createCurrentActorHandle({ ...resolved, actor: actorKey(name), spelling: program.calls[entry.call].spelling });
     },
   };
@@ -177,10 +194,10 @@ function preparedEvaluator(program, table, scope, currentModule, entry = program
     const container = actorKey(name);
     frames.push(activeScope);
     activeScope = [...activeScope, { name }];
-    return { scope: { arm: 'epochLocal', value: [...scope, ...activeScope] }, container };
+    return { scope: { arm: 'absolute', value: [...scope, ...activeScope] }, container };
   }
   function closeScope() {
-    if (!frames.length) throw authoringError('authoring.scope.frame-underflow', fallbackSpan);
+    if (!frames.length) throw authoringError('authoring.scope.frame-underflow', null);
     activeScope = frames.pop();
   }
   function evaluateModule(path) {
@@ -194,108 +211,141 @@ function preparedEvaluator(program, table, scope, currentModule, entry = program
         if (specifier === 'circular:current' && currentModule) {
           let local = currentModule.exports;
           for (const segment of activeScope) {
-            local = local[segment.name]?.actors;
-            if (!local) throw authoringError('authoring.current.scope-missing', call?.origin ?? fallbackSpan);
+            const handle = Object.hasOwn(local, segment.name) ? local[segment.name] : undefined;
+            local = handle && Object.hasOwn(handle, 'actors') ? handle.actors : undefined;
+            if (!local) throw authoringError('authoring.current.scope-missing', call?.origin ?? null);
           }
-          return activeScope.length ? Object.assign(Object.create(null), local,
-            { current: currentModule.current, default: currentModule.current }) : local;
+          for (const { name, origin } of program.imports.filter(entry => entry.module === path).flatMap(entry => entry.names ?? [])) {
+            if (Object.hasOwn(local, name)) continue;
+            const named = [...scope, ...activeScope];
+            const where = named.length ? `scope \`${named.map(segment => segment.name ?? segment.of).join('/')}\`` : 'the root scope';
+            const names = Object.keys(local).filter(key => key !== 'current' && key !== 'default');
+            throw authoringError('authoring.current.lookup-missing', origin, 'Host', { args: [
+              `circular:current has no actor \`${name}\` in ${where}; ${names.length ? `allowed: ${names.join(', ')}` : `${where} has no actors`}`] });
+          }
+          return activeScope.length ? guardHandle(Object.assign(Object.create(null), local,
+            { current: currentModule.current, default: currentModule.current }), 'circular:current') : local;
         }
-        throw authoringError('authoring.prepass.import-provenance', fallbackSpan);
+        throw authoringError('authoring.prepass.import-provenance', null);
       };
-      const module = { exports: {} };
+      const module = { exports: Object.create(null) };
       const filename = `circular-authoring:${path}`;
       const body = compiled.outputText.replace(/\n\/\/# sourceMappingURL=[^\n]*\s*$/, '\n');
-      const run = vm.compileFunction(body, ['require', 'module', 'exports', '__circular'], { filename });
-      try { run(load, module, module.exports, instrumentation); }
+      const run = vm.compileFunction(body, ['require', 'module', 'exports', '__circular', 'console'], { filename });
+      try { run(load, module, module.exports, instrumentation, programConsole); }
       catch (error) {
         if (Array.isArray(error?.circularDiagnostics)) throw error;
         const span = thrownSourceSpan(error, { filename, path, transpiledSourceMap: compiled.sourceMapText, sourceMap: program.sourceMap });
-        throw span === null ? error : programThrew(error, span);
+        throw span === null ? error : programThrew(error, { kind: 'Source', span });
       }
       return module.exports;
     } finally { activeModule = previous; }
   }
+  function lowerCommand(command) {
+    if (command.kind === 'UpsertActor' && command.declaration.configRefs?.length) {
+      return { ...command, declaration: { ...command.declaration,
+        configRefs: command.declaration.configRefs.map(reference => ({ ...reference,
+          from: { ...reference.from, actor: reference.from.actor.arm ? reference.from.actor.value : reference.from.actor },
+        })),
+      } };
+    }
+    if (command.kind === 'SetPresentation' && command.presentation.anchor?.target?.arm) {
+      const anchor = command.presentation.anchor;
+      const target = anchor.target.value;
+      return { ...command, presentation: { ...command.presentation, anchor: { ...anchor, target } } };
+    }
+    if (command.kind === 'UpsertAnnotation') {
+      const owner = command.annotation.value, refs = command.declaration.refs.map(ref => ref.value);
+      if (refs.some(ref => !isDeepStrictEqual(ref.scope, owner.scope))) throw authoringError('authoring.prepass.note-ref-unresolved', call?.origin ?? null);
+      const lowered = { ...command, declaration: { ...command.declaration, refs } };
+      return declarationCommandFromValue(lowered.kind, declarationPayloadValue(lowered));
+    }
+    if (command.kind === 'UpsertEdge') return { ...command, declaration: edgeDeclaration(command.declaration) };
+    return command;
+  }
   return {
-    deferCommands: true,
     openScope, closeScope,
     declareExportSurface({ name, surface }) { mounts.surface(activeScope, name, surface); },
     declareExportMount({ name, role, endpoint }) {
-      const mountScope = [...activeScope];
-      const actor = relativeActor(endpoint.actor);
-      if (!isDeepStrictEqual(actor.scope.slice(0, mountScope.length), mountScope)) throw authoringError('authoring.export.scope-mismatch', call?.origin ?? fallbackSpan);
-      mounts.role(mountScope, name, role, { actor: full(actor), port: endpoint.port });
+      mounts.role(activeScope, name, role, { actor: endpoint.actor.value, port: endpoint.port }, call?.origin);
     },
     resolve(spelling, config) {
-      if (!call?.spelling || call.spelling !== spelling || call.binding !== binding) throw authoringError('authoring.prepass.unbound-actor', call?.origin ?? fallbackSpan);
+      if (!call?.spelling || call.spelling !== spelling || call.binding !== binding) throw authoringError('authoring.prepass.unbound-actor', call?.origin ?? null);
       if (!isDeepStrictEqual(config, call.authoredConfig ?? call.config)) throw authoringError('authoring.prepass.config-not-literal', call.origin);
       return table.get(call.id);
     },
     allocateReference(kind, declaration) {
-      if (kind === 'edge') return { arm: 'epochLocal', value: edgeKeyFromDeclaration(edgeDeclaration(declaration)) };
+      if (kind === 'edge') return { arm: 'absolute', value: edgeKeyFromDeclaration(edgeDeclaration(declaration)) };
       if (kind === 'annotation' && call?.annotation && binding && ++allocations === 1) return actorKey(declaration ?? binding);
-      if (kind !== 'actor' || !binding || ++allocations !== 1) throw authoringError('authoring.prepass.unbound-actor', call?.origin ?? fallbackSpan);
+      if (kind !== 'actor' || binding === null || ++allocations !== 1) throw authoringError('authoring.prepass.unbound-actor', call?.origin ?? null);
       return actorKey(binding);
     },
     lowerCommand(command) {
-      if (command.kind === 'SetPresentation' && command.presentation.anchor?.target?.arm) {
-        const anchor = command.presentation.anchor;
-        const owner = relativeActor(command.owner.actor ?? command.owner.annotation), target = relativeActor(anchor.target);
-        if (!isDeepStrictEqual(owner.scope, target.scope)) throw authoringError('authoring.presentation.scope-mismatch', call?.origin ?? fallbackSpan);
-        return { ...command, presentation: { ...command.presentation, anchor: { ...anchor, target: full(target) } } };
-      }
-      if (command.kind === 'UpsertAnnotation') {
-        const owner = relativeActor(command.annotation), refs = command.declaration.refs.map(ref => relativeActor(ref));
-        if (refs.some(ref => !isDeepStrictEqual(ref.scope, owner.scope))) throw authoringError('authoring.prepass.note-ref-unresolved', call?.origin ?? fallbackSpan);
-        const lowered = { ...command, declaration: { ...command.declaration, refs: refs.map(full) } };
-        return declarationCommandFromValue(lowered.kind, declarationPayloadValue(lowered));
-      }
-      if (command.kind === 'UpsertEdge') return { ...command, declaration: edgeDeclaration(command.declaration) };
-      return command;
+      const lowered = lowerCommand(command);
+      if (call) origins.set(lowered, call.origin);
+      return lowered;
     },
-    evaluate(input, { current }) {
-      if (!isPreparedProgram(input) || input !== program) throw authoringError('authoring.prepass.required', fallbackSpan);
+    evaluate() {
       evaluateModule(entry);
       for (const command of mounts.commands()) emitDeclaration(command);
     },
   };
 }
-/** Collect the prepared closure with the ordinary core runtime, without opening a writer epoch. */
+/** The direct template collector and both installed host operations share one evaluation and admission path. */
 export async function collectTemplateProgram(session, program, options, edgeFactory, currentModule = null, policies = defaultEdgePolicies()) {
-  if (!isPreparedProgram(program)) throw authoringError('authoring.prepass.required', fallbackSpan);
-  if (!program.templates || options.targetScope.length) throw authoringError('authoring.template.root-epoch-required', fallbackSpan);
+  if (!program.templates) throw authoringError('authoring.prepass.required', null);
+  return collectProgram(session, program, options, edgeFactory, currentModule, policies, new Map(), () => {});
+}
+async function collectProgram(session, program, options, edgeFactory, currentModule, policies, origins, keep) {
+  if (!isPreparedProgram(program)) throw authoringError('authoring.prepass.required', null);
   const admitted = await admit(session, program, options.targetScope);
-  if (!isPreparedProgram(program)) throw authoringError('authoring.prepass.bundle-digest-mismatch', fallbackSpan);
-  const authoredOrderEntry = Boolean(currentModule) || program.scopePlan.some(plan => plan.container !== null);
+  if (!isPreparedProgram(program)) throw authoringError('authoring.prepass.bundle-digest-mismatch', null, 'Prepass');
   const collect = (module, relative) => {
-    const evaluator = preparedEvaluator(program, admitted.table, relative ? [] : options.targetScope, currentModule, module);
-    const edges = edgeFactory({ policies }).create(options), commands = [];
-    const presentations = standingPresentations(relative ? null : options.currentSnapshot, options.targetScope);
-    runWithExecutionContext({
-      presentationOf: presentations.of,
-      allocateReference: evaluator.allocateReference,
-      resolveActor: evaluator.resolve,
-      resolveEdge: (...args) => edges.resolve(...args),
-      declareExportMount: evaluator.declareExportMount,
+    const evaluator = preparedEvaluator(program, admitted.table, relative ? [] : options.targetScope, currentModule, module, origins);
+    let reserve;
+    const schedule = !relative && admitted.placed.length ? action => { reserve = action; } : undefined;
+    const edges = edgeFactory({ policies }).create(options, schedule), commands = [];
+    const evaluate = () => runWithExecutionContext({
+      allocateReference: evaluator.allocateReference, resolveActor: evaluator.resolve,
+      resolveEdge: edges.resolve, declareExportMount: evaluator.declareExportMount,
       declareExportSurface: evaluator.declareExportSurface,
       emit: command => {
-        if (command?.kind === 'RetireEdge') edges.release?.(command.edge);
-        presentations.observe(command);
-        commands.push(evaluator.lowerCommand(command));
+        if (command.kind === 'RetireEdge') edges.release?.(command.edge);
+        const lowered = evaluator.lowerCommand(command);
+        commands.push(lowered);
+        if (reserve) {
+          admitted.reservations.set(lowered, reserve);
+          reserve = undefined;
+        }
       },
-    }, () => evaluator.evaluate(program, { current: currentModule?.current ?? null }));
-    return !relative && authoredOrderEntry ? commands : compactTemplateCommands(commands, relative);
+    }, evaluator.evaluate);
+    if (currentModule) runWithCurrentNamespace(currentModule.current, evaluate);
+    else evaluate();
+    return relative ? compactTemplateCommands(commands) : commands;
   };
   const templates = new Map();
   for (const plan of program.scopePlan.filter(plan => plan.role === 'Template')
     .sort((a, b) => Buffer.compare(Buffer.from(a.name), Buffer.from(b.name)))) {
     const commands = collect(plan.module, true);
     if (templates.has(plan.name) && !wireDeepEqual(templates.get(plan.name).commands, commands)) {
-      throw authoringError('authoring.template.name-conflict', fallbackSpan);
+      throw authoringError('authoring.template.name-conflict', null);
     }
-    templates.set(plan.name, { kind: 'UpsertTemplate', name: plan.name, commands });
+    const command = { kind: 'UpsertTemplate', name: plan.name, commands };
+    origins.set(command, program.templates.find(template => template.module === plan.module).origin);
+    templates.set(plan.name, command);
   }
-  return { commands: [...templates.values(), ...collect(program.executable.entry, false)], admissionPairs: admitted.pairs,
-    declarations: generateProgramDeclarations(program, admitted.table) };
+  let commands = await resolveCandidatePorts(session, options.targetScope,
+    [...templates.values(), ...collect(program.executable.entry, false)], admitted, program, origins, keep, atSource);
+  const authoredOrderEntry = Boolean(currentModule) || program.scopePlan.some(plan => plan.container !== null);
+  if (program.templates && options.targetScope.length === 0 && !authoredOrderEntry) {
+    const entry = commands.slice(templates.size).map(command => ({ ...command, origin: origins.get(command) }));
+    const compacted = compactTemplateCommands(entry, false).map(({ origin, ...command }) => {
+      if (origin) origins.set(command, origin);
+      return command;
+    });
+    commands = [...templates.values(), ...compacted];
+  }
+  return { commands: Object.freeze(commands), admissionPairs: admitted.pairs, declarations: generateProgramDeclarations(program, admitted.table) };
 }
 
 /**
@@ -308,7 +358,7 @@ export function defaultEdgePolicies() {
     resolve(options = {}) {
       const delay = options.delay === undefined ? DEFAULT_EDGE_ATTRS.delay : options.delay;
       if (!delay || typeof delay.num !== 'bigint' || typeof delay.den !== 'bigint'
-        || delay.num < 0n || delay.den <= 0n) throw new TypeError('authoring.edge.delay-invalid');
+        || delay.num < 0n || delay.den <= 0n) throw circularError('authoring.edge.delay-invalid', 'authoring.edge.delay-invalid');
       return Object.freeze({
         delay: Object.freeze({ num: delay.num, den: delay.den }),
         policy: options.policy ?? DEFAULT_EDGE_ATTRS.policy,
@@ -316,54 +366,70 @@ export function defaultEdgePolicies() {
     },
   });
 }
-/** Supplies the five existing host seams. All async work finishes before BeginEpoch. */
-export function installCodeExecutionHost(dependencies, compose, edgeFactory) {
+/** Admit and evaluate the source before submitting the resulting commands. */
+export function installCodeExecutionHost(dependencies, edgeFactory, prepareOnly = false) {
   const policies = dependencies.policies ?? defaultEdgePolicies();
-  const session = adaptAuthoringSession(dependencies.session);
-  return Object.freeze({
-    async execute(source, options) {
-      let pairs = [], declarations;
-      try {
-        if (source?.executable && !isPreparedProgram(source)) throw authoringError('authoring.prepass.required', fallbackSpan);
-        const prepared = isPreparedProgram(source) ? { status: 'complete', value: source }
-          : semanticPrepass(source, dependencies.profile, {});
-        if (prepared.status === 'rejected') return { ...prepared, protocol: null };
-        const program = prepared.value;
-        if (program.templates) {
-          try { tagsFor('Declaration', 'UpsertTemplate'); tagsFor('Declaration', 'RetireTemplate'); }
-          catch { throw authoringError('authoring.template.engine-capture-pending', fallbackSpan); }
-          let currentModule = null;
-          if (program.imports.some(item => item.specifier === 'circular:current')) {
-            currentModule = (await hydrateCurrentProject(dependencies.session, options.targetScope, dependencies.pageLimit ?? 64, options.currentSnapshot ?? null)).module;
-          }
-          const collected = await collectTemplateProgram(dependencies.session, program, options, edgeFactory, currentModule, policies);
-          const host = compose({ session, actors: { resolve: () => { throw new Error('prepared declarations require no actor allocation'); } },
-            evaluator: { deferCommands: true, evaluate: () => { for (const command of collected.commands) emitDeclaration(command); } },
-            edges: edgeFactory({ policies }),
-            currentProjectResolver: { resolve: () => ({ status: 'complete', value: currentModule, diagnostics: [] }) } });
-          return { ...await host.execute(program, { ...options, currentSnapshot: null }),
-            admissionPairs: collected.admissionPairs, declarations: collected.declarations };
-        }
-        const admitted = await admit(dependencies.session, program, options.targetScope);
-        pairs = admitted.pairs;
-        declarations = generateProgramDeclarations(program, admitted.table);
-        let currentModule = null, snapshot = options.currentSnapshot ?? null;
-        if (program.imports.some(x => x.specifier === 'circular:current')) {
-          const hydrated = await hydrateCurrentProject(dependencies.session, options.targetScope, dependencies.pageLimit ?? 64, snapshot);
-          currentModule = hydrated.module; snapshot = hydrated.snapshot;
-        }
-        if (!isPreparedProgram(program)) throw authoringError('authoring.prepass.bundle-digest-mismatch', fallbackSpan, 'Prepass');
-        const evaluator = preparedEvaluator(program, admitted.table, options.targetScope, currentModule);
-        const host = compose({ session, actors: { resolve: evaluator.resolve }, evaluator,
-          edges: edgeFactory({ policies }),
-          currentProjectResolver: { resolve: () => ({ status: 'complete', value: currentModule, diagnostics: [] }) } });
-        const result = await host.execute(program, { ...options, currentSnapshot: snapshot });
-        return { ...result, admissionPairs: pairs, declarations };
-      } catch (error) {
-        return { status: 'rejected', protocol: null, admissionPairs: pairs, ...(declarations ? { declarations } : {}),
-          diagnostics: error?.circularDiagnostics ?? [exceptionDiagnostic(diagnostic('authoring.host.adapter-failed', fallbackSpan, 'Host',
-            { code: 0, message: String(error?.message ?? error) }), error)] };
+  const programsOwn = error => { throw refusedValue(error) ? programThrew(error, null) : error; };
+  const commit = (commands, options) => commitCommands(request =>
+    edit(dependencies.session, request, { openSession: dependencies.openSession }).catch(programsOwn), commands, options);
+  const prepare = (commands, options) => {
+    try {
+      return { status: 'prepared', body: declarationPayloadValue({ kind: 'Edit',
+        scope: options.targetScope, commitId: options.commitId,
+        expectedRevision: options.expectedRevision, expectedEnvironment: options.expectedEnvironment,
+        commands }), diagnostics: [] };
+    } catch (error) { programsOwn(error); }
+  };
+  const judge = async (commands, options) => {
+    let answer;
+    try { answer = await authoringEditAdmission(dependencies.session, options.targetScope, commands); }
+    catch (error) { programsOwn(error); }
+    if (answer.status === 'rejected') return protocolExecutionRejected(answer);
+    return Object.freeze({ status: 'admitted', commands, diagnostics: Object.freeze([]) });
+  };
+  /** Hand the same completed command sequence to execute, prepare or judge. */
+  async function run(source, options, finish) {
+    let pairs = [], declarations, sent;
+    const keep = commands => { sent = commands; };
+    const origins = new Map();
+    const entry = source?.source?.entry ?? source?.entry;
+    const locate = result => ({ ...result, diagnostics: result.diagnostics.map(detail => {
+      const place = detail.protocol?.at, command = sent?.[typeof place?.command === 'bigint' ? Number(place.command) : -1];
+      const origin = command ? origins.get(command) : place?.at === undefined ? undefined
+        : origins.get(sent?.findLast(item => sameValue(commandKey(item), place.at)));
+      if (origin) return withSource(detail, origin);
+      return !detail.primary && sent && !declarations && detail.phase === 'Admission' && detail.protocol && entry
+        ? makeDiagnostic(detail.phase, detail.message, { kind: 'Bundle', module: entry, specifier: null }, detail) : detail;
+    }) });
+    try {
+      if (source?.executable && !isPreparedProgram(source)) throw authoringError('authoring.prepass.required', null);
+      const prepared = isPreparedProgram(source) ? { status: 'complete', value: source }
+        : semanticPrepass(source, dependencies.profile, {});
+      if (prepared.status === 'rejected') return { ...prepared, protocol: null };
+      const program = prepared.value;
+      if (program.templates) {
+        try { tagsFor('Declaration', 'UpsertTemplate'); tagsFor('Declaration', 'RetireTemplate'); }
+        catch { throw authoringError('authoring.template.engine-capture-pending', null); }
       }
-    },
+      let currentModule = null, snapshot = options.currentSnapshot ?? null;
+      if (program.imports.some(x => x.specifier === 'circular:current')) {
+        const hydrated = await hydrateCurrentProject(dependencies.session, options.targetScope, dependencies.pageLimit ?? 64, snapshot);
+        currentModule = hydrated.module; snapshot = hydrated.snapshot;
+      }
+      const baselineFailure = currentBaselineRejection(snapshot, options);
+      if (baselineFailure) return { ...baselineFailure, admissionPairs: pairs };
+      const collected = await collectProgram(dependencies.session, program, options, edgeFactory, currentModule, policies, origins, keep);
+      pairs = collected.admissionPairs;
+      declarations = collected.declarations;
+      keep(collected.commands);
+      return { ...locate(await finish(collected.commands, options)), admissionPairs: pairs, declarations };
+    } catch (error) {
+      return locate({ status: 'rejected', protocol: error?.protocol ?? null, admissionPairs: pairs, ...(declarations ? { declarations } : {}),
+        diagnostics: error?.circularDiagnostics ?? [exceptionDiagnostic(makeDiagnostic('Host', 'authoring.host.adapter-failed'), error)] });
+    }
+  }
+  return Object.freeze({
+    execute: (source, options) => run(source, options, prepareOnly ? prepare : commit),
+    judge: (source, options) => run(source, options, judge),
   });
 }

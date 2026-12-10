@@ -26,7 +26,7 @@ pub enum MapConfigError {
 impl core::fmt::Display for MapConfigError {
     fn fmt(&self, formatter: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
-            Self::NotAnObject => formatter.write_str("map config root is not an object"),
+            Self::NotAnObject => formatter.write_str("map config must be an object"),
             Self::MissingTransform => {
                 write!(formatter, "map config is missing `{TRANSFORM}`")
             }

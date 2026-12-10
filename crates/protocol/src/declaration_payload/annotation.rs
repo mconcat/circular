@@ -301,11 +301,11 @@ mod annotation_tests {
 
     #[test]
     fn the_context_partitions_the_arms() {
-        let epoch_local = Value::Array(vec![Value::Int(2), key_object(&["gate"], "x")]);
+        let relative = Value::Array(vec![Value::Int(3), key_object(&["gate"], "x")]);
         assert_eq!(
             decode_set_presentation(
                 &body(
-                    Value::object([("actor", epoch_local.clone())]).unwrap(),
+                    Value::object([("actor", relative.clone())]).unwrap(),
                     presentation_value(Vec::new())
                 ),
                 AddressContext::AcceptedHistory,
@@ -316,7 +316,7 @@ mod annotation_tests {
         assert_eq!(
             decode_upsert_annotation(
                 &annotation_body(
-                    epoch_local.clone(),
+                    relative.clone(),
                     axes(vec![
                         ("body", Value::String("b".to_owned())),
                         ("kind", Value::Int(2)),
@@ -329,7 +329,7 @@ mod annotation_tests {
             Err(PayloadRejection::ArmNotAdmitted)
         );
         let retire = {
-            let object = ObjectValue::try_from_entries([("annotation".to_owned(), epoch_local)])
+            let object = ObjectValue::try_from_entries([("annotation".to_owned(), relative)])
                 .expect("one key");
             encode(&Value::Object(object), CEILINGS).expect("encodes")
         };

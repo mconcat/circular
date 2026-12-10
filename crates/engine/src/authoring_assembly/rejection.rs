@@ -2,7 +2,8 @@
 use std::collections::BTreeSet;
 use std::fmt;
 
-use circular_core::{CodecError, DuplicateKeyError, Value};
+use circular_actors::ConfigPath;
+use circular_core::{Ceiling, CodecError, DuplicateKeyError, Value};
 use circular_plan::{BoardPlacement, ConfigValueError, Name, NonContainerActorDeclError, ScopeId};
 use circular_protocol::authoring_snapshot::CompactedDeclarationRejection;
 use circular_protocol::boundary_port::{
@@ -10,13 +11,15 @@ use circular_protocol::boundary_port::{
     encode_boundary_activation_rejection,
 };
 use circular_protocol::declaration_payload::{
-    ActorLocal, ExpectedRevision, ExportRoles, PayloadRejection, PlanActorKey,
-    ReservedLocalSpelling, ScopeRole, ScopeSegment,
+    ActorLocal, ExpectedRevision, ExportRoles, PayloadRejection, PlanActorKey, PresentationOwner,
+    ReservedLocalSpelling, ScopeRole, ScopeSegment, edge_identity_value, plan_actor_key_value,
 };
 use circular_protocol::move_to_scope::{MoveToScopeRejection, encode_move_to_scope_rejection};
 use circular_protocol::rejection_code::{Reasoned, RejectionReason};
+use circular_runtime::product_identity::wire_edge;
 
 use crate::actor_registry::PlanRegistryError;
+use crate::authoring_assembly::admission::config_slot_at;
 use crate::authoring_assembly::projection::BuildError;
 
 #[derive(Clone, Debug, PartialEq)]
@@ -30,9 +33,14 @@ pub enum FoldRejection {
     GenerationExhausted(BoundaryGenerationError),
     MoveToScope(MoveToScopeFault),
 
+    BypassUnsupported { actor: PlanActorKey },
+    HarnessTransportUnsupported { actor: String },
+    HarnessConfigUnsupported {
+        actor: String,
+        unsupported: crate::harness_adapter::UnsupportedTransportKey,
+    },
     UnknownActorType { actor_type: String },
     DeferredActorType { actor_type: String },
-    ContainerWithoutScopeDeclaration { local: ActorLocal },
     BoundaryWithoutLabel { local: ActorLocal },
     ScopeDeclaresTarget,
     AddressOutsideTarget { what: AddressUse },
@@ -70,7 +78,11 @@ pub enum FoldRejection {
         error: ConfigValueError,
     },
     ExportSurface(ConfigValueError),
-    MountReferencesMissingActor { mount: String, actor: String },
+    MountReferencesMissingActor {
+        mount: String,
+        scope: Vec<ScopeSegment>,
+        actor: String,
+    },
     Config {
         actor: String,
         at: ConfigAt,
@@ -85,18 +97,21 @@ pub enum FoldRejection {
         expected: ExpectedRevision,
         current: ExpectedRevision,
     },
-    BracketIncomplete(BracketField),
     EnvironmentChanged,
     CursorExhausted,
     NoCommitToAnswer,
     TerminalNotNewest,
     SnapshotScopeMissing,
-    NoCommittedEpoch,
+    NoCommittedEdit,
     InstanceScopeNotReconstructible,
     AnnotationPlacementUncarried,
     NoRevisionTransition,
     RevisionItemsExceedCounter,
     CommitCursorExceedsInt,
+    CommitFrameTooLarge {
+        scope: Vec<ScopeSegment>,
+        ceiling: Ceiling,
+    },
     Encode {
         what: Encoded,
         error: DuplicateKeyError,
@@ -119,20 +134,75 @@ impl FoldRejection {
             _ => None,
         }
     }
+
+    #[must_use]
+    pub fn config_slot(&self) -> Option<&circular_actors::ConfigPath> {
+        match self {
+            Self::Registry(error) => match error.as_ref() {
+                PlanRegistryError::ConfigFold { slot, .. } => slot.as_ref(),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
 }
 
 impl Reasoned for FoldRejection {
     fn reason(&self) -> RejectionReason {
         match self {
             Self::RevisionConflict { .. } => RejectionReason::RevisionConflict,
+            Self::CommitFrameTooLarge { .. } => RejectionReason::CommitFrameTooLarge,
+            Self::BypassUnsupported { .. } => RejectionReason::BypassUnsupported,
+            Self::HarnessTransportUnsupported { .. } => {
+                RejectionReason::HarnessTransportUnsupported
+            }
+            Self::HarnessConfigUnsupported { .. } => RejectionReason::HarnessConfigUnsupported,
+            Self::Registry(error)
+                if matches!(error.as_ref(), PlanRegistryError::IncompatibleConnection(_)) =>
+            {
+                RejectionReason::IncompatibleConnection
+            }
             _ => RejectionReason::Malformed,
         }
     }
 
     fn at(&self) -> Option<Value> {
         match self {
+            Self::Registry(error) => match error.as_ref() {
+                PlanRegistryError::IncompatibleConnection(report) => {
+                    Some(edge_identity_value(&wire_edge(&report.edge.as_edge_id())))
+                }
+                _ => None,
+            },
+            Self::CommitFrameTooLarge { scope, .. } => Some(
+                circular_protocol::authoring_snapshot::scope_identity_value(scope),
+            ),
             Self::Boundary(fault) => Some(encode_boundary_activation_rejection(fault.rejection())),
             Self::MoveToScope(fault) => Some(encode_move_to_scope_rejection(fault.rejection())),
+            Self::BypassUnsupported { actor } => Some(Value::string(actor.to_string())),
+            Self::HarnessTransportUnsupported { .. } => {
+                config_slot_at(&ConfigPath::root().join_key("transport"))
+            }
+            Self::HarnessConfigUnsupported { unsupported, .. } => {
+                config_slot_at(&ConfigPath::root().join_key(unsupported.key))
+            }
+            Self::Build {
+                error: BuildError::EdgeCrossesScope(id),
+                ..
+            } => Some(edge_identity_value(&wire_edge(&id.as_edge_id()))),
+            Self::Build {
+                error: BuildError::UnresolvedReference { owner, .. },
+                ..
+            } => Some(plan_actor_key_value(owner)),
+            Self::Build {
+                error: BuildError::PresentationAnchorOutsideScope { owner, .. },
+                ..
+            } => Some(match owner {
+                PresentationOwner::Actor(key) => plan_actor_key_value(key),
+                PresentationOwner::Annotation(key) => {
+                    super::delta_rows::local_key_value(&key.scope, &key.local)
+                }
+            }),
             _ => None,
         }
     }
@@ -168,60 +238,67 @@ impl fmt::Display for FoldRejection {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::TargetIsInstance => f.write_str(
-                "epoch target is an instance scope; instances are minted by the run, not authored",
+                "cannot edit an instance scope. Instances are created at runtime",
             ),
             Self::TemplateOutsideRoot => {
-                f.write_str("templates can only be changed in a root epoch")
+                f.write_str("templates can only be changed in an edit of the root scope")
             }
             Self::InvalidTemplate(error) => write!(f, "invalid template: {error}"),
             Self::SetFlagsMissingActor { local } => {
                 write!(f, "SetFlags targets missing actor `{local}`")
             }
             Self::EnvironmentBarrierNotFirst => f.write_str(
-                "ReplaceAuthoringEnvironment must be the first content command in an otherwise-empty root epoch",
+                "ReplaceAuthoringEnvironment must be the first content command \
+                 when replaying a root edit",
             ),
             Self::EnvironmentBarrierOutsideRoot => f.write_str(
-                "ReplaceAuthoringEnvironment barrier is available only in a project root epoch",
+                "ReplaceAuthoringEnvironment is available only when editing the project's root scope",
             ),
             Self::GenerationExhausted(error) => write!(f, "{error}"),
             Self::MoveToScope(fault) => fault.fmt(f),
+            Self::BypassUnsupported { actor } => write!(
+                f,
+                "actor `{actor}` cannot bypass without a primary inlet/outlet pass-through contract"
+            ),
+            Self::HarnessTransportUnsupported { actor } => write!(
+                f, "ConfigRejected: actor `{actor}`; config.transport is not declared by this harness"
+            ),
+            Self::HarnessConfigUnsupported { actor, unsupported } => write!(
+                f, "ConfigRejected: actor `{actor}`; {unsupported}"
+            ),
             Self::UnknownActorType { actor_type } => write!(f, "unknown actor type: {actor_type}"),
             Self::DeferredActorType { actor_type } => write!(
                 f,
-                "actor type `{actor_type}` is deferred and cannot be authored in this release"
-            ),
-            Self::ContainerWithoutScopeDeclaration { local } => write!(
-                f,
-                "container `{local}` has no paired child scope declaration"
+                "actor type `{actor_type}` cannot be authored in this release"
             ),
             Self::BoundaryWithoutLabel { local } => write!(f, "boundary `{local}` has no label"),
             Self::ScopeDeclaresTarget => f.write_str(
-                "UpsertScope declaring the target scope itself does not belong to this epoch",
+                "this edit cannot use UpsertScope to declare its own target scope",
             ),
             Self::AddressOutsideTarget { what } => {
-                write!(f, "{what} address is outside the epoch target scope")
+                write!(f, "{what} address is outside the edit's target scope")
             }
             Self::AddressAtInstance { what } => write!(
                 f,
-                "{what} is authored at an instance address; instances are created by the run, not declarations"
+                "cannot declare {what} at an instance address. Instances are created at runtime"
             ),
             Self::TargetBoundary { target, outside } => {
-                write!(f, "epoch target {} does not own ", spelled_scope(target))?;
+                write!(f, "edit target {} does not own ", spelled_scope(target))?;
                 for (index, (what, scope)) in outside.iter().enumerate() {
                     if index > 0 {
                         f.write_str(", ")?;
                     }
                     write!(f, "{what} in {}", spelled_scope(scope))?;
                 }
-                f.write_str("; a scope's own declaration belongs to its parent scope's epoch")
+                f.write_str(". Declare the scope itself in an edit of its parent scope")
             }
             Self::ScopeWithoutContainer { scope } => write!(
                 f,
-                "scope `{scope}` has no container actor; assembly requires paired scope and container declarations"
+                "scope `{scope}` has no container actor. Declare the scope and its container together"
             ),
             Self::ContainerWithoutScope { container } => write!(
                 f,
-                "container actor `{container}` has no child scope; containers require a paired scope"
+                "container actor `{container}` has no child scope. Declare its scope with the container"
             ),
             Self::ScopeRoleMismatch {
                 scope,
@@ -237,19 +314,11 @@ impl fmt::Display for FoldRejection {
             ),
             Self::InvalidActorDeclaration(error) => write!(f, "invalid actor declaration: {error}"),
             Self::Build { step, error } => write!(f, "{step}: {error}"),
-            Self::ScopeDepthLimit => f.write_str("scope depth limit"),
+            Self::ScopeDepthLimit => f.write_str("scope exceeds the depth limit"),
             Self::AnnotationReferenceDepthLimit => {
-                f.write_str("annotation reference scope depth limit")
+                f.write_str("annotation reference exceeds the scope depth limit")
             }
             Self::PortNotCanonical { at, port } => match at {
-                PortAt::BoundaryInner => write!(
-                    f,
-                    "boundary binding inner port name is not canonical: {port}"
-                ),
-                PortAt::BoundaryOuter { scope } => write!(
-                    f,
-                    "scope `{scope}` boundary outer name is not canonical: {port}"
-                ),
                 PortAt::ExportRole { export } => {
                     write!(f, "export `{export}` port name is not canonical: {port}")
                 }
@@ -281,9 +350,10 @@ impl fmt::Display for FoldRejection {
             ),
             Self::ExportOperations { export, error } => write!(f, "export `{export}`: {error}"),
             Self::ExportSurface(error) => write!(f, "{error}"),
-            Self::MountReferencesMissingActor { mount, actor } => write!(
+            Self::MountReferencesMissingActor { mount, scope, actor } => write!(
                 f,
-                "mount `{mount}` references missing actor `{actor}`; unmount it before deleting the actor"
+                "mount `{mount}` in {} refers to missing actor `{actor}`. Use RetireExportMount to retire the mount",
+                spelled_scope(scope)
             ),
             Self::Config {
                 actor,
@@ -302,23 +372,22 @@ impl fmt::Display for FoldRejection {
             Self::RevisionConflict { .. } => {
                 f.write_str(RejectionReason::RevisionConflict.message())
             }
-            Self::BracketIncomplete(field) => write!(f, "open epoch has no {field}"),
             Self::EnvironmentChanged => {
-                f.write_str("authoring environment changed after the epoch opened")
+                f.write_str("authoring environment differs from the edit's expected environment")
             }
             Self::CursorExhausted => f.write_str("authoring cursor exhausted"),
-            Self::NoCommitToAnswer => f.write_str("no commit to answer"),
+            Self::NoCommitToAnswer => f.write_str("there is no commit to answer"),
             Self::TerminalNotNewest => {
                 f.write_str("terminal lookup does not name the newest CommitId")
             }
             Self::SnapshotScopeMissing => {
                 f.write_str("authoring-snapshot targets a scope missing from the current state")
             }
-            Self::NoCommittedEpoch => {
-                f.write_str("authoring state has no committed epoch to append")
+            Self::NoCommittedEdit => {
+                f.write_str("authoring state has no committed edit to append")
             }
             Self::InstanceScopeNotReconstructible => {
-                f.write_str("minted instance scopes cannot be reconstructed from authoring")
+                f.write_str("authoring declarations cannot reconstruct instances created at runtime")
             }
             Self::AnnotationPlacementUncarried => {
                 f.write_str("plan annotation placement has no declaration wire carrier")
@@ -327,7 +396,10 @@ impl fmt::Display for FoldRejection {
                 f.write_str("accepted commit produced no authored revision transition")
             }
             Self::RevisionItemsExceedCounter => f.write_str("too many declaration items to revise"),
-            Self::CommitCursorExceedsInt => f.write_str("commit cursor exceeds the Int carrier"),
+            Self::CommitCursorExceedsInt => f.write_str("commit cursor is too large for Int"),
+            Self::CommitFrameTooLarge { ceiling, .. } => {
+                write!(f, "commit frame exceeds the reader's {ceiling:?} ceiling")
+            }
             Self::Encode { what, error } => write!(f, "{what}: {error}"),
             Self::Codec { what, error } => write!(f, "{what} does not encode: {error}"),
             Self::ConfigToWire(error) => write!(f, "{error}"),
@@ -346,7 +418,6 @@ circular_core::closed_table! {
         Presentation => "presentation",
         ExportMount => "export mount",
         Annotation => "annotation",
-        BoundaryBinding => "boundary binding",
         ExportRole => "export role",
         AnnotationReference => "annotation reference",
     }
@@ -356,7 +427,7 @@ circular_core::closed_table! {
     #[derive(Ord, PartialOrd)]
     pub enum TargetWrite {
         AuthoredKey => "authored key",
-        EdgeEndpoint => "edge endpoint",
+        EdgeEndpoint => "wire endpoint",
         ScopeDeclaration => "scope declaration",
         ScopeRetirement => "scope retirement",
     }
@@ -368,29 +439,16 @@ circular_core::closed_table! {
         OpenScope => "cannot open scope",
         PlaceBoundary => "cannot place boundary",
         CloseScope => "cannot close scope",
-        PlaceEdge => "cannot place edge",
+        PlaceEdge => "cannot place wire",
         Finish => "failed to build plan",
     }
 }
 
 circular_core::closed_table! {
-    pub enum BracketField {
-        CommitId => "CommitId",
-        IssuedEpoch => "issued EpochId",
-        EnvironmentBaseline => "authoring environment baseline",
-        RevisionBaseline => "authoring revision baseline",
-    }
-}
-
-circular_core::closed_table! {
     pub enum Encoded {
-        ProjectCreation => "project creation object",
-        ProjectCreationEntry => "project creation entry object",
-        JournalEpoch => "authoring journal epoch object",
+        JournalEdit => "authoring journal edit object",
         ActorGenerationFact => "authored actor generation fact",
-        BeginEpoch => "accepted BeginEpoch object",
-        CommitEpoch => "accepted CommitEpoch object",
-        RpcEpoch => "accepted RPC epoch object",
+        Edit => "accepted edit object",
         CommitFrame => "authoring commit frame object",
         Commit => "persisted authoring commit object",
         RevisionTransition => "revision transition object",
@@ -408,8 +466,6 @@ circular_core::closed_table! {
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum PortAt {
-    BoundaryInner,
-    BoundaryOuter { scope: Name },
     ExportRole { export: String },
     Edge,
 }
@@ -438,6 +494,7 @@ pub enum ConfigFault {
     Filter(circular_actors::FilterConfigError),
     Parse(circular_actors::parse_config::ParseConfigError),
     Flatten(String),
+    Encode(String),
     Bang(circular_actors::EmptyConfigFactoryError),
 }
 
@@ -446,7 +503,9 @@ impl fmt::Display for ConfigFault {
         match self {
             Self::Value(error) => write!(f, "{error}"),
             Self::Ports(error) => write!(f, "{error}"),
-            Self::PreprocessFold(detail) | Self::Flatten(detail) => f.write_str(detail),
+            Self::PreprocessFold(detail) | Self::Flatten(detail) | Self::Encode(detail) => {
+                f.write_str(detail)
+            }
             Self::Map(error) => write!(f, "{error}"),
             Self::Filter(error) => write!(f, "{error}"),
             Self::Parse(error) => write!(f, "{error}"),
@@ -461,24 +520,33 @@ pub enum BoundaryFault {
         scope: Vec<ScopeSegment>,
         inlets: usize,
     },
-    AuthoredDisagrees { scope: Vec<ScopeSegment> },
+    DuplicatePrimaryOutput {
+        scope: Vec<ScopeSegment>,
+        first: String,
+        second: String,
+    },
     PortIds {
         scope: Vec<ScopeSegment>,
         error: BoundaryPortIdError,
     },
     LeafUnresolved,
     StaleGeneration,
+    RequestExport(crate::actor_registry::RequestExportInvalidity),
 }
 
 impl BoundaryFault {
     #[must_use]
     pub const fn rejection(&self) -> BoundaryActivationRejection {
         match self {
-            Self::ReplicatorInletCount { .. }
-            | Self::AuthoredDisagrees { .. }
-            | Self::PortIds { .. } => BoundaryActivationRejection::BoundaryDisagreesWithDerivation,
+            Self::ReplicatorInletCount { .. } | Self::PortIds { .. } => {
+                BoundaryActivationRejection::BoundaryDisagreesWithDerivation
+            }
+            Self::DuplicatePrimaryOutput { .. } => {
+                BoundaryActivationRejection::DuplicatePrimaryOutput
+            }
             Self::LeafUnresolved => BoundaryActivationRejection::BoundaryLeafUnresolved,
             Self::StaleGeneration => BoundaryActivationRejection::StaleBoundaryGeneration,
+            Self::RequestExport(reason) => reason.rejection(),
         }
     }
 }
@@ -488,22 +556,27 @@ impl fmt::Display for BoundaryFault {
         match self {
             Self::ReplicatorInletCount { scope, inlets } => write!(
                 f,
-                "replicator template {} derives {inlets} boundary inlets from its input actors; a replicator template requires one boundary inlet",
+                "the input actors in replicator template {} define {inlets} boundary inlets. The template requires exactly one",
                 spelled_scope(scope)
             ),
-            Self::AuthoredDisagrees { scope } => write!(
+            Self::DuplicatePrimaryOutput {
+                scope,
+                first,
+                second,
+            } => write!(
                 f,
-                "authored boundary of {} differs from the boundary derived from its input and output actors",
+                "outputs {first:?} and {second:?} of {} are both marked primary. A scope can have only one primary output",
                 spelled_scope(scope)
             ),
             Self::PortIds { scope, error } => write!(
                 f,
-                "boundary port ids of {} cannot be derived from its input and output actors: {error}",
+                "cannot derive the boundary port IDs of {} from its input and output actors: {error}",
                 spelled_scope(scope)
             ),
             Self::LeafUnresolved | Self::StaleGeneration => {
                 f.write_str("boundary activation rejected")
             }
+            Self::RequestExport(reason) => f.write_str(reason.rejection().as_str()),
         }
     }
 }
@@ -594,7 +667,7 @@ impl fmt::Display for MoveToScopeFault {
             Self::EmptyMoveSet => f.write_str("MoveToScope.actors is empty"),
             Self::SourceMissing { source } => write!(
                 f,
-                "MoveToScope source `{source}` is missing from the candidate's current cut"
+                "MoveToScope source `{source}` does not exist in the current edit candidate"
             ),
             Self::TargetUndeclared { target } => write!(
                 f,
@@ -618,7 +691,7 @@ impl fmt::Display for MoveToScopeFault {
             ),
             Self::ContainerMoveUnsupported { local } => write!(
                 f,
-                "MoveToScope source `{local}`: container moves are unsupported in the first stage because nested move semantics are unresolved"
+                "MoveToScope cannot move container `{local}` because nested moves are undefined"
             ),
             Self::SourcesSpanScopes => {
                 f.write_str("MoveToScope actors span different source scopes")
@@ -696,7 +769,9 @@ pub enum TemplateFault {
         name: String,
     },
     ScopeDepthLimit,
-    ChildrenAlsoDeclared,
+    ChildrenAlsoDeclared {
+        row: super::delta_rows::RowKey,
+    },
     ParentAddressesChildren,
     Command(CompactedDeclarationRejection),
     BoundaryPort(BoundaryPortIdError),
@@ -724,10 +799,11 @@ impl fmt::Display for TemplateFault {
             Self::ReplicatorConfig(error) => write!(f, "invalid replicator config: {error}"),
             Self::NotAName => f.write_str("template must be a name"),
             Self::Unresolved { name } => write!(f, "unresolved template `{name}`"),
-            Self::ScopeDepthLimit => f.write_str("template scope depth limit"),
-            Self::ChildrenAlsoDeclared => {
-                f.write_str("runtime template children cannot also be declared by their parent")
-            }
+            Self::ScopeDepthLimit => f.write_str("template scope exceeds the depth limit"),
+            Self::ChildrenAlsoDeclared { row } => write!(
+                f,
+                "runtime template children cannot also be declared by their parent: {row}"
+            ),
             Self::ParentAddressesChildren => {
                 f.write_str("parent declarations cannot address runtime template children")
             }
@@ -745,7 +821,7 @@ impl fmt::Display for TemplateFault {
             Self::TopicNotText => f.write_str("template topic must be text"),
             Self::TopicDuplicateOrEmpty => f.write_str("duplicate or empty template topic"),
             Self::BoundaryWithoutTopic => f.write_str("template boundary has no topic label"),
-            Self::BoundaryTopicDuplicate => f.write_str("duplicate template boundary topic"),
+            Self::BoundaryTopicDuplicate => f.write_str("template boundary repeats a topic"),
             Self::TopicsDisagree { side } => {
                 write!(f, "template {side} topics disagree with its boundary")
             }
@@ -781,11 +857,6 @@ pub enum PersistedFault {
     NotNonNegativeInt {
         field: &'static str,
     },
-    ProjectCreationNotObject,
-    ProjectCreationEnvironment(PayloadRejection),
-    ProjectNot32Bytes,
-    ProjectNotBytes,
-    RepeatsProjectCreation,
     ReplayCursorExhausted,
     ReplayCursorMismatch {
         found: u64,
@@ -833,7 +904,7 @@ impl fmt::Display for PersistedFault {
         match self {
             Self::EntryNotObject => f.write_str("authoring journal entry is not an object"),
             Self::FieldAbsent { field } => {
-                write!(f, "persisted authoring field {field:?} is absent")
+                write!(f, "stored authoring data is missing field {field:?}")
             }
             Self::FieldNotBytes { field } => {
                 write!(f, "persisted authoring field {field:?} is not Bytes")
@@ -842,21 +913,12 @@ impl fmt::Display for PersistedFault {
             Self::NotNonNegativeInt { field } => {
                 write!(f, "persisted {field} is not a non-negative Int")
             }
-            Self::ProjectCreationNotObject => f.write_str("project creation is not an object"),
-            Self::ProjectCreationEnvironment(error) => {
-                write!(f, "project creation environment: {error}")
-            }
-            Self::ProjectNot32Bytes => f.write_str("project creation project is not 32 bytes"),
-            Self::ProjectNotBytes => f.write_str("project creation project is not Bytes"),
-            Self::RepeatsProjectCreation => {
-                f.write_str("authoring journal repeats its project creation")
-            }
             Self::ReplayCursorExhausted => {
                 f.write_str("authoring cursor exhausted while replaying journal")
             }
             Self::ReplayCursorMismatch { found, expected } => write!(
                 f,
-                "authoring journal epoch cursor is {found}, expected {expected}"
+                "authoring journal entry cursor is {found}, expected {expected}"
             ),
             Self::RepeatsCommitId => f.write_str("authoring journal repeats a CommitId"),
             Self::CommandNotObject => {
@@ -882,7 +944,7 @@ impl fmt::Display for PersistedFault {
             }
             Self::CommitWithoutRevision { scope } => write!(
                 f,
-                "persisted authoring commits carry no revision for {}, which stands",
+                "stored authoring commits contain no revision for {}, although it exists",
                 spelled_scope(scope)
             ),
             Self::CommitTarget(error) => write!(f, "persisted authoring commit target: {error}"),
@@ -897,12 +959,12 @@ impl fmt::Display for PersistedFault {
                 write!(f, "persisted {field} revision is not 32-byte Bytes")
             }
             Self::RevisionUnknownArm { field } => {
-                write!(f, "persisted {field} revision has an unknown arm")
+                write!(f, "stored revision field {field} has an unknown variant")
             }
             Self::RevisionNotSum { field } => {
                 write!(
                     f,
-                    "persisted {field} revision is not a current-revision sum"
+                    "stored revision field {field} does not match the current-revision format"
                 )
             }
             Self::TransitionNotObject => {
@@ -922,8 +984,6 @@ impl fmt::Display for PersistedFault {
 pub enum JournalVocabulary {
     EntryVersion,
     EntryField(String),
-    ProjectCreationField(String),
-    NoProjectCreation,
     CommandKind(String),
     TerminalField(String),
     CommitField(String),
@@ -934,12 +994,6 @@ impl fmt::Display for JournalVocabulary {
         match self {
             Self::EntryVersion => f.write_str("unsupported authoring journal entry version"),
             Self::EntryField(field) => write!(f, "unknown authoring journal entry field {field:?}"),
-            Self::ProjectCreationField(field) => {
-                write!(f, "unknown project creation field {field:?}")
-            }
-            Self::NoProjectCreation => {
-                f.write_str("authoring journal does not begin with a project creation record")
-            }
             Self::CommandKind(kind) => write!(f, "unknown persisted accepted command {kind:?}"),
             Self::TerminalField(field) => write!(f, "unknown committed terminal field {field:?}"),
             Self::CommitField(field) => {

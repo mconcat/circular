@@ -4,80 +4,363 @@ use std::borrow::Cow;
 use cel::common::types::{self, CelBool, CelBytes, CelDouble, CelInt, CelString, CelUInt};
 use cel::common::value::Val;
 use cel::{Env, ExecutionError};
+use circular_core::{BaseShape, Shape};
 
-pub const PROFILE_SURFACE: [(&str, &[usize]); 9] = [
-    ("size", &[1]),
-    ("startsWith", &[2]),
-    ("endsWith", &[2]),
-    ("contains", &[2]),
-    ("int", &[1]),
-    ("double", &[1]),
-    ("string", &[1]),
-    ("bytes", &[1]),
-    ("uint", &[1]),
+type Function = fn(Vec<Cow<'_, dyn Val>>) -> Result<Cow<'_, dyn Val>, ExecutionError>;
+type Overload = (
+    &'static str,
+    &'static str,
+    bool,
+    &'static [types::Type],
+    Function,
+    BaseShape,
+);
+
+const OVERLOADS: &[Overload] = &[
+    (
+        "size",
+        "size_string",
+        false,
+        &[types::STRING_TYPE],
+        size_string,
+        BaseShape::Int,
+    ),
+    (
+        "size",
+        "string_size",
+        true,
+        &[types::STRING_TYPE],
+        size_string,
+        BaseShape::Int,
+    ),
+    (
+        "size",
+        "size_list",
+        false,
+        &[types::LIST_TYPE],
+        size_sizer,
+        BaseShape::Int,
+    ),
+    (
+        "size",
+        "list_size",
+        true,
+        &[types::LIST_TYPE],
+        size_sizer,
+        BaseShape::Int,
+    ),
+    (
+        "size",
+        "size_map",
+        false,
+        &[types::MAP_TYPE],
+        size_sizer,
+        BaseShape::Int,
+    ),
+    (
+        "size",
+        "map_size",
+        true,
+        &[types::MAP_TYPE],
+        size_sizer,
+        BaseShape::Int,
+    ),
+    (
+        "size",
+        "size_bytes",
+        false,
+        &[types::BYTES_TYPE],
+        size_sizer,
+        BaseShape::Int,
+    ),
+    (
+        "size",
+        "bytes_size",
+        true,
+        &[types::BYTES_TYPE],
+        size_sizer,
+        BaseShape::Int,
+    ),
+    (
+        "startsWith",
+        "string_starts_with",
+        true,
+        &[types::STRING_TYPE, types::STRING_TYPE],
+        string_starts_with,
+        BaseShape::Bool,
+    ),
+    (
+        "endsWith",
+        "string_ends_with",
+        true,
+        &[types::STRING_TYPE, types::STRING_TYPE],
+        string_ends_with,
+        BaseShape::Bool,
+    ),
+    (
+        "contains",
+        "string_contains",
+        true,
+        &[types::STRING_TYPE, types::STRING_TYPE],
+        string_contains,
+        BaseShape::Bool,
+    ),
+    (
+        "int",
+        "int_int",
+        false,
+        &[types::INT_TYPE],
+        to_int,
+        BaseShape::Int,
+    ),
+    (
+        "int",
+        "int_double",
+        false,
+        &[types::DOUBLE_TYPE],
+        to_int,
+        BaseShape::Int,
+    ),
+    (
+        "int",
+        "int_uint",
+        false,
+        &[types::UINT_TYPE],
+        to_int,
+        BaseShape::Int,
+    ),
+    (
+        "int",
+        "int_string",
+        false,
+        &[types::STRING_TYPE],
+        to_int,
+        BaseShape::Int,
+    ),
+    (
+        "double",
+        "double_double",
+        false,
+        &[types::DOUBLE_TYPE],
+        to_double,
+        BaseShape::Float,
+    ),
+    (
+        "double",
+        "double_int",
+        false,
+        &[types::INT_TYPE],
+        to_double,
+        BaseShape::Float,
+    ),
+    (
+        "double",
+        "double_uint",
+        false,
+        &[types::UINT_TYPE],
+        to_double,
+        BaseShape::Float,
+    ),
+    (
+        "double",
+        "double_string",
+        false,
+        &[types::STRING_TYPE],
+        to_double,
+        BaseShape::Float,
+    ),
+    (
+        "string",
+        "string_string",
+        false,
+        &[types::STRING_TYPE],
+        to_string,
+        BaseShape::String,
+    ),
+    (
+        "string",
+        "string_int",
+        false,
+        &[types::INT_TYPE],
+        to_string,
+        BaseShape::String,
+    ),
+    (
+        "string",
+        "string_uint",
+        false,
+        &[types::UINT_TYPE],
+        to_string,
+        BaseShape::String,
+    ),
+    (
+        "string",
+        "string_double",
+        false,
+        &[types::DOUBLE_TYPE],
+        to_string,
+        BaseShape::String,
+    ),
+    (
+        "string",
+        "string_bytes",
+        false,
+        &[types::BYTES_TYPE],
+        string_of_bytes,
+        BaseShape::String,
+    ),
+    (
+        "bytes",
+        "bytes_string",
+        false,
+        &[types::STRING_TYPE],
+        to_bytes,
+        BaseShape::Bytes,
+    ),
+    (
+        "uint",
+        "uint_uint",
+        false,
+        &[types::UINT_TYPE],
+        to_uint,
+        BaseShape::UInt,
+    ),
+    (
+        "uint",
+        "uint_int",
+        false,
+        &[types::INT_TYPE],
+        to_uint,
+        BaseShape::UInt,
+    ),
+    (
+        "uint",
+        "uint_double",
+        false,
+        &[types::DOUBLE_TYPE],
+        to_uint,
+        BaseShape::UInt,
+    ),
+    (
+        "uint",
+        "uint_string",
+        false,
+        &[types::STRING_TYPE],
+        to_uint,
+        BaseShape::UInt,
+    ),
 ];
+
+pub static PROFILE_SURFACE: std::sync::LazyLock<std::collections::BTreeMap<String, Box<[usize]>>> =
+    std::sync::LazyLock::new(|| {
+        let mut surface = std::collections::BTreeMap::<String, Vec<usize>>::new();
+        for (name, _, _, arguments, _, _) in OVERLOADS {
+            let arities = surface.entry((*name).to_owned()).or_default();
+            if !arities.contains(&arguments.len()) {
+                arities.push(arguments.len());
+            }
+        }
+        surface
+            .into_iter()
+            .map(|(name, arities)| (name, arities.into_boxed_slice()))
+            .collect()
+    });
+
+pub(crate) fn has_overload(name: &str, member: bool, arguments: &[Shape<String>]) -> bool {
+    OVERLOADS.iter().any(|row| {
+        row.0 == name
+            && row.2 == member
+            && row.3.len() == arguments.len()
+            && row.3.iter().zip(arguments).all(|(declared, argument)| {
+                argument_kind(argument).is_none_or(|kind| declared.kind() == kind)
+            })
+    })
+}
+
+fn argument_kind(shape: &Shape<String>) -> Option<types::Kind> {
+    match shape {
+        Shape::Any | Shape::Var(_) => None,
+        Shape::Array(_) => Some(types::Kind::List),
+        Shape::Object { .. } => Some(types::Kind::Map),
+        Shape::Base(base) => Some(match base {
+            BaseShape::Null => types::Kind::NullType,
+            BaseShape::Bool => types::Kind::Boolean,
+            BaseShape::Int => types::Kind::Int,
+            BaseShape::UInt => types::Kind::UInt,
+            BaseShape::Float => types::Kind::Double,
+            BaseShape::String => types::Kind::String,
+            BaseShape::Bytes => types::Kind::Bytes,
+        }),
+    }
+}
+
+pub(crate) fn write_forms(formatter: &mut std::fmt::Formatter<'_>, name: &str) -> std::fmt::Result {
+    let kinds = |arguments: &[types::Type]| {
+        arguments
+            .iter()
+            .map(types::Type::name)
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    for (index, row) in OVERLOADS.iter().filter(|row| row.0 == name).enumerate() {
+        if index > 0 {
+            formatter.write_str(", ")?;
+        }
+        match row.3.split_first() {
+            Some((receiver, arguments)) if row.2 => write!(
+                formatter,
+                "`{}.{name}({})`",
+                receiver.name(),
+                kinds(arguments)
+            )?,
+            _ => write!(formatter, "`{name}({})`", kinds(row.3))?,
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn profile_function_names() -> impl Iterator<Item = &'static str> {
+    OVERLOADS.iter().enumerate().filter_map(|(index, row)| {
+        (!OVERLOADS[..index].iter().any(|earlier| earlier.0 == row.0)).then_some(row.0)
+    })
+}
+
+pub(crate) fn profile_call_shape(name: &str, arity: usize) -> Option<BaseShape> {
+    OVERLOADS
+        .iter()
+        .find(|row| row.0 == name && row.3.len() == arity)
+        .map(|row| row.5)
+}
 
 #[must_use]
 pub fn profile_env() -> Env {
     let mut env = Env::default();
-    register_size(&mut env);
-    register_string_predicates(&mut env);
-    register_conversions(&mut env);
+    for &(name, id, member, arguments, op, _) in OVERLOADS {
+        let result = if member {
+            let (receiver, arguments) = arguments.split_first().expect("a member has a receiver");
+            env.add_member_overload(
+                name,
+                id,
+                receiver.to_owned(),
+                arguments.iter().map(types::Type::to_owned).collect(),
+                op,
+            )
+        } else {
+            env.add_overload(
+                name,
+                id,
+                arguments.iter().map(types::Type::to_owned).collect(),
+                op,
+            )
+        };
+        result.expect("profile overload id is unique in this environment");
+    }
     crate::comparison::register(&mut env);
     env
 }
 
 pub(crate) static PROFILE_ENV: std::sync::LazyLock<std::sync::Arc<Env>> =
     std::sync::LazyLock::new(|| std::sync::Arc::new(profile_env()));
-
-pub(crate) static SURFACE_NAMES: std::sync::LazyLock<
-    std::collections::BTreeMap<String, Box<[usize]>>,
-> = std::sync::LazyLock::new(|| {
-    PROFILE_SURFACE
-        .iter()
-        .map(|(name, arities)| ((*name).to_owned(), Box::from(*arities)))
-        .collect()
-});
-
-fn register_size(env: &mut Env) {
-    env.add_overload("size", "size_string", vec![types::STRING_TYPE], size_string)
-        .expect("size_string overload id is unique in this environment");
-    env.add_member_overload(
-        "size",
-        "string_size",
-        types::STRING_TYPE,
-        Vec::new(),
-        size_string,
-    )
-    .expect("string_size overload id is unique in this environment");
-
-    env.add_overload("size", "size_list", vec![types::LIST_TYPE], size_sizer)
-        .expect("size_list overload id is unique in this environment");
-    env.add_member_overload(
-        "size",
-        "list_size",
-        types::LIST_TYPE,
-        Vec::new(),
-        size_sizer,
-    )
-    .expect("list_size overload id is unique in this environment");
-
-    env.add_overload("size", "size_map", vec![types::MAP_TYPE], size_sizer)
-        .expect("size_map overload id is unique in this environment");
-    env.add_member_overload("size", "map_size", types::MAP_TYPE, Vec::new(), size_sizer)
-        .expect("map_size overload id is unique in this environment");
-
-    env.add_overload("size", "size_bytes", vec![types::BYTES_TYPE], size_sizer)
-        .expect("size_bytes overload id is unique in this environment");
-    env.add_member_overload(
-        "size",
-        "bytes_size",
-        types::BYTES_TYPE,
-        Vec::new(),
-        size_sizer,
-    )
-    .expect("bytes_size overload id is unique in this environment");
-}
 
 fn size_sizer(args: Vec<Cow<'_, dyn Val>>) -> Result<Cow<'_, dyn Val>, ExecutionError> {
     let target = args.first().ok_or_else(|| ExecutionError::UnexpectedType {
@@ -93,23 +376,6 @@ fn size_sizer(args: Vec<Cow<'_, dyn Val>>) -> Result<Cow<'_, dyn Val>, Execution
     let result: Box<dyn Val> = Box::new(sizer.size());
     Ok(Cow::Owned(result))
 }
-
-fn register_string_predicates(env: &mut Env) {
-    for (name, id, op) in [
-        (
-            "startsWith",
-            "string_starts_with",
-            string_starts_with as StringPredicate,
-        ),
-        ("endsWith", "string_ends_with", string_ends_with),
-        ("contains", "string_contains", string_contains),
-    ] {
-        env.add_member_overload(name, id, types::STRING_TYPE, vec![types::STRING_TYPE], op)
-            .expect("predicate overload id is unique in this environment");
-    }
-}
-
-type StringPredicate = fn(Vec<Cow<'_, dyn Val>>) -> Result<Cow<'_, dyn Val>, ExecutionError>;
 
 fn two_strings<'a>(args: &'a [Cow<'a, dyn Val>]) -> Result<(&'a str, &'a str), ExecutionError> {
     let text = |index: usize| -> Result<&'a str, ExecutionError> {
@@ -144,32 +410,6 @@ fn string_ends_with(args: Vec<Cow<'_, dyn Val>>) -> Result<Cow<'_, dyn Val>, Exe
 fn string_contains(args: Vec<Cow<'_, dyn Val>>) -> Result<Cow<'_, dyn Val>, ExecutionError> {
     let (subject, needle) = two_strings(&args)?;
     Ok(boolean(subject.contains(needle)))
-}
-
-fn register_conversions(env: &mut Env) {
-    let arms: [(&str, &str, types::Type, StringPredicate); 17] = [
-        ("int", "int_int", types::INT_TYPE, to_int),
-        ("int", "int_double", types::DOUBLE_TYPE, to_int),
-        ("int", "int_uint", types::UINT_TYPE, to_int),
-        ("int", "int_string", types::STRING_TYPE, to_int),
-        ("uint", "uint_uint", types::UINT_TYPE, to_uint),
-        ("uint", "uint_int", types::INT_TYPE, to_uint),
-        ("uint", "uint_string", types::STRING_TYPE, to_uint),
-        ("double", "double_double", types::DOUBLE_TYPE, to_double),
-        ("double", "double_int", types::INT_TYPE, to_double),
-        ("double", "double_uint", types::UINT_TYPE, to_double),
-        ("double", "double_string", types::STRING_TYPE, to_double),
-        ("string", "string_string", types::STRING_TYPE, to_string),
-        ("string", "string_int", types::INT_TYPE, to_string),
-        ("string", "string_uint", types::UINT_TYPE, to_string),
-        ("string", "string_double", types::DOUBLE_TYPE, to_string),
-        ("string", "string_bytes", types::BYTES_TYPE, string_of_bytes),
-        ("bytes", "bytes_string", types::STRING_TYPE, to_bytes),
-    ];
-    for (name, id, argument, op) in arms {
-        env.add_overload(name, id, vec![argument], op)
-            .expect("conversion overload id is unique in this environment");
-    }
 }
 
 fn to_int(args: Vec<Cow<'_, dyn Val>>) -> Result<Cow<'_, dyn Val>, ExecutionError> {
@@ -220,7 +460,7 @@ where
 fn to_uint(args: Vec<Cow<'_, dyn Val>>) -> Result<Cow<'_, dyn Val>, ExecutionError> {
     let subject = args.first().ok_or_else(|| ExecutionError::UnexpectedType {
         got: "none".to_owned(),
-        want: "int · uint".to_owned(),
+        want: "int · uint · double".to_owned(),
     })?;
     let value = if let Some(inner) = subject.downcast_ref::<CelUInt>() {
         *inner.inner()
@@ -229,12 +469,21 @@ fn to_uint(args: Vec<Cow<'_, dyn Val>>) -> Result<Cow<'_, dyn Val>, ExecutionErr
             got: "negative int".to_owned(),
             want: "uint".to_owned(),
         })?
+    } else if let Some(inner) = subject.downcast_ref::<CelDouble>() {
+        let raw = *inner.inner();
+        if !raw.is_finite() || raw < 0.0 || raw >= 2f64.powi(64) {
+            return Err(ExecutionError::UnexpectedType {
+                got: "double outside the uint range".to_owned(),
+                want: "uint".to_owned(),
+            });
+        }
+        raw.trunc() as u64
     } else if let Some(inner) = subject.downcast_ref::<CelString>() {
         parse_text("uint", inner.inner())?
     } else {
         return Err(ExecutionError::UnexpectedType {
             got: subject.get_type().name().to_owned(),
-            want: "int · uint · string".to_owned(),
+            want: "int · uint · double · string".to_owned(),
         });
     };
     let result: Box<dyn Val> = Box::new(CelUInt::from(value));

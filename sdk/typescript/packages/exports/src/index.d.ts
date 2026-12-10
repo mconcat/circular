@@ -1,5 +1,6 @@
 /**
- * Fixed-role export surface builders for the installed Circular authoring host; no standalone mount export.
+ * Fixed-role export surface builders for the installed Circular authoring host. The package has no
+ * standalone mount function.
  *
  * @packageDocumentation
  */
@@ -50,12 +51,12 @@ export interface CellPlacement {
   readonly height: number;
 }
 
-/** Common immutable surface implemented by every authored surface mark. */
+/** The immutable interface shared by all authored surface marks. */
 export interface SurfaceMark<Kind extends string = string> extends StaticViewSelection {
-  /** Stable allowlisted mark discriminator consumed by the structural host. */
+  /** Identifies the mark kind for the structural host. Only allowlisted kinds are valid. */
   readonly mark: Kind;
 
-  /** Returns a copy placed at one grid cell rectangle. */
+  /** Returns a copy positioned in the specified rectangular region of the grid. */
   cell(col: number, row: number, width: number, height: number): this;
 }
 
@@ -65,7 +66,7 @@ export type SurfaceParameterDeclaration =
   | Readonly<{ type: "string"; default?: string }>
   | Readonly<{ type: "boolean"; default?: boolean }>;
 
-/** A name-indexed, value-closed parameter schema inferred from a definition literal. */
+/** A parameter schema inferred from a definition literal. Each name maps to one of the allowed parameter declarations. */
 export type SurfaceParameterSchema = Readonly<Record<string, SurfaceParameterDeclaration>>;
 
 /** Resolves one parameter declaration to the value accepted by a surface instance. */
@@ -86,7 +87,7 @@ export type SurfaceParameterReferences<Schema extends SurfaceParameterSchema> = 
   [Name in keyof Schema]: StaticReference<SurfaceParameterValue<Schema[Name]>>;
 }>;
 
-/** The complete and closed export-role vocabulary. */
+/** The full set of allowed export roles. */
 export type ExportRole = "request" | "progress" | "result" | "error";
 
 /** The three export roles that observe data and cannot accept injection. */
@@ -119,7 +120,7 @@ export type ObservedRoleReference<
   Value extends CircularValue = CircularValue,
 > = ExportRoleReference<Role, Value>;
 
-/** A closed partial record selecting which fixed roles an export definition uses. */
+/** Selects the fixed roles an export definition uses. Any subset of those roles is allowed. */
 export interface ExportRoleSelection {
   /** Declares the externally writable ingress-boundary role. */
   readonly request?: ExportRoleDeclaration;
@@ -155,14 +156,14 @@ export type ExportRoleReferences<Selection extends ExportRoleSelection> = Readon
   [Role in SelectedRoleName<Selection>]: ExportRoleReference<Role, ExportRoleValue<Selection, Role>>;
 }>;
 
-/** Direction-safe endpoint bindings required by one selected fixed-role record. */
+/** The endpoints required for the selected fixed roles, with each role bound in its declared direction. */
 export type ExportRoleBindings<Selection extends ExportRoleSelection> = Readonly<{
   [Role in SelectedRoleName<Selection>]: Role extends "request"
     ? WritableBoundaryEndpoint<ExportRoleValue<Selection, Role>>
     : ObservedEndpoint<ExportRoleValue<Selection, Role>>;
 }>;
 
-/** Common immutable surface implemented by every export-specific mark. */
+/** The immutable interface shared by all export-specific marks. */
 export interface ExportMark<Kind extends string = string> extends SurfaceMark<Kind> {}
 
 /** A titled top-level tab surface. */
@@ -303,15 +304,16 @@ export interface ExportDefinitionSpec<
   Selection extends ExportRoleSelection,
   Parameters extends SurfaceParameterSchema,
 > {
-  /** Closed partial selection of the four fixed roles; direction is intrinsic to each key. */
+  /** Selects from the four fixed roles. Each role key determines its direction, and unused roles may be omitted. */
   readonly roles?: ClosedRoleSelection<Selection>;
   /** Optional closed schema for literal surface parameters. */
   readonly params?: Parameters;
   /** Optional opaque operation declaration owned by the pinned authoring environment. */
   readonly operations?: OperationDeclaration;
   /**
-   * An allowlisted surface list or a structural callback over symbolic role and parameter references.
-   * It is not a dataflow function and receives no runtime value or capability.
+   * A list of allowlisted surfaces, or a structural callback that receives symbolic role and
+   * parameter references. The callback runs without runtime values or capabilities and cannot serve
+   * as a dataflow function.
    */
   readonly surfaces:
     | ExportSurfaceList
@@ -321,7 +323,7 @@ export interface ExportDefinitionSpec<
     ) => ExportSurfaceList);
 }
 
-/** A configured occurrence of one static export definition. */
+/** An instance of a static export definition with its configuration. */
 export interface ExportInstance<
   Selection extends ExportRoleSelection = ExportRoleSelection,
   Parameters extends SurfaceParameterSchema = SurfaceParameterSchema,
@@ -330,7 +332,7 @@ export interface ExportInstance<
   readonly [exportInstanceBrand]: true;
   /** Definition that owns this instance's fixed roles and parameter schema. */
   readonly definition: ExportDefinition<Selection, Parameters>;
-  /** Literal configuration captured for this occurrence. */
+  /** The literal configuration captured for this instance. */
   readonly config: SurfaceConfiguration<Parameters>;
 }
 
@@ -339,7 +341,7 @@ export interface ExportDefinition<
   Selection extends ExportRoleSelection = ExportRoleSelection,
   Parameters extends SurfaceParameterSchema = SurfaceParameterSchema,
 > {
-  /** Creates an immutable occurrence after closed-schema validation. */
+  /** Validates the configuration against the closed schema and creates an immutable instance. */
   (config?: SurfaceConfiguration<Parameters>): ExportInstance<Selection, Parameters>;
   /** Prevents construction outside the structural authoring host. */
   readonly [exportDefinitionBrand]: true;
@@ -352,8 +354,7 @@ export interface ExportDefinition<
 }
 
 /**
- * Raised before command emission while the existing export-mount payload cannot
- * losslessly carry the authored static surface tree.
+ * Validates the export specification and returns a frozen definition that `surface` can attach to a named export.
  */
 export declare function defineExport<
   const Selection extends ExportRoleSelection,
@@ -369,8 +370,8 @@ export interface ExportMountHandle {
 }
 
 /**
- * Attaches a surface to a name whose roles are bound through handle.mount in the installed authoring host.
- * This does not create role bindings or provide a standalone mount function.
+ * Attaches a surface to a named export in the installed authoring host. Bind its roles separately
+ * with handle.mount. There is no standalone mount function.
  */
 export declare function surface<Selection extends ExportRoleSelection, Parameters extends SurfaceParameterSchema>(
   name: string,

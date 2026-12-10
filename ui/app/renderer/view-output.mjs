@@ -1,32 +1,42 @@
 import { reason } from './reasons.mjs';
 import { escape, words, kicker, empty, formatTime, PROSE } from './view-registry.mjs';
-import { viewRecords, isReceived, latestRow } from './arrivals.mjs';
-import { rowText } from './value-text.mjs';
+import { viewRecords, isReceived, latestRow, latestReceived, resultValue } from './arrivals.mjs';
+import { rowText, receivedText } from './value-text.mjs';
+import { valueFaceReading } from './view-value.mjs';
+import valueFace from '../float/faces/value.mjs';
 
-export const valueMarkup = ({ text, code }) => `<p class="record-value" style="${PROSE}"${code ? ` data-reason="${escape(code)}"` : ''}>${words(text)}</p>`;
+export const valueMarkup = ({ text, whole = text, code }) => `<p class="record-value" style="${PROSE}"${code ? ` data-reason="${escape(code)}"` : ''}>${words(whole)}</p>`;
 
-export function contentRoles(node, row, side) {
+export function contentRoles(node, row, side, value = resultValue(row.body, row.result)) {
+  if (row.body_unreadable || value.failure) return {};
   const fields = node.viewConfig?.fields;
   return Object.fromEntries(['title', 'status'].filter(role => fields?.[role] !== undefined)
-    .map(role => [role, rowText(node, row, side, { value: fields[role] })]));
+    .map(role => [role, receivedText(node, row, value, side, { value: fields[role] })]));
 }
 
 export function contentFacts({ code, content, roles, outlet, ms }) {
   if (code) return { lead: { reason: code }, value: null };
   const time = formatTime(ms), title = [outlet, time?.text].filter(Boolean).join(' · ');
   const role = roles?.status ?? roles?.title;
-  const value = { words: content.text, code: content.code, title };
+  const value = { words: content.text, whole: content.whole, code: content.code, title };
   return role ? { lead: { reading: role.text, code: role.code, title }, value } : { lead: value, value: null };
 }
 
 export const recordedRoles = roles => Object.entries(roles ?? {}).map(([role, reading]) =>
   `<div data-content-role="${role}"${role === 'title' ? ' style="font-weight:600"' : ''}>${valueMarkup(reading)}</div>`).join('');
 
+export const outputRows = node => viewRecords(node);
+export const outputRow = rows => latestRow(rows.filter(isReceived));
 export function outputInput(node) {
-  const latest = latestRow(viewRecords(node).filter(isReceived));
+  const latest = outputRow(outputRows(node));
   if (!latest) return {outputContent: undefined, outputRoles: undefined, outputReason: 'ARRIVAL_UNOBSERVED'};
   return {outputContent: rowText(node, latest, 'arrivals'), outputRoles: contentRoles(node, latest, 'arrivals'),
     outputReason: null};
+}
+export function outputFaceData(node) {
+  const reading = latestReceived(node);
+  return valueFaceReading(node, { ...reading, side: 'in', roles: ['title', 'status'],
+    heads: reading.row ? contentRoles(node, reading.row, 'arrivals') : {} });
 }
 
 export function updateOutputView(card, node) {
@@ -52,6 +62,7 @@ export function updateOutputView(card, node) {
 
 export default {
   kind: 'output',
+  latestReceived: true,
   render: n => kicker(n.viewConfig?.heading ?? n.config?.label) +
     (n.outputContent
       ? `<div class="response-content">${recordedRoles(n.outputRoles)}${valueMarkup(n.outputContent)}</div>`
@@ -65,5 +76,6 @@ export default {
   size: { height: 248, min: 174 },
   input: outputInput,
   update: updateOutputView,
-  tick: 'replace',
+  painter: false,
+  floating: { input: null, face: valueFace, data: outputFaceData },
 };

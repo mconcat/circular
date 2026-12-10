@@ -1,6 +1,6 @@
-import { joinConfigIssue } from "./join-config.js";
-import { assembleConfigIssue } from "./assemble-config.js";
+import { authoredPortName } from '../../protocol/src/internal/authored-port-name.js';
 import {
+  publicName,
   createCurrentEdgeHandleFromDescriptor,
   createCurrentActorHandleFromDescriptor,
 } from "./runtime.js";
@@ -10,10 +10,32 @@ const HANDLE_METADATA = new WeakMap();
 const ENDPOINT_METADATA = new WeakMap();
 const REFERENCE_KINDS = new Set(["actor", "edge", "scope", "export", "annotation"]);
 
-function circularError(code, message) {
+export function circularError(code, message) {
   const error = new Error(message);
   error.code = code;
   return error;
+}
+
+/** The actor subject used by both port and member refusals. */
+export function actorSubject(spelling, actor) {
+  const address = actor?.value ?? actor;
+  return typeof address?.local === "string"
+    ? `actor \`${[...(address.scope ?? []).map(segment => segment.name), address.local].join("/")}\` (${publicName(spelling)})`
+    : publicName(spelling);
+}
+
+/** The handle itself owns its members; no separate vocabulary is consulted. */
+export function guardHandle(handle, subject) {
+  return new Proxy(handle, {
+    get(target, name, receiver) {
+      if (typeof name === "symbol" || name in target || name === "then" || name === "toJSON") {
+        return Reflect.get(target, name, receiver);
+      }
+      const names = Object.getOwnPropertyNames(target);
+      throw circularError("authoring.handle.member-unknown", `${subject} has no member \`${name}\`; `
+        + (names.length ? `allowed: ${names.join(", ")}` : "it has no members"));
+    },
+  });
 }
 
 /** Runs a strictly synchronous authored callback inside one nested-safe execution context. */
@@ -30,7 +52,7 @@ export function runWithExecutionContext(context, callback) {
     if (result && typeof result.then === "function") {
       throw circularError(
         "CIRCULAR_ASYNC_AUTHORED_CALLBACK",
-        "The core execution context is synchronous; the host must await outside authored SDK evaluation",
+        "The core execution context is synchronous. The host must await asynchronous work outside authored SDK evaluation.",
       );
     }
     return result;
@@ -48,7 +70,7 @@ export function getExecutionContext() {
   if (!context) {
     throw circularError(
       "CIRCULAR_NO_EXECUTION_CONTEXT",
-      "Circular constructors may only run inside an authoring execution epoch",
+      "Circular constructors may only run while an authoring program is evaluated",
     );
   }
   return context;
@@ -68,28 +90,18 @@ export function emitDeclaration(command) {
   }
 }
 
-/** Allocates one epoch-local symbolic reference from the host-owned namespace. */
+/** Asks the active execution context for the absolute address of one declaration; any other answer is refused. */
 export function allocateReference(kind, declaration) {
   if (!REFERENCE_KINDS.has(kind)) throw new TypeError(`Unknown Circular reference kind: ${String(kind)}`);
   const reference = getExecutionContext().allocateReference(kind, declaration);
-  if (!((typeof reference === "string" && reference.length > 0)
-    || (reference && ["epochLocal", "absolute"].includes(reference.arm) && reference.value))) {
-    throw new TypeError(`context.allocateReference(${kind}) must return a symbolic reference or declaration address`);
+  if (!(reference && reference.arm === "absolute" && reference.value)) {
+    throw new TypeError(`context.allocateReference(${kind}) must return an absolute declaration address`);
   }
   return reference;
 }
 
 /** Resolves one public constructor through the host's pinned provider/spec environment. */
 export function resolveActor(spelling, config) {
-  if (spelling === "assemble") {
-    const issue = assembleConfigIssue(config);
-    if (issue) throw new TypeError(issue);
-  }
-  if (spelling === "join") {
-    const issue = joinConfigIssue(config);
-    if (issue) throw new TypeError(issue);
-  }
-
   const resolved = getExecutionContext().resolveActor(spelling, config);
   if (!resolved || typeof resolved !== "object" || !resolved.declaration || !resolved.ports) {
     throw circularError(
@@ -117,25 +129,16 @@ export function metadataOf(handle) {
   return HANDLE_METADATA.get(handle);
 }
 
-function portFrom(metadata, direction, name) {
+function portFrom(metadata, direction) {
   const ports = metadata.ports;
-  if (name === undefined) {
-    const selected = direction === "source" ? ports.defaultOutput : ports.defaultInput;
-    if (selected === undefined || selected === null) {
-      throw circularError(
-        direction === "source" ? "CIRCULAR_NO_DEFAULT_OUTPUT" : "CIRCULAR_NO_DEFAULT_INPUT",
-        `${metadata.spelling} has no unambiguous default ${direction === "source" ? "output" : "input"}`,
-      );
-    }
-    return selected;
-  }
-  const resolver = direction === "source" ? ports.output : ports.input;
-  const table = direction === "source" ? ports.outputs : ports.inputs;
-  const selected = typeof resolver === "function" ? resolver(name) : table?.find(p => p.id === name)?.id;
+  const selected = direction === "source" ? ports.defaultOutput : ports.defaultInput;
   if (selected === undefined || selected === null) {
+    const side = direction === "source" ? "output" : "input";
+    const names = ports[direction === "source" ? "outputs" : "inputs"].map(authoredPortName);
     throw circularError(
-      "CIRCULAR_PORT_UNKNOWN",
-      `${metadata.spelling} has no ${direction === "source" ? "output" : "input"} port ${String(name)}`,
+      direction === "source" ? "CIRCULAR_NO_DEFAULT_OUTPUT" : "CIRCULAR_NO_DEFAULT_INPUT",
+      `${metadata.spelling} has no unambiguous default ${side}; `
+        + (names.length ? `allowed: ${names.join(", ")}` : `it has no ${side} ports`),
     );
   }
   return selected;
@@ -155,7 +158,10 @@ export function endpointOf(value, direction = "source") {
       throw circularError("CIRCULAR_ENDPOINT_NOT_WRITABLE", "Only injection boundaries are writable export endpoints");
     }
     if (direction !== "writable" && endpoint.direction !== direction) {
-      throw circularError("CIRCULAR_ENDPOINT_DIRECTION", `Expected a ${direction} endpoint`);
+      const address = endpoint.actor?.value ?? endpoint.actor;
+      const names = endpoint.ports?.[direction === "source" ? "outputs" : "inputs"]?.map(authoredPortName);
+      const detail = names ? `; received ${address?.local ?? address}.${endpoint.direction === "source" ? "out" : "in"}.${endpoint.name}; allowed: ${names.join(", ")}` : "";
+      throw circularError("CIRCULAR_ENDPOINT_DIRECTION", `Expected a ${direction} endpoint${detail}`);
     }
     return Object.freeze({ actor: endpoint.actor, port: endpoint.port });
   }
@@ -168,7 +174,7 @@ export function endpointOf(value, direction = "source") {
   return Object.freeze({ actor: actor.actor, port });
 }
 
-/** Returns the stable or epoch-local protocol actor address represented by a handle. */
+/** Returns the absolute protocol actor address represented by a handle. */
 export function actorOf(handle) {
   const metadata = HANDLE_METADATA.get(handle);
   if (!metadata) throw circularError("CIRCULAR_NOT_A_ACTOR", "Value is not a Circular actor handle");
@@ -197,14 +203,13 @@ export function createCurrentEdgeHandle(address) {
   if (!descriptor) {
     throw circularError(
       "CIRCULAR_CURRENT_EDGE_UNRESOLVED",
-      "The active context cannot resolve this current edge address",
+      "The active context cannot resolve the address of this current wire",
     );
   }
   return createCurrentEdgeHandleFromDescriptor(descriptor);
 }
 
 export { COMBINATOR_NAMES } from "./combinators.js";
-export { constructorSpelling, publicName } from "./runtime.js";
+export { constructorSpelling, publicName, constructorConfig, combinatorConfig, exportMountName } from "./runtime.js";
+export { constructorSyntax, isContainerSpelling } from "./constructor-syntax.js";
 export { declarationRow } from "../../protocol/src/internal/declaration-rows.js";
-
-export { joinConfigIssue, assembleConfigIssue };

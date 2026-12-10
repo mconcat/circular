@@ -1,6 +1,7 @@
 {
   "name": "@circular/client",
   "version": "0.1.0",
+  "license": "MIT",
   "files": [
     "src"
   ],
@@ -31,17 +32,9 @@
       "types": "./src/replay.d.ts",
       "import": "./src/replay.js"
     },
-    "./internal/execution": {
-      "types": "./src/internal/execution.d.ts",
-      "import": "./src/internal/execution.js"
-    },
     "./subscription": {
       "types": "./src/subscription.d.ts",
       "import": "./src/subscription.js"
-    },
-    "./epoch-runner": {
-      "types": "./src/epoch-runner.d.ts",
-      "import": "./src/epoch-runner.js"
     }
   },
   "dependencies": {

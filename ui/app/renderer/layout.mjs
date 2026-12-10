@@ -1,22 +1,21 @@
 import { GRID, clear, place } from './placement.mjs';
-import { captionReach, captionRise, portCaption } from './card-size.mjs';
+import { chipRoom, chipBox, stepRoom } from './card-size.mjs';
 
 export { GRID };
 
 export const GAP = 113;
-export const STEP_ROOM = 90;
 export const TRACK = 16;
 export const channel = tracks => GAP + (Math.max(tracks, 1) - 1) * TRACK;
-const reach = (n, side, metrics) => captionReach(side, (n[side] ?? []).map(portCaption), metrics);
-export const footprint = (n, metrics, { x, y } = n) =>
-  ({ x, y, w: Number(n.width), h: Number(n.height), left: reach(n, 'in', metrics), right: reach(n, 'out', metrics) });
+export const READ = Object.freeze({ w: 2050, h: 1240 });
+const reach = (n, side) => (side === 'in' ? n.left : n.right) ?? 0;
+const under = n => n.below ?? 0;
+export const footprint = (n, { x, y } = n) =>
+  ({ x, y, w: Number(n.width), h: Number(n.height), left: reach(n, 'in'), right: reach(n, 'out'), below: under(n) });
 
-export function portSlot(n, metrics) {
-  const { head, rise } = captionRise(metrics);
-  return Math.ceil(head + rise) + n * Math.ceil(TRACK / 2 + Math.max(TRACK / 2, rise));
-}
-export const portsFoot = (count, metrics) =>
-  count > 0 ? portSlot(count - 1, metrics) + Math.max(TRACK / 2, metrics.inset + metrics.portFoot) : 0;
+export const boxes = ({ nodes, notes = [], edges = [] }, metrics, at = n => n) => [
+  ...nodes.map(n => footprint(n, at(n))), ...notes.map(n => footprint(n)),
+  ...edges.flatMap(e => (e.combinators ?? []).map(c => chipBox(c, chipRoom(metrics)))),
+];
 
 const onGrid = value => Math.round(value / GRID) * GRID;
 const upToGrid = value => Math.ceil(value / GRID) * GRID;
@@ -111,14 +110,18 @@ function flowOf(nodes, wires) {
   return { inner, across, inFlow, unit, group: connected(nodes, inner), steps, seat, columnOf: id => column.get(id) ?? 0 };
 }
 
-function columnsNear(nodes, flow, current) {
-  const { unit, group, across, inFlow } = flow;
-  const early = new Map(nodes.map(n => [n.id, flow.columnOf(n.id)]));
+function latest(nodes, flow) {
+  const { group, inFlow } = flow;
   const ahead = new Map();
   for (const wire of [...inFlow].reverse()) ahead.set(wire.from, Math.max(ahead.get(wire.from) ?? 0, (ahead.get(wire.to) ?? 0) + 1));
   const last = new Map();
-  for (const [id, column] of early) last.set(group.get(id), Math.max(last.get(group.get(id)) ?? 0, column));
-  const late = id => last.get(group.get(id)) - (ahead.get(id) ?? 0);
+  for (const n of nodes) last.set(group.get(n.id), Math.max(last.get(group.get(n.id)) ?? 0, flow.columnOf(n.id)));
+  return id => last.get(group.get(id)) - (ahead.get(id) ?? 0);
+}
+function columnsNear(nodes, flow, current) {
+  const { unit, group, across } = flow;
+  const early = new Map(nodes.map(n => [n.id, flow.columnOf(n.id)]));
+  const late = latest(nodes, flow);
   const anchors = new Map();
   for (const [id, column] of early) if (late(id) === column) {
     const key = `${group.get(id)}:${column}`;
@@ -141,7 +144,8 @@ const SWEEPS = 8;
 function ordered(columns, flow, columnOf, current) {
   const { seat, inner } = flow;
   if (current) {
-    for (const held of columns) held.sort((a, b) => current.get(a.id).y - current.get(b.id).y || seat.get(a.id) - seat.get(b.id));
+    for (const held of columns) held.sort((a, b) => current.get(a.id).y - current.get(b.id).y || current.get(a.id).x - current.get(b.id).x
+      || seat.get(a.id) - seat.get(b.id));
     return columns;
   }
   const neighbours = new Map(columns.flat().map(n => [n.id, []]));
@@ -171,8 +175,50 @@ function ordered(columns, flow, columnOf, current) {
   return columns;
 }
 
+const stack = held => held.reduce((h, n, i) => h + (i ? GAP : 0) + Number(n.height) + under(n), 0);
+function gridOf(held) {
+  if (held.length < 2 || stack(held) <= READ.h) return null;
+  const wide = n => Number(n.width) + reach(n, 'out') + reach(n, 'in');
+  let best = null;
+  for (let k = 2; k <= held.length; k++) {
+    const rows = Math.ceil(held.length / k);
+    let width = 0, height = 0;
+    for (let c = 0; c < k; c++) width += Math.max(0, ...held.filter((n, i) => i % k === c).map(wide)) + (c ? channel(rows) : 0);
+    for (let r = 0; r < rows; r++) height += (r ? GAP : 0) + Math.max(...held.slice(r * k, r * k + k).map(n => Number(n.height) + under(n)));
+    const off = Math.abs(Math.log(width / height / ASPECT));
+    if (!best || off < best.off) best = { k, off };
+  }
+  return best.k;
+}
+function standing(columns, one) {
+  const tallest = columns.reduce((a, b) => (stack(b) > stack(a) ? b : a), columns[0]);
+  const out = [], grid = tallest && columns.every(held => held.length < 2 || held.every(one)) && gridOf(tallest);
+  for (const held of columns) {
+    const k = grid && held.length > 1 ? Math.min(grid, held.length) : null;
+    if (!k) {
+      const tops = [0];
+      for (let i = 1; i < held.length; i++) tops.push(upToGrid(tops[i - 1] + Number(held[i - 1].height) + under(held[i - 1]) + GAP));
+      out.push({ held, tops, height: tops[tops.length - 1] + Number(held[held.length - 1].height) + under(held[held.length - 1]) });
+      continue;
+    }
+    const rows = Math.ceil(held.length / k), top = [0];
+    for (let r = 0; r < rows; r++) {
+      const tall = Math.max(...held.slice(r * k, r * k + k).map(n => Number(n.height) + under(n)));
+      top.push(upToGrid(top[r] + tall + GAP));
+    }
+    const height = top[rows] - GAP;
+    for (let c = 0; c < k; c++) {
+      const mine = held.map((n, i) => [n, i]).filter(([, i]) => i % k === c);
+      out.push({ held: mine.map(([n]) => n), tops: mine.map(([, i]) => top[Math.floor(i / k)]), height });
+    }
+  }
+  return out;
+}
 function formOf(nodes, flow, columnOf, current, metrics) {
-  const columns = ordered([...groupBy(nodes, n => columnOf(n.id))].sort(([a], [b]) => a - b).map(([, held]) => [...held]), flow, columnOf, current);
+  const late = latest(nodes, flow);
+  const laid = standing(ordered([...groupBy(nodes, n => columnOf(n.id))].sort(([a], [b]) => a - b).map(([, held]) => [...held]), flow, columnOf, current),
+    n => late(n.id) === flow.columnOf(n.id));
+  const columns = laid.map(column => column.held);
   const index = new Map(columns.flatMap((held, i) => held.map(n => [n.id, i])));
   const tracks = columns.map(() => 0);
   for (const wire of flow.inner) {
@@ -181,31 +227,52 @@ function formOf(nodes, flow, columnOf, current, metrics) {
     tracks[from]++;
     if (to - 1 !== from && to > 0) tracks[to - 1]++;
   }
-  const rows = columns.map(held => {
-    const tops = [0];
-    for (let i = 1; i < held.length; i++) tops.push(upToGrid(tops[i - 1] + Number(held[i - 1].height) + GAP));
-    return { tops, height: tops[tops.length - 1] + Number(held[held.length - 1].height) };
-  });
+  const rows = laid;
   const tall = Math.max(...rows.map(row => row.height)), at = new Map();
   let x = 0;
   for (const [i, held] of columns.entries()) {
     const top = onGrid((tall - rows[i].height) / 2);
     for (const [row, n] of held.entries()) at.set(n.id, { x, y: top + rows[i].tops[row] });
     const next = columns[i + 1] ?? [], steps = Math.max(0, ...next.map(n => flow.steps.get(n.id) ?? 0));
-    x = upToGrid(x + Math.max(...held.map(n => Number(n.width))) + Math.max(...held.map(n => reach(n, 'out', metrics)))
-      + channel(tracks[i]) + steps * STEP_ROOM + Math.max(0, ...next.map(n => reach(n, 'in', metrics))));
+    x = upToGrid(x + Math.max(...held.map(n => Number(n.width))) + Math.max(...held.map(n => reach(n, 'out')))
+      + channel(tracks[i]) + steps * stepRoom(chipRoom(metrics)) + Math.max(0, ...next.map(n => reach(n, 'in'))));
   }
-  return { at, height: tall };
+  const lead = Math.max(0, ...nodes.map(n => reach(n, 'in') - at.get(n.id).x));
+  const right = Math.max(...nodes.map(n => at.get(n.id).x + Number(n.width) + reach(n, 'out')));
+  return { at, height: tall, lead, right };
+}
+
+const ASPECT = 1.6;
+function rowsOf(forms) {
+  const wide = form => form.lead + form.right;
+  const width = upToGrid(Math.max(...forms.map(wide), Math.sqrt(ASPECT * forms.reduce((sum, form) => sum + wide(form) * form.height, 0))));
+  const rows = [], taken = [];
+  for (const form of forms) {
+    let r = rows.findIndex(row => upToGrid(row.cursor + form.lead) + form.right <= width);
+    const x = r < 0 ? 0 : upToGrid(rows[r].cursor + form.lead);
+    if (r < 0) r = rows.push({ height: form.height }) - 1;
+    rows[r].cursor = upToGrid(x + form.right + GAP);
+    rows[r].height = Math.max(rows[r].height, form.height);
+    taken.push({ x, r });
+  }
+  const tops = [];
+  for (const r of rows.keys()) tops.push(r ? upToGrid(tops[r - 1] + rows[r - 1].height + GAP) : 0);
+  return taken.map(({ x, r }) => ({ x, y: tops[r] }));
 }
 
 /**
  * The flow form of one scope's actors: every actor's place, as a Map of id → {x, y}.
  *
- * Cold (no `current`): the groups stand one under another from `origin`, in declaration order.
+ * Cold (no `current`): the groups stand in rows (rowsOf) from `origin`, in declaration order.
  * With `current` — every actor's present place, id → {x, y} — the form nearest to those places is
  * answered (Organize): each actor keeps the column the viewer has it nearest to where the wires leave
- * it free, each column keeps the viewer's order top to bottom, and each group stays about where it
- * is (its form's centre on its present centre), moved clear of the groups already put.
+ * it free and each column keeps the viewer's order top to bottom. Connected groups are gathered
+ * into rows in the order of where they stand now: by their top, then by their left. The first
+ * group's form stays centred on its present mean corner and the rows stand from it. A cold placement
+ * organized again stays as it is: its groups are taken again in the order its rows were filled, each
+ * form is the one it had (an organized form answers its own columns), and whether a form fits after
+ * the forms before it in a row only gets less likely as they grow, so each form takes the row and the
+ * place it took.
  *
  * `metrics` are the measuring document's (card-size.mjs documentMetrics): each channel is laid
  * past the port captions they measure. Every caller names them; where nothing measures it passes
@@ -214,51 +281,50 @@ function formOf(nodes, flow, columnOf, current, metrics) {
 export function organized(nodes, wires, origin, metrics, current) {
   const flow = flowOf(nodes, wires), at = new Map();
   const columnOf = current ? columnsNear(nodes, flow, current) : flow.columnOf;
-  const taken = [];
-  let y = onGrid(origin.y);
-  for (const held of groupBy(nodes, n => flow.group.get(n.id)).values()) {
-    const form = formOf(held, flow, columnOf, current, metrics);
-    if (!current) {
-      for (const n of held) at.set(n.id, { x: onGrid(origin.x) + form.at.get(n.id).x, y: y + form.at.get(n.id).y });
-      y = upToGrid(y + form.height + GAP);
-      continue;
-    }
-    const shift = axis => onGrid(mean(held.map(n => current.get(n.id)[axis])) - mean(held.map(n => form.at.get(n.id)[axis])));
-    const dx = shift('x'), dy = shift('y');
-    const asked = held.map(n => footprint(n, metrics, { x: form.at.get(n.id).x + dx, y: form.at.get(n.id).y + dy }));
-    for (const [i, put] of place(asked, taken).entries()) {
-      at.set(held[i].id, put);
-      taken.push(footprint(held[i], metrics, put));
-    }
+  const groups = [...groupBy(nodes, n => flow.group.get(n.id)).values()];
+  if (!groups.length) return at;
+  const least = (held, axis) => Math.min(...held.map(n => current.get(n.id)[axis]));
+  if (current) groups.sort((a, b) => least(a, 'y') - least(b, 'y') || least(a, 'x') - least(b, 'x'));
+  const forms = groups.map(held => formOf(held, flow, columnOf, current, metrics)), corners = rowsOf(forms);
+  let x = onGrid(origin.x), y = onGrid(origin.y);
+  if (current) {
+    const [held] = groups, centre = axis => mean(held.map(n => current.get(n.id)[axis]));
+    const shift = axis => onGrid(centre(axis) - mean(held.map(n => forms[0].at.get(n.id)[axis])));
+    x = shift('x') - corners[0].x; y = shift('y') - corners[0].y;
+  }
+  const of = new Map(groups.flatMap((held, g) => held.map(n => [n.id, g])));
+  for (const { id } of nodes) {
+    const g = of.get(id);
+    at.set(id, { x: x + corners[g].x + forms[g].at.get(id).x, y: y + corners[g].y + forms[g].at.get(id).y });
   }
   return at;
 }
 
-function placeScope(nodes, wires, origin, metrics, shown) {
-  const stand = new Map(nodes.filter(n => n.presentation?.fixed).map(n => [n.id, footprint(n, metrics)]));
-  const declared = [...stand.values()], at = new Map();
+function placeScope(nodes, wires, origin, metrics, shown, obstacles) {
+  const stand = new Map(nodes.filter(n => n.presentation?.fixed).map(n => [n.id, footprint(n)]));
+  const declared = [...stand.values(), ...obstacles], at = new Map();
   for (const n of nodes) {
     const was = !stand.has(n.id) && shown.get(n.id);
-    if (was && declared.every(d => clear(footprint(n, metrics, was), d, 0))) { stand.set(n.id, footprint(n, metrics, was)); at.set(n.id, { x: was.x, y: was.y }); }
+    if (was && declared.every(d => clear(footprint(n, was), d))) { stand.set(n.id, footprint(n, was)); at.set(n.id, { x: was.x, y: was.y }); }
   }
   if (stand.size === nodes.length) return at;
-  if (stand.size === 0) return organized(nodes, wires, origin, metrics);
+  if (stand.size === 0 && !obstacles.length) return organized(nodes, wires, origin, metrics);
   const flow = flowOf(nodes, wires), { seat, steps } = flow;
-  const taken = [...stand.values()];
+  const taken = [...stand.values(), ...obstacles];
   const into = groupBy(flow.across, wire => wire.to), out = groupBy(flow.across, wire => wire.from);
   const byId = new Map(nodes.map(n => [n.id, n]));
-  const room = id => GAP + (steps.get(id) ?? 0) * STEP_ROOM + reach(byId.get(id), 'in', metrics);
-  const right = id => stand.get(id).x + stand.get(id).w + reach(byId.get(id), 'out', metrics);
+  const room = id => GAP + (steps.get(id) ?? 0) * stepRoom(chipRoom(metrics)) + reach(byId.get(id), 'in');
+  const right = id => stand.get(id).x + stand.get(id).w + reach(byId.get(id), 'out');
   for (const n of [...nodes].sort((a, b) => flow.columnOf(a.id) - flow.columnOf(b.id) || seat.get(a.id) - seat.get(b.id))) {
     if (stand.has(n.id)) continue;
     const ups = (into.get(n.id) ?? []).map(wire => wire.from).filter(id => stand.has(id));
     const downs = (out.get(n.id) ?? []).filter(wire => stand.has(wire.to));
     const asked = ups.length ? { x: Math.max(...ups.map(right)) + room(n.id), y: Math.min(...ups.map(id => stand.get(id).y)) }
-      : downs.length ? { x: Math.min(...downs.map(wire => stand.get(wire.to).x - room(wire.to))) - reach(n, 'out', metrics) - Number(n.width),
+      : downs.length ? { x: Math.min(...downs.map(wire => stand.get(wire.to).x - room(wire.to))) - reach(n, 'out') - Number(n.width),
         y: Math.min(...downs.map(wire => stand.get(wire.to).y)) }
       : origin;
-    const [put] = place([footprint(n, metrics, asked)], taken);
-    stand.set(n.id, footprint(n, metrics, put));
+    const [put] = place([footprint(n, asked)], taken);
+    stand.set(n.id, footprint(n, put));
     taken.push(stand.get(n.id));
     at.set(n.id, put);
   }
@@ -273,13 +339,13 @@ function placeScope(nodes, wires, origin, metrics, shown) {
  * actors that declare no position) the scope takes its flow form from `origin`.
  *
  * A node keeps its identity when its placement does not change, so folding one accepted
- * epoch forward stays a fold and never becomes a rebuild. Every node carries the width and
+ * edit forward stays a fold and never becomes a rebuild. Every node carries the width and
  * height its card is drawn at (scene.mjs). `metrics` are the measuring document's, as `organized`'s.
  */
-export function placed(nodes, wires, origin, metrics, shown = new Map()) {
+export function placed(nodes, wires, origin, metrics, shown = new Map(), notes = []) {
   const at = new Map();
-  for (const [, held] of groupBy(nodes, n => n.scope))
-    for (const entry of placeScope(held, wires, origin, metrics, shown)) at.set(entry[0], entry[1]);
+  for (const [scope, held] of groupBy(nodes, n => n.scope))
+    for (const entry of placeScope(held, wires, origin, metrics, shown, notes.filter(n => n.scope === scope && n.presentation?.fixed).map(n => footprint(n)))) at.set(entry[0], entry[1]);
   return nodes.map(n => {
     const put = at.get(n.id);
     return put === undefined || (n.x === put.x && n.y === put.y) ? n : { ...n, ...put };

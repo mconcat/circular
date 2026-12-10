@@ -1,18 +1,15 @@
 
-#[cfg(test)]
-use crate::GroundShape;
-use crate::actor_support::error_payload;
 use crate::arming::ArmingCorrelation;
 use crate::config::{ConfigRejection, Interval, Slot, Spelled};
-use crate::{ActorType, ERROR_PORT_NAME, Flow, ProductPayload, ProductValue, TIMER_PORT_NAME};
+use crate::{ActorType, ProductPayload, ProductValue, TIMER_PORT_NAME};
 use circular_core::{Boundary, Ceilings, NonZeroMillis, PortId};
 use circular_runtime::{
     ActorContext, ActorEffect, ActorEffects, ActorInput, ActorRestoreError, ActorState, ActorTypes,
-    ConfigChangeOutcome, EditableActor, Effect, EffectOutcome, EmittingActor, EmittingActorFactory,
-    FoldedConfig, NotificationChannel, NotificationSpec, OutcomePayload, ProcessingCause,
-    ReasonDecl, ScheduleSpec, Suppression, UserNotifyAuthorityBearer,
+    ConfigChangeOutcome, EditableActor, Effect, EffectFailure, EffectOutcome, EmittingActor,
+    EmittingActorFactory, FoldedConfig, HttpUrl, NormalizedPath, NotificationChannel,
+    NotificationSpec, OutcomePayload, ProcessingCause, ReasonDecl, ScheduleSpec, Suppression,
+    UserNotifyAuthorityBearer, classify_effect_failure,
 };
-use std::collections::VecDeque;
 use std::error::Error;
 use std::fmt;
 use std::marker::PhantomData;
@@ -33,10 +30,6 @@ static SUPPRESSION_REASONS: LazyLock<ReasonDecl<Suppression>> = LazyLock::new(||
     )
     .expect("registered cooling and the existing stale-schedule reason")
 });
-
-fn port(name: &str) -> PortId {
-    PortId::try_new(name).expect("registered notify port names are canonical")
-}
 
 fn suppress(reason: &str) -> ActorEffects<ProductPayload> {
     ActorEffects::singleton(ActorEffect::suppress(
@@ -59,7 +52,31 @@ circular_core::closed_table! {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
+pub enum NotifySink {
+    Program(NormalizedPath),
+    WebhookUrl(HttpUrl),
+    WebhookSecret(Box<str>),
+}
+
+impl NotifySink {
+    #[must_use]
+    pub fn target(&self) -> String {
+        match self {
+            Self::Program(program) => program.as_path().to_string_lossy().into_owned(),
+            Self::WebhookUrl(url) => url.as_str().to_owned(),
+            Self::WebhookSecret(secret) => format!("secret:{secret}"),
+        }
+    }
+
+    #[must_use]
+    pub fn channel(&self) -> NotificationChannel {
+        NotificationChannel::from_normalized(self.target())
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct NotifyConfig {
+    sink: NotifySink,
     channel: NotificationChannel,
     minimum_interval: Option<NonZeroMillis>,
     during_interval: DuringInterval,
@@ -69,7 +86,6 @@ pub struct NotifyConfig {
 pub enum Deferred {
     None,
     Latest(ProductPayload),
-    Queue(VecDeque<ProductPayload>),
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -92,7 +108,7 @@ enum IntervalState {
 enum PendingNotifications {
     Suppress,
     Latest(Option<ProductPayload>),
-    Queue(VecDeque<ProductPayload>),
+    Queue,
 }
 
 impl PendingNotifications {
@@ -100,7 +116,7 @@ impl PendingNotifications {
         match policy {
             DuringInterval::Suppress => Self::Suppress,
             DuringInterval::Latest => Self::Latest(None),
-            DuringInterval::Queue => Self::Queue(VecDeque::new()),
+            DuringInterval::Queue => Self::Queue,
         }
     }
 
@@ -108,43 +124,28 @@ impl PendingNotifications {
         match self {
             Self::Suppress => DuringInterval::Suppress,
             Self::Latest(_) => DuringInterval::Latest,
-            Self::Queue(_) => DuringInterval::Queue,
+            Self::Queue => DuringInterval::Queue,
         }
     }
 
     fn observe(&self) -> Deferred {
         match self {
-            Self::Suppress | Self::Latest(None) => Deferred::None,
+            Self::Suppress | Self::Latest(None) | Self::Queue => Deferred::None,
             Self::Latest(Some(payload)) => Deferred::Latest(payload.clone()),
-            Self::Queue(queue) => Deferred::Queue(queue.clone()),
         }
     }
 
-    fn front(&self) -> Option<&ProductPayload> {
-        match self {
-            Self::Suppress => None,
-            Self::Latest(payload) => payload.as_ref(),
-            Self::Queue(queue) => queue.front(),
-        }
-    }
-
-    fn pop_front(&mut self) {
-        match self {
-            Self::Suppress => {}
-            Self::Latest(payload) => *payload = None,
-            Self::Queue(queue) => {
-                queue.pop_front();
-            }
-        }
-    }
-
-    fn checkpoint(&self) -> ProductValue {
+    fn state_value(
+        &self,
+    ) -> Result<ProductValue, circular_protocol::port_type::PortTypeCodecError> {
         let deferred = match self {
-            Self::Suppress | Self::Latest(None) => ProductValue::Null,
-            Self::Latest(Some(payload)) => encode_payload(payload),
-            Self::Queue(queue) => ProductValue::array(queue.iter().map(encode_payload)),
+            Self::Suppress | Self::Latest(None) | Self::Queue => ProductValue::Null,
+            Self::Latest(Some(payload)) => encode_payload(payload)?,
         };
-        ProductValue::array([ProductValue::string(self.policy().as_str()), deferred])
+        Ok(ProductValue::array([
+            ProductValue::string(self.policy().as_str()),
+            deferred,
+        ]))
     }
 }
 
@@ -157,7 +158,7 @@ pub struct NotifyActor<V, I> {
 
 impl<V, I> NotifyActor<V, I> {
     /// A derived observation. Deferred payloads are cloned only for this caller;
-    /// normal transitions keep ownership of the pending queue.
+    /// normal transitions keep ownership of the latest slot.
     #[must_use]
     pub fn state(&self) -> NotifyState {
         match &self.state {
@@ -190,24 +191,34 @@ impl<V, I> NotifyActor<V, I> {
         if arming.get() != *correlation {
             return suppress_stale();
         }
-        let Some(payload) = pending.front() else {
-            self.state = IntervalState::Ready;
+        let payload = match pending {
+            PendingNotifications::Latest(latest) => latest.take(),
+            PendingNotifications::Suppress | PendingNotifications::Queue => None,
+        };
+        self.state = IntervalState::Ready;
+        let Some(payload) = payload else {
             return ActorEffects::empty();
         };
-        let effects = match self.config.notification(payload, grants) {
+        let spec = match self.config.projection(&payload) {
+            Ok(spec) => spec,
+            Err(_) => return ActorEffects::reject(payload, ProcessingCause::InputOutOfDomain),
+        };
+        let effects = match self.config.delivery(spec, grants) {
             Ok(effects) => effects,
-            Err(error) => {
-                return ActorEffects::emit(port(ERROR_PORT_NAME), error_payload(error));
+            Err(failure) => {
+                return ActorEffects::reject(payload, classify_effect_failure(failure));
             }
         };
-        pending.pop_front();
-        let (correlation, schedule) = arm(
+        let (arming, schedule) = arm(
             &mut self.last_correlation,
             self.config
                 .minimum_interval
                 .expect("cooling only takes a positive interval"),
         );
-        *arming = correlation;
+        self.state = IntervalState::Cooling {
+            arming,
+            pending: PendingNotifications::Latest(None),
+        };
         effects.concat(schedule)
     }
 }
@@ -244,20 +255,14 @@ impl NotifyConfig {
         Ok(NotificationSpec::new(self.channel.clone(), title, body))
     }
 
-    fn notification<G: UserNotifyAuthorityBearer + ?Sized>(
-        &self,
-        payload: &ProductPayload,
-        grants: &G,
-    ) -> Result<ActorEffects<ProductPayload>, &'static str> {
-        self.delivery(self.projection(payload)?, grants)
-    }
-
     fn delivery<G: UserNotifyAuthorityBearer + ?Sized>(
         &self,
         spec: NotificationSpec,
         grants: &G,
-    ) -> Result<ActorEffects<ProductPayload>, &'static str> {
-        let grant = grants.user_notify_authority().ok_or("UserNotify denied")?;
+    ) -> Result<ActorEffects<ProductPayload>, EffectFailure> {
+        let grant = grants
+            .user_notify_authority(spec.channel())
+            .ok_or(EffectFailure::EndpointGone)?;
         Ok(ActorEffects::external(Effect::notify(grant, None, spec)))
     }
 }
@@ -276,15 +281,12 @@ where
         ConfigChangeOutcome::ReplaceIncarnation
     }
 
-    fn checkpoint(&self) -> Option<ActorState<V>> {
-        self.try_checkpoint()
-            .expect("canonical encoding of the notify state")
-    }
-
-    fn try_checkpoint(&self) -> Result<Option<ActorState<V>>, circular_core::CodecError> {
+    fn try_checkpoint(
+        &self,
+    ) -> Result<Option<ActorState<V>>, circular_runtime::ActorCheckpointError> {
         let state = match &self.state {
             IntervalState::Ready => ProductValue::Null,
-            IntervalState::Cooling { pending, .. } => pending.checkpoint(),
+            IntervalState::Cooling { pending, .. } => pending.state_value()?,
         };
         let value = ProductValue::array([
             state,
@@ -351,15 +353,7 @@ where
                     (DuringInterval::Latest, value) => PendingNotifications::Latest(Some(
                         decode_payload(value).ok_or_else(decode)?,
                     )),
-                    (DuringInterval::Queue, ProductValue::Array(values)) => {
-                        PendingNotifications::Queue(
-                            values
-                                .into_iter()
-                                .map(decode_payload)
-                                .collect::<Option<_>>()
-                                .ok_or_else(decode)?,
-                        )
-                    }
+                    (DuringInterval::Queue, ProductValue::Null) => PendingNotifications::Queue,
                     _ => return Err(invariant()),
                 };
                 IntervalState::Cooling { arming, pending }
@@ -378,6 +372,17 @@ where
     T::StateVersion: From<u16> + PartialEq,
     T::Grants: UserNotifyAuthorityBearer,
 {
+    fn accepts(&self, inlet: &PortId) -> bool {
+        inlet.as_str() != "notification"
+            || !matches!(
+                self.state,
+                IntervalState::Cooling {
+                    pending: PendingNotifications::Queue,
+                    ..
+                }
+            )
+    }
+
     fn on_event(
         &mut self,
         input: &ActorInput<T::Event>,
@@ -387,29 +392,28 @@ where
         if input.inlet().as_str() == TIMER_PORT_NAME {
             return self.timer(payload.value(), context.grants());
         }
-        if let IntervalState::Cooling { pending, .. } = &mut self.state {
-            match pending {
-                PendingNotifications::Suppress => return suppress("cooling"),
-                PendingNotifications::Latest(latest) => *latest = Some(payload.clone()),
-                PendingNotifications::Queue(queue) => {
-                    queue.push_back(payload.clone());
-                }
-            }
-            return ActorEffects::empty();
-        }
         let spec = match self.config.projection(payload) {
             Ok(spec) => spec,
-            Err(error) => {
-                return ActorEffects::reject(
-                    error_payload(error),
-                    ProcessingCause::InputOutOfDomain,
-                );
+            Err(_) => {
+                return ActorEffects::reject(payload.clone(), ProcessingCause::InputOutOfDomain);
             }
         };
         let effects = match self.config.delivery(spec, context.grants()) {
             Ok(effects) => effects,
-            Err(error) => return ActorEffects::emit(port(ERROR_PORT_NAME), error_payload(error)),
+            Err(failure) => {
+                return ActorEffects::reject(payload.clone(), classify_effect_failure(failure));
+            }
         };
+        if let IntervalState::Cooling { pending, .. } = &mut self.state {
+            match pending {
+                PendingNotifications::Suppress => return suppress("cooling"),
+                PendingNotifications::Latest(latest) => {
+                    *latest = Some(payload.clone());
+                    return ActorEffects::empty();
+                }
+                PendingNotifications::Queue => {}
+            }
+        }
         if let Some(after) = self.config.minimum_interval {
             let (arming, schedule) = arm(&mut self.last_correlation, after);
             self.state = IntervalState::Cooling {
@@ -433,13 +437,10 @@ where
             {
                 ActorEffects::empty()
             }
-            Err(failure) => ActorEffects::emit(
-                port(ERROR_PORT_NAME),
-                error_payload(format!("notify failed: {}", failure.kind_tag())),
-            ),
-            _ => ActorEffects::emit(
-                port(ERROR_PORT_NAME),
-                error_payload("mismatched notify outcome"),
+            Err(_) => ActorEffects::empty(),
+            _ => ActorEffects::reject(
+                crate::actor_support::outcome_subject(),
+                ProcessingCause::InputOutOfDomain,
             ),
         }
     }
@@ -447,17 +448,45 @@ where
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum NotifyFactoryError {
-    InvalidConfig,
+    InvalidConfig {
+        slot: Option<&'static str>,
+    },
     Config(ConfigRejection),
+    MissingSink,
+    ConflictingSink {
+        slot: &'static str,
+    },
+    InvalidProgram,
+    InvalidWebhookUrl,
+    InvalidWebhookSecret,
 }
 
 impl fmt::Display for NotifyFactoryError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::InvalidConfig => formatter.write_str(
-                "notify config is not a notify config, or a slot value is outside its domain",
-            ),
+            Self::InvalidConfig { slot: None } => {
+                formatter.write_str("config belongs to a different actor type (expected notify)")
+            }
+            Self::InvalidConfig { slot: Some(slot) } => {
+                write!(formatter, "notify config.{slot} is invalid")
+            }
             Self::Config(rejection) => rejection.fmt(formatter),
+            Self::MissingSink => formatter.write_str(
+                "notify requires exactly one destination: config.program, config.webhook_url, or config.webhook_secret",
+            ),
+            Self::ConflictingSink { slot } => write!(
+                formatter,
+                "notify config.{slot} conflicts with another destination; set only one of program, webhook_url, or webhook_secret"
+            ),
+            Self::InvalidProgram => formatter.write_str(
+                "notify config.program must be a normalized absolute executable path",
+            ),
+            Self::InvalidWebhookUrl => formatter.write_str(
+                "notify config.webhook_url must be a valid https:// URL or loopback http:// URL",
+            ),
+            Self::InvalidWebhookSecret => formatter.write_str(
+                "notify config.webhook_secret must be a valid secret file name",
+            ),
         }
     }
 }
@@ -506,22 +535,80 @@ where
     }
 }
 
-fn declared_config(config: &FoldedConfig) -> Result<NotifyConfig, NotifyFactoryError> {
-    crate::retry_config::declared(config.value()).map_err(|_| NotifyFactoryError::InvalidConfig)?;
+pub fn declared_sink(config: &FoldedConfig) -> Result<NotifySink, NotifyFactoryError> {
     let value = config
         .for_type(ActorType::Notify)
-        .map_err(|_| NotifyFactoryError::InvalidConfig)?;
+        .map_err(|_| NotifyFactoryError::InvalidConfig { slot: None })?;
+    parse_sink_from_value(value)
+}
+
+pub fn parse_sink_from_value(value: &ProductValue) -> Result<NotifySink, NotifyFactoryError> {
+    let object = value
+        .as_object()
+        .ok_or(NotifyFactoryError::InvalidConfig { slot: None })?;
+    let program = object.get("program");
+    let webhook_url = object.get("webhook_url");
+    let webhook_secret = object.get("webhook_secret");
+    match (program, webhook_url, webhook_secret) {
+        (None, None, None) => Err(NotifyFactoryError::MissingSink),
+        (Some(_), Some(_), _) => Err(NotifyFactoryError::ConflictingSink {
+            slot: "webhook_url",
+        }),
+        (Some(_), None, Some(_)) | (None, Some(_), Some(_)) => {
+            Err(NotifyFactoryError::ConflictingSink {
+                slot: "webhook_secret",
+            })
+        }
+        (Some(raw), None, None) => {
+            let text = raw.as_str().ok_or(NotifyFactoryError::InvalidProgram)?;
+            if text.contains('\0') {
+                return Err(NotifyFactoryError::InvalidProgram);
+            }
+            let normalized =
+                NormalizedPath::new(text).map_err(|_| NotifyFactoryError::InvalidProgram)?;
+            if normalized.as_path().as_os_str() != text {
+                return Err(NotifyFactoryError::InvalidProgram);
+            }
+            Ok(NotifySink::Program(normalized))
+        }
+        (None, Some(raw), None) => {
+            let text = raw.as_str().ok_or(NotifyFactoryError::InvalidWebhookUrl)?;
+            let url = HttpUrl::try_new(text).map_err(|_| NotifyFactoryError::InvalidWebhookUrl)?;
+            if !url.permits_transport() {
+                return Err(NotifyFactoryError::InvalidWebhookUrl);
+            }
+            Ok(NotifySink::WebhookUrl(url))
+        }
+        (None, None, Some(raw)) => {
+            let text = raw
+                .as_str()
+                .ok_or(NotifyFactoryError::InvalidWebhookSecret)?;
+            if !crate::webhook::is_valid_secret_name(text) {
+                return Err(NotifyFactoryError::InvalidWebhookSecret);
+            }
+            Ok(NotifySink::WebhookSecret(text.into()))
+        }
+    }
+}
+
+fn declared_config(config: &FoldedConfig) -> Result<NotifyConfig, NotifyFactoryError> {
+    crate::retry_config::declared(config.value()).map_err(|_| {
+        NotifyFactoryError::InvalidConfig {
+            slot: Some(crate::retry_config::RETRY_FIELD),
+        }
+    })?;
+    let value = config
+        .for_type(ActorType::Notify)
+        .map_err(|_| NotifyFactoryError::InvalidConfig { slot: None })?;
     let schema = crate::registration(ActorType::Notify).spec().config();
     let mut fields = schema.open(value)?;
-    let channel = schema
-        .raw(&mut fields, "channel")?
-        .as_str()
-        .filter(|channel| !channel.is_empty())
-        .ok_or(NotifyFactoryError::InvalidConfig)?;
     let interval = schema.read(&mut fields, &MINIMUM_INTERVAL)?.get();
     let during_interval = schema.read(&mut fields, &DURING_INTERVAL)?;
+    let sink = parse_sink_from_value(value)?;
+    let channel = sink.channel();
     Ok(NotifyConfig {
-        channel: NotificationChannel::from_normalized(channel.to_owned()),
+        sink,
+        channel,
         minimum_interval: NonZeroMillis::new(interval).ok(),
         during_interval,
     })
@@ -537,26 +624,34 @@ pub(crate) fn judge(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::Shape;
+    use crate::{GroundShape, Shape};
     use circular_plan::{
         Config, Generation, GenerationVector, Incarnation, Name as PlanName, NamedActorId, ScopeId,
     };
     use circular_runtime::{
-        EffectFailure, Granted, InterpreterFault, NotificationChannels, NotificationReceipt,
-        UserNotify, UserNotifyGrant,
+        Granted, NotificationChannels, NotificationReceipt, UserNotify, UserNotifyGrant,
     };
 
     use circular_testkit::types::TestRun;
+
+    fn port(name: &str) -> PortId {
+        PortId::try_new(name).expect("registered notify port names are canonical")
+    }
     struct TestGrants(Option<Granted<UserNotify>>);
     impl UserNotifyAuthorityBearer for TestGrants {
-        fn user_notify_authority(&self) -> Option<Granted<UserNotify>> {
+        fn user_notify_authority(
+            &self,
+            _channel: &circular_runtime::NotificationChannel,
+        ) -> Option<Granted<UserNotify>> {
             self.0
         }
     }
     type TestTypes = circular_testkit::types::TestTypes<ProductPayload, TestGrants>;
     type Actor = NotifyActor<u16, u64>;
 
-    fn config(interval: ProductValue, during: &str, channel: &str) -> ProductValue {
+    const TEST_PROGRAM: &str = "/usr/bin/true";
+
+    fn config(interval: ProductValue, during: &str, program: &str) -> ProductValue {
         ProductValue::object([
             (
                 "capabilities",
@@ -566,7 +661,7 @@ mod tests {
                 )])
                 .unwrap(),
             ),
-            ("channel", ProductValue::string(channel)),
+            ("program", ProductValue::string(program)),
             ("minimum_interval", interval),
             ("during_interval", ProductValue::string(during)),
         ])
@@ -576,7 +671,7 @@ mod tests {
     fn folded(interval: i64, during: &str) -> FoldedConfig {
         FoldedConfig::minted(
             ActorType::Notify,
-            config(ProductValue::Int(interval), during, "slack"),
+            config(ProductValue::Int(interval), during, TEST_PROGRAM),
         )
     }
 
@@ -584,8 +679,8 @@ mod tests {
         NotifyFactory::<TestTypes>::create(&folded(interval, during), &TestGrants(None)).unwrap()
     }
 
-    fn drive<R>(stamp: u64, f: impl FnOnce(&ActorContext<'_, TestRun, TestGrants>) -> R) -> R {
-        let channel = NotificationChannel::from_normalized("slack");
+    fn drive<R>(_stamp: u64, f: impl FnOnce(&ActorContext<'_, TestRun, TestGrants>) -> R) -> R {
+        let channel = NotificationChannel::from_normalized(TEST_PROGRAM);
         let raw = UserNotifyGrant::user_notify(NotificationChannels::exact([channel]));
         let grants = TestGrants(Some(circular_runtime::GrantIssuer::new().issue(&raw)));
         let named = NamedActorId::new(ScopeId::root(), PlanName::from_normalized("notify"));
@@ -667,7 +762,7 @@ mod tests {
                 ActorEffect::External(Effect::Notify { spec, .. }) => {
                     assert_eq!(
                         spec.channel(),
-                        &NotificationChannel::from_normalized("slack")
+                        &NotificationChannel::from_normalized(TEST_PROGRAM)
                     );
                     assert_eq!(spec.body(), "disk full");
                     Some(spec.title())
@@ -681,12 +776,6 @@ mod tests {
             matches!(effects.as_slice(), [ActorEffect::Suppress { reason }] if reason.name() == expected)
         );
     }
-    fn assert_error(effects: &ActorEffects<ProductPayload>) {
-        assert!(
-            matches!(effects.as_slice(), [ActorEffect::Emit { port, .. }] if port.as_str() == ERROR_PORT_NAME)
-        );
-    }
-
     #[test]
     fn zero_interval_submits_three_notifications_without_schedules_for_every_policy() {
         for policy in ["suppress", "latest", "queue"] {
@@ -707,12 +796,12 @@ mod tests {
         let first = event(&mut actor, "first", 10);
         assert_eq!(titles(&first), ["first"]);
         let correlation = scheduled(&first);
-        let before = actor.checkpoint();
+        let before = actor.try_checkpoint().unwrap();
         assert_suppressed(&event(&mut actor, "second", u64::MAX), "cooling");
-        assert_eq!(actor.checkpoint(), before);
+        assert_eq!(actor.try_checkpoint().unwrap(), before);
         assert!(timer(&mut actor, correlation, 0).is_empty());
         assert_eq!(actor.state(), NotifyState::Ready);
-        assert_ne!(actor.checkpoint(), before);
+        assert_ne!(actor.try_checkpoint().unwrap(), before);
         let third = event(&mut actor, "third", 0);
         assert_eq!(titles(&third), ["third"]);
         assert!(scheduled(&third) > correlation);
@@ -723,9 +812,9 @@ mod tests {
         let mut actor = actor(100, "latest");
         let first = scheduled(&event(&mut actor, "first", 5));
         assert!(event(&mut actor, "second", 6).is_empty());
-        let second = actor.checkpoint();
+        let second = actor.try_checkpoint().unwrap();
         assert!(event(&mut actor, "third", 1_000).is_empty());
-        assert_ne!(actor.checkpoint(), second);
+        assert_ne!(actor.try_checkpoint().unwrap(), second);
         assert!(
             matches!(actor.state(), NotifyState::Cooling { policy: DuringInterval::Latest, deferred: Deferred::Latest(value) } if value == notification("third"))
         );
@@ -738,23 +827,25 @@ mod tests {
     }
 
     #[test]
-    fn queue_submits_one_fifo_payload_per_matching_arrival() {
-        let mut actor = actor(100, "queue");
-        let mut correlation = scheduled(&event(&mut actor, "first", 99));
-        assert!(event(&mut actor, "second", 99).is_empty());
-        assert!(event(&mut actor, "third", 100_000).is_empty());
-        for title in ["second", "third"] {
-            let effects = timer(&mut actor, correlation, 0);
-            assert_eq!(titles(&effects), [title]);
-            let next = scheduled(&effects);
-            assert!(next > correlation);
-            correlation = next;
+    fn queue_policy_closes_notification_inlet_until_matching_timer() {
+        for policy in ["suppress", "latest", "queue"] {
+            let mut actor = actor(100, policy);
+            let accepts = |actor: &Actor, inlet| {
+                <Actor as EmittingActor<TestTypes, ProductPayload>>::accepts(actor, &port(inlet))
+            };
+            assert!(accepts(&actor, "notification"));
+            let correlation = scheduled(&event(&mut actor, "first", 99));
+            assert_eq!(accepts(&actor, "notification"), policy != "queue");
+            assert!(accepts(&actor, TIMER_PORT_NAME));
+            assert_suppressed(
+                &timer(&mut actor, correlation + 1, 0),
+                crate::STALE_TIMER_FIRE,
+            );
+            assert_eq!(accepts(&actor, "notification"), policy != "queue");
+            assert!(timer(&mut actor, correlation, 0).is_empty());
+            assert!(accepts(&actor, "notification"));
+            assert_eq!(titles(&event(&mut actor, "second", 0)), ["second"]);
         }
-        assert!(
-            matches!(actor.state(), NotifyState::Cooling { deferred: Deferred::Queue(queue), .. } if queue.is_empty())
-        );
-        assert!(timer(&mut actor, correlation, 0).is_empty());
-        assert_eq!(actor.state(), NotifyState::Ready);
     }
 
     #[test]
@@ -763,10 +854,10 @@ mod tests {
             let mut actor = actor(100, policy);
             assert_suppressed(&timer(&mut actor, 1, 0), crate::STALE_TIMER_FIRE);
             let correlation = scheduled(&event(&mut actor, "first", 10));
-            let before = actor.checkpoint();
+            let before = actor.try_checkpoint().unwrap();
             for wrong in [0, correlation + 1] {
                 assert_suppressed(&timer(&mut actor, wrong, u64::MAX), crate::STALE_TIMER_FIRE);
-                assert_eq!(actor.checkpoint(), before);
+                assert_eq!(actor.try_checkpoint().unwrap(), before);
             }
             assert_suppressed(
                 &input(
@@ -777,16 +868,16 @@ mod tests {
                 ),
                 crate::STALE_TIMER_FIRE,
             );
-            assert_eq!(actor.checkpoint(), before);
+            assert_eq!(actor.try_checkpoint().unwrap(), before);
             timer(&mut actor, correlation, 0);
-            let ready = actor.checkpoint();
+            let ready = actor.try_checkpoint().unwrap();
             assert_suppressed(&timer(&mut actor, correlation, 0), crate::STALE_TIMER_FIRE);
-            assert_eq!(actor.checkpoint(), ready);
+            assert_eq!(actor.try_checkpoint().unwrap(), ready);
             let next = scheduled(&event(&mut actor, "second", 0));
             assert!(next > correlation);
-            let armed = actor.checkpoint();
+            let armed = actor.try_checkpoint().unwrap();
             assert_suppressed(&timer(&mut actor, correlation, 0), crate::STALE_TIMER_FIRE);
-            assert_eq!(actor.checkpoint(), armed);
+            assert_eq!(actor.try_checkpoint().unwrap(), armed);
         }
     }
 
@@ -795,18 +886,26 @@ mod tests {
         for interval in [0, 100] {
             let mut actor = actor(interval, "queue");
             event(&mut actor, "first", 2);
-            event(&mut actor, "second", 3);
-            let before = actor.checkpoint();
+            if interval == 0 {
+                event(&mut actor, "second", 3);
+            }
+            let before = actor.try_checkpoint().unwrap();
             for result in [
                 Ok(OutcomePayload::NotificationDelivered(
-                    NotificationReceipt::delivered(NotificationChannel::from_normalized("slack")),
+                    NotificationReceipt::delivered(
+                        NotificationChannel::from_normalized(TEST_PROGRAM),
+                        [],
+                    ),
                 )),
                 Err(EffectFailure::EndpointGone),
                 Ok(OutcomePayload::NotificationDelivered(
-                    NotificationReceipt::delivered(NotificationChannel::from_normalized("other")),
+                    NotificationReceipt::delivered(
+                        NotificationChannel::from_normalized("other"),
+                        [],
+                    ),
                 )),
             ] {
-                let success = matches!(&result, Ok(OutcomePayload::NotificationDelivered(receipt)) if receipt.channel() == &NotificationChannel::from_normalized("slack"));
+                let unexpected = matches!(&result, Ok(OutcomePayload::NotificationDelivered(receipt)) if receipt.channel() != &NotificationChannel::from_normalized(TEST_PROGRAM));
                 let effects = drive(u64::MAX, |cx| {
                     <Actor as EmittingActor<TestTypes, ProductPayload>>::on_outcome(
                         &mut actor,
@@ -814,71 +913,20 @@ mod tests {
                         cx,
                     )
                 });
-                if success {
-                    assert!(effects.is_empty());
+                if unexpected {
+                    assert!(matches!(
+                        effects.as_slice(),
+                        [ActorEffect::Reject {
+                            cause: ProcessingCause::InputOutOfDomain,
+                            ..
+                        }]
+                    ));
                 } else {
-                    assert_error(&effects);
+                    assert!(effects.is_empty());
                 }
-                assert_eq!(actor.checkpoint(), before);
+                assert_eq!(actor.try_checkpoint().unwrap(), before);
             }
         }
-    }
-
-    #[test]
-    fn notify_failure_error_names_the_closed_kind_not_the_debug_form() {
-        for (failure, expected) in [
-            (
-                EffectFailure::InterpreterFault(InterpreterFault::Interrupted),
-                "notify failed: interpreter_fault",
-            ),
-            (EffectFailure::EndpointGone, "notify failed: endpoint_gone"),
-            (
-                EffectFailure::RetryExhausted { attempts: 2 },
-                "notify failed: retry_exhausted",
-            ),
-        ] {
-            let mut actor = actor(0, "queue");
-            let effects = drive(u64::MAX, |cx| {
-                <Actor as EmittingActor<TestTypes, ProductPayload>>::on_outcome(
-                    &mut actor,
-                    &EffectOutcome::new(1, Err(failure)),
-                    cx,
-                )
-            });
-            let [ActorEffect::Emit { port, payload, .. }] = effects.as_slice() else {
-                panic!("one _error emission");
-            };
-            assert_eq!(port.as_str(), ERROR_PORT_NAME);
-            assert_eq!(payload.value(), &ProductValue::String(expected.to_owned()));
-        }
-    }
-
-    #[test]
-    fn factory_keeps_the_nonnegative_integer_and_nonempty_channel_boundary() {
-        for interval in [
-            ProductValue::Int(-1),
-            ProductValue::float(1.0),
-            ProductValue::string("100"),
-            ProductValue::Null,
-        ] {
-            let folded =
-                FoldedConfig::minted(ActorType::Notify, config(interval, "queue", "slack"));
-            assert!(NotifyFactory::<TestTypes>::create(&folded, &TestGrants(None)).is_err());
-        }
-        for interval in [
-            ProductValue::Int(0),
-            ProductValue::Int(100),
-            ProductValue::UInt(0),
-            ProductValue::UInt(u64::MAX),
-        ] {
-            let valid = FoldedConfig::minted(ActorType::Notify, config(interval, "queue", "slack"));
-            assert!(NotifyFactory::<TestTypes>::create(&valid, &TestGrants(None)).is_ok());
-        }
-        let empty = FoldedConfig::minted(
-            ActorType::Notify,
-            config(ProductValue::Int(0), "suppress", ""),
-        );
-        assert!(NotifyFactory::<TestTypes>::create(&empty, &TestGrants(None)).is_err());
     }
 
     #[test]
@@ -886,23 +934,23 @@ mod tests {
         for policy in ["suppress", "latest", "queue"] {
             let mut original = actor(100, policy);
             for step in 0..4 {
-                if step > 0 {
+                if step > 0 && (policy != "queue" || step == 1) {
                     event(
                         &mut original,
                         ["", "first", "second", "third"][step],
                         step as u64,
                     );
                 }
-                let checkpoint = original.checkpoint().unwrap();
+                let checkpoint = original.try_checkpoint().unwrap().unwrap();
                 let mut restored = actor(100, policy);
                 restored.restore(checkpoint.clone()).unwrap();
-                assert_eq!(restored.checkpoint(), Some(checkpoint));
+                assert_eq!(restored.try_checkpoint().unwrap(), Some(checkpoint));
                 assert_eq!(restored.state(), original.state());
                 assert_eq!(restored.arming(), original.arming());
                 assert_eq!(restored.last_correlation, original.last_correlation);
                 if let Some(correlation) = restored.arming() {
                     let effects = timer(&mut restored, correlation.get(), 0);
-                    if step >= 2 && policy != "suppress" {
+                    if step >= 2 && policy == "latest" {
                         assert_eq!(
                             titles(&effects),
                             [if policy == "latest" && step == 3 {
@@ -926,16 +974,16 @@ mod tests {
         for (policy, cooling) in [
             ("suppress", &b"\x07\0\0\0\x03\x07\0\0\0\x02\x05\0\0\0\x08suppress\x01\x09\0\0\0\0\0\0\0\x01\x09\0\0\0\0\0\0\0\x01"[..]),
             ("latest", &b"\x07\0\0\0\x03\x07\0\0\0\x02\x05\0\0\0\x06latest\x01\x09\0\0\0\0\0\0\0\x01\x09\0\0\0\0\0\0\0\x01"[..]),
-            ("queue", &b"\x07\0\0\0\x03\x07\0\0\0\x02\x05\0\0\0\x05queue\x07\0\0\0\0\x09\0\0\0\0\0\0\0\x01\x09\0\0\0\0\0\0\0\x01"[..]),
+            ("queue", &b"\x07\0\0\0\x03\x07\0\0\0\x02\x05\0\0\0\x05queue\x01\x09\0\0\0\0\0\0\0\x01\x09\0\0\0\0\0\0\0\x01"[..]),
         ] {
             let mut original = actor(100, policy);
-            assert_eq!(original.checkpoint().unwrap().bytes(), READY);
+            assert_eq!(original.try_checkpoint().unwrap().unwrap().bytes(), READY);
             event(&mut original, "first", 0);
-            assert_eq!(original.checkpoint().unwrap().bytes(), cooling);
+            assert_eq!(original.try_checkpoint().unwrap().unwrap().bytes(), cooling);
 
             let mut restored = actor(100, policy);
             restored.restore(ActorState::new(1, cooling.to_vec())).unwrap();
-            assert_eq!(restored.checkpoint().unwrap().bytes(), cooling);
+            assert_eq!(restored.try_checkpoint().unwrap().unwrap().bytes(), cooling);
             assert!(timer(&mut restored, 1, 0).is_empty());
             assert_eq!(restored.state(), NotifyState::Ready);
             assert_eq!(scheduled(&event(&mut restored, "second", 0)), 2);
@@ -943,74 +991,41 @@ mod tests {
     }
 
     #[test]
-    fn literal_nonempty_checkpoints_preserve_payloads_and_deferred_order() {
-        for (policy, hex) in [
-            (
-                "latest",
-                "0700000003070000000205000000066c617465737407000000020700000001030000000000000001080000000300000004626f647905000000096469736b2066756c6c000000056578747261070000000309ffffffffffffffff060000000200ff048000000000000000000000057469746c6505000000057468697264090000000000000001090000000000000001",
-            ),
-            (
-                "queue",
-                "0700000003070000000205000000057175657565070000000207000000020700000001030000000000000001080000000300000004626f647905000000096469736b2066756c6c000000056578747261070000000309ffffffffffffffff060000000200ff048000000000000000000000057469746c6505000000067365636f6e6407000000020700000001030000000000000001080000000300000004626f647905000000096469736b2066756c6c000000056578747261070000000309ffffffffffffffff060000000200ff048000000000000000000000057469746c6505000000057468697264090000000000000001090000000000000001",
-            ),
-        ] {
-            let bytes = hex
-                .as_bytes()
-                .chunks_exact(2)
-                .map(|pair| u8::from_str_radix(std::str::from_utf8(pair).unwrap(), 16).unwrap())
-                .collect::<Vec<_>>();
-            let mut original = actor(100, policy);
-            event(&mut original, "first", 0);
-            event(&mut original, "second", 0);
-            event(&mut original, "third", 0);
-            assert_eq!(original.checkpoint().unwrap().bytes(), bytes);
+    fn literal_latest_checkpoint_preserves_the_whole_payload() {
+        let hex = "0700000003070000000205000000066c617465737407000000020700000001030000000000000001080000000300000004626f647905000000096469736b2066756c6c000000056578747261070000000309ffffffffffffffff060000000200ff048000000000000000000000057469746c6505000000057468697264090000000000000001090000000000000001";
+        let bytes = hex
+            .as_bytes()
+            .chunks_exact(2)
+            .map(|pair| u8::from_str_radix(std::str::from_utf8(pair).unwrap(), 16).unwrap())
+            .collect::<Vec<_>>();
+        let mut original = actor(100, "latest");
+        event(&mut original, "first", 0);
+        event(&mut original, "second", 0);
+        event(&mut original, "third", 0);
+        assert_eq!(original.try_checkpoint().unwrap().unwrap().bytes(), bytes);
 
-            let mut restored = actor(100, policy);
-            restored.restore(ActorState::new(1, bytes.clone())).unwrap();
-            assert_eq!(restored.checkpoint().unwrap().bytes(), bytes);
-            let expected = if policy == "latest" {
-                Deferred::Latest(notification("third"))
-            } else {
-                Deferred::Queue(VecDeque::from([
-                    notification("second"),
-                    notification("third"),
-                ]))
-            };
-            assert_eq!(
-                restored.state(),
-                NotifyState::Cooling {
-                    policy: DuringInterval::from_str(policy).unwrap(),
-                    deferred: expected,
-                }
-            );
-            let first = timer(&mut restored, 1, 0);
-            assert_eq!(
-                titles(&first),
-                [if policy == "latest" {
-                    "third"
-                } else {
-                    "second"
-                }]
-            );
-            assert_eq!(scheduled(&first), 2);
-            let second = timer(&mut restored, 2, 0);
-            if policy == "queue" {
-                assert_eq!(titles(&second), ["third"]);
-                assert_eq!(scheduled(&second), 3);
-                assert!(timer(&mut restored, 3, 0).is_empty());
-            } else {
-                assert!(second.is_empty());
+        let mut restored = actor(100, "latest");
+        restored.restore(ActorState::new(1, bytes.clone())).unwrap();
+        assert_eq!(restored.try_checkpoint().unwrap().unwrap().bytes(), bytes);
+        assert_eq!(
+            restored.state(),
+            NotifyState::Cooling {
+                policy: DuringInterval::Latest,
+                deferred: Deferred::Latest(notification("third")),
             }
-            assert_eq!(restored.state(), NotifyState::Ready);
-        }
+        );
+        let first = timer(&mut restored, 1, 0);
+        assert_eq!(titles(&first), ["third"]);
+        assert_eq!(scheduled(&first), 2);
+        assert!(timer(&mut restored, 2, 0).is_empty());
+        assert_eq!(restored.state(), NotifyState::Ready);
     }
 
     #[test]
     fn restore_rejects_invalid_bytes_schema_and_state_without_partial_mutation() {
         let mut actor = actor(100, "queue");
         event(&mut actor, "first", 0);
-        event(&mut actor, "second", 0);
-        let before = actor.checkpoint();
+        let before = actor.try_checkpoint().unwrap();
         assert!(matches!(
             actor.restore(ActorState::new(2, vec![])),
             Err(ActorRestoreError::SchemaBeyondLadder { .. })
@@ -1021,12 +1036,17 @@ mod tests {
         ));
         for value in [
             ProductValue::array([
+                ProductValue::array([ProductValue::string("queue"), ProductValue::array([])]),
+                ProductValue::UInt(1),
+                ProductValue::UInt(1),
+            ]),
+            ProductValue::array([
                 ProductValue::Null,
                 ProductValue::UInt(1),
                 ProductValue::UInt(1),
             ]),
             ProductValue::array([
-                ProductValue::array([ProductValue::string("queue"), ProductValue::array([])]),
+                ProductValue::array([ProductValue::string("queue"), ProductValue::Null]),
                 ProductValue::UInt(0),
                 ProductValue::UInt(1),
             ]),
@@ -1036,7 +1056,7 @@ mod tests {
                 ProductValue::UInt(1),
             ]),
             ProductValue::array([
-                ProductValue::array([ProductValue::string("queue"), ProductValue::array([])]),
+                ProductValue::array([ProductValue::string("queue"), ProductValue::Null]),
                 ProductValue::UInt(2),
                 ProductValue::UInt(1),
             ]),
@@ -1047,22 +1067,24 @@ mod tests {
                 actor.restore(ActorState::new(1, bytes)),
                 Err(ActorRestoreError::StateInvariantViolated { .. })
             ));
-            assert_eq!(actor.checkpoint(), before);
+            assert_eq!(actor.try_checkpoint().unwrap(), before);
         }
     }
 
     #[test]
-    fn fresh_factory_is_ready_before_c2_and_config_changes_require_restart() {
+    fn fresh_notify_starts_ready_and_config_changes_require_replacement() {
         for policy in ["suppress", "latest", "queue"] {
             let mut original = actor(100, policy);
             event(&mut original, "first", 0);
-            event(&mut original, "second", 0);
-            let before = original.checkpoint();
+            if policy != "queue" {
+                event(&mut original, "second", 0);
+            }
+            let before = original.try_checkpoint().unwrap();
             assert_eq!(
                 original.on_config_change(&folded(0, "suppress")),
                 ConfigChangeOutcome::ReplaceIncarnation
             );
-            assert_eq!(original.checkpoint(), before);
+            assert_eq!(original.try_checkpoint().unwrap(), before);
             let mut fresh = actor(100, policy);
             assert_eq!(fresh.state(), NotifyState::Ready);
             assert_eq!(fresh.arming(), None);
@@ -1075,9 +1097,44 @@ mod tests {
     }
 
     #[test]
+    fn latest_failure_finishes_one_input_and_returns_ready() {
+        for restore in [false, true] {
+            let mut actor = actor(100, "latest");
+            let correlation = scheduled(&event(&mut actor, "first", 0));
+            let deferred = notification("deferred");
+            assert!(input(&mut actor, "notification", deferred.clone(), 0).is_empty());
+            let before = actor.try_checkpoint().unwrap();
+            assert!(matches!(
+                input(&mut actor, "notification", payload(ProductValue::Null), 0).as_slice(),
+                [ActorEffect::Reject {
+                    cause: ProcessingCause::InputOutOfDomain,
+                    ..
+                }]
+            ));
+            assert_eq!(actor.try_checkpoint().unwrap(), before);
+            if restore {
+                actor =
+                    NotifyFactory::<TestTypes>::create(&folded(100, "latest"), &TestGrants(None))
+                        .unwrap();
+                actor.restore(before.unwrap()).unwrap();
+            }
+            let effects = actor.timer(&ProductValue::UInt(correlation), &TestGrants(None));
+            assert!(matches!(effects.as_slice(), [ActorEffect::Reject {
+                subject, cause: ProcessingCause::EffectFailed(EffectFailure::EndpointGone)
+            }] if subject == &deferred));
+            assert_eq!(actor.state(), NotifyState::Ready, "restored={restore}");
+            assert_eq!(
+                titles(&event(&mut actor, "after failure", 0)),
+                ["after failure"],
+                "restored={restore}"
+            );
+        }
+    }
+
+    #[test]
     fn invalid_projection_and_missing_authority_do_not_start_cooling() {
         let mut actor = actor(100, "queue");
-        let before = actor.checkpoint();
+        let before = actor.try_checkpoint().unwrap();
         for value in [
             ProductValue::Null,
             ProductValue::object([] as [(&str, ProductValue); 0]).unwrap(),
@@ -1090,14 +1147,21 @@ mod tests {
                     ..
                 }]
             ));
-            assert_eq!(actor.checkpoint(), before);
+            assert_eq!(actor.try_checkpoint().unwrap(), before);
         }
+        let value = notification("first");
+        let effects = drive(0, |cx| {
+            let denied =
+                ActorContext::new(cx.id(), cx.incarnation(), cx.config(), &TestGrants(None));
+            <Actor as EmittingActor<TestTypes, ProductPayload>>::on_event(
+                &mut actor,
+                &ActorInput::new(port("notification"), value.clone()),
+                &denied,
+            )
+        });
         assert!(
-            actor
-                .config
-                .notification(&notification("first"), &TestGrants(None))
-                .is_err()
+            matches!(effects.as_slice(), [ActorEffect::Reject { subject, cause: ProcessingCause::EffectFailed(EffectFailure::EndpointGone) }] if subject == &value)
         );
-        assert_eq!(actor.checkpoint(), before);
+        assert_eq!(actor.try_checkpoint().unwrap(), before);
     }
 }

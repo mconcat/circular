@@ -1,3 +1,15 @@
+//! Logical Shell location references and deterministic default selection.
+//!
+//! This module implements only the path-independent portion of
+//! state and install references occupy distinct
+//! type spaces, catalogs admit at most one marked default, and the selector
+//! itself does not inspect discovery order or the working directory.
+//!
+//! It deliberately does not choose an OS path, open state, install an artifact,
+//! or run a daemon. The conventional logical
+//! reference used by an empty catalog is injected by the caller. Making that
+//! provider independent of the working directory and choosing its physical
+//! representation both remain the `SHELL-01B` stop-line.
 
 use std::collections::{BTreeMap, BTreeSet};
 

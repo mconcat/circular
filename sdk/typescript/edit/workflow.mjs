@@ -1,161 +1,240 @@
-/** Chat recovery -> SDK proposal -> explicit approval -> installed host execution. */
+/** Open an edit session from the daemon fold and judge or apply its SDK program. */
 import fs from 'node:fs';
 import path from 'node:path';
-import { createChatSession, emptySource, snapshotFromSession, validateState } from '../chat/launcher.mjs';
-import { EpochRunnerError } from '@circular/client/epoch-runner';
-import { diagnosticLine, executeProgram, loadProgram, openAuthoringSession, refusal } from '../chat/execution.mjs';
+import { executeProgram, judgeProgram, openAuthoringSession } from './execution.mjs';
+import { diagnosticLine, loadProgram, refusal } from './program.mjs';
+import { acceptedSnapshot, copyProgram, replaceCurrent, snapshotFromSession, writeCurrent } from './current.mjs';
 import { commitsAfter, cutOf, deltaSummary, openCommits } from '../cli/commit-delta.mjs';
-import { harnessRow } from '../chat/harnesses.mjs';
-import { bindingProgram } from '../chat/harness-instructions.mjs';
-import { CHAT_DIRECTORY } from '../chat/defaults.mjs';
-import { currentFileSource } from '../chat/current-file.mjs';
+import { pipelineTarget, requireState, UsageError } from '../cli/common.mjs';
+import { siteOf, standingRow, withSession } from '../cli/session.mjs';
+
+export const EDIT_DIRECTORY = 'edit';
 
 const write = (file, body) => fs.writeFileSync(file, body, { mode: 0o600, flag: 'wx' });
 
 export function currentFile(directory) {
-  for (const relative of ['current.ts', 'current/main.ts', 'main.ts']) {
+  for (const relative of ['current.ts', 'current/main.ts']) {
     if (fs.existsSync(path.join(directory, relative))) return path.join(directory, relative);
   }
-  throw Object.assign(new Error('chat recovery code is absent; open a new session to regenerate current from the daemon'),
+  throw Object.assign(new Error('The current recovery copy is missing. Open a new session to regenerate it from the daemon.'),
     { code: 'CURRENT_RECOVERY_ABSENT' });
 }
 
-/**
- * Writes the program standing now where the session keeps it: current.ts, or current/ when it has
- * scope modules. It is a projection of the fold, so it is replaced after every commit and never
- * edited in place. The genesis skeleton that stood in for it goes with it.
- */
-export function replaceCurrent(directory, standing) {
-  fs.rmSync(path.join(directory, 'current'), { recursive: true, force: true });
-  fs.rmSync(path.join(directory, 'current.ts'), { force: true });
-  const skeleton = path.join(directory, 'main.ts');
-  if (fs.existsSync(skeleton) && fs.readFileSync(skeleton, 'utf8') === currentFileSource(emptySource, null)) fs.rmSync(skeleton);
-  if (!standing) return null;
-  if (standing.program?.modules.size > 1) return copyProgram(standing.program, path.join(directory, 'current'), 'main.ts', { cursor: standing.cursor });
-  write(path.join(directory, 'current.ts'), currentFileSource(standing.source, standing.program ? standing.cursor : null));
-  return path.join(directory, 'current.ts');
-}
-
-/** The file an edit starts from: the change to make, never a copy of what stands. */
-function changeProgram(currentName) {
-  return `// Write only the change you intend; everything you do not mention stays as it is.\n`
-    + `// ${currentName} is the pipeline standing now. It is read-only and is regenerated after each approval.\n`
-    + `// Import the actors you refer to from "circular:current", for example:\n`
-    + `//   import { name } from "circular:current";\n`;
-}
-
-export function copyProgram(program, directory, entryName, origin = null) {
-  fs.mkdirSync(directory, { recursive: true, mode: 0o700 });
-  for (const [module, bytes] of program.modules) {
-    const destination = path.join(directory, module === program.entry ? entryName : module);
-    fs.mkdirSync(path.dirname(destination), { recursive: true, mode: 0o700 });
-    write(destination, origin ? currentFileSource(bytes, origin.cursor) : bytes);
+function readOpenedCursor(directory) {
+  try {
+    const header = fs.readFileSync(currentFile(directory), 'utf8').slice(0, 160);
+    const match = /^\/\/ Pipeline at journal commit (\d+),/.exec(header);
+    return match ? BigInt(match[1]) : null;
+  } catch {
+    return null;
   }
-  return path.join(directory, entryName);
 }
 
-export async function templateTask(template) {
-  if (!template) return '';
-  if (!['agent-session-monitor', 'incident-autopilot'].includes(template)) throw new Error(`unknown template: ${template}`);
-  return (await import(`../templates/${template}/edit-task.mjs`)).task;
+/** The file an edit session writes its change in, and the program `--session` applies when `--program` is absent. */
+export const PROPOSAL = 'proposal.ts';
+
+function startingProposal(currentName, isEmpty = false) {
+  return `// Write only the changes you intend. Anything you leave out stays as it is.\n`
+    + `// ${currentName} is a read-only copy of the current pipeline. It is regenerated after each approval.\n`
+    + (isEmpty
+      ? `// This pipeline is currently empty. Import actor constructors from "@circular/core", for example:\n`
+        + `//   import { tap, timer } from "@circular/core";\n`
+        + `//   export const tick = timer({ every: 5000n });\n`
+        + `//   export const out = tick.tap();\n`
+      : `// Import existing actors from "circular:current" (and new constructors from "@circular/core"), for example:\n`
+        + `//   import { name } from "circular:current";\n`);
 }
 
-export function selectEditHarness(current, options) {
-  if (options.rollback) return null;
-  const report = current.agentHarnesses;
-  if (report?.status !== 'reported') {
-    if (options.dryRun) return null;
-    throw new Error(`agent.harnesses unavailable: ${report?.diagnostic ?? 'daemon bindings were not read'}; connect to the daemon before running edit`);
+function privateDirectory(directory) {
+  try { fs.mkdirSync(directory, { mode: 0o700 }); }
+  catch (error) { if (error.code !== 'EEXIST') throw error; }
+  const stat = fs.lstatSync(directory);
+  if (!stat.isDirectory() || stat.isSymbolicLink() || stat.uid !== process.getuid() || (stat.mode & 0o7777) !== 0o700) {
+    throw new Error(`unsafe edit session directory: ${directory}`);
   }
-  const binding = report.bindings.find(binding => binding.name === options.harness);
-  if (!binding) throw new Error(`--harness ${JSON.stringify(options.harness)} is not bound; agent.harnesses reports: ${report.bindings.map(binding => JSON.stringify(binding.name)).join(', ') || '(none)'}`);
-  return { program: options.harnessBin ?? bindingProgram(binding) };
 }
 
-export async function createEditSession(options, dependencies = {}) {
-  const task = await templateTask(options.template);
-  const opened = await createChatSession(options, { ...dependencies, selectHarness: selectEditHarness });
-  const baseline = currentFile(opened.directory);
-  const currentName = path.relative(opened.directory, baseline);
-  const empty = opened.actors === 0;
-  const proposal = path.join(opened.directory, 'proposal.ts');
-  write(proposal, empty ? emptySource : changeProgram(currentName));
-  const relative = path.relative(opened.directory, proposal);
-  const permissions = harnessRow(options.harness).editPermissions ?? '';
-  const where = empty ? `Write the first program in ${relative}.\n`
-    : `Write only the change in ${relative}. ${currentName} is the pipeline standing now: read it, but do not copy it into ${relative} or edit it; it is read-only and is regenerated after each approval.\nImport the actors you refer to from "circular:current" and declare only what is new or different.\n`;
-  const instructions = `\nEdit task (these approval rules govern this edit session):\n${permissions}${task}\n${options.instruction ?? 'Review the current SDK code and prepare the requested change.'}\n\n${where}Save code only during the harness turn. The user reviews the program before execution.\nDo not run deploy.mjs or contact the daemon during the proposal turn.\nAfter approval, run node deploy.mjs --approve --program ${relative}; the parent CLI also accepts --session with --approve.\nThe installed host performs admission and BeginEpoch -> ValidateEpoch -> CommitEpoch.\nOmitting an actor from a program does not retire it: use the existing SDK current handles for explicit removal.\n`;
-  fs.appendFileSync(path.join(opened.directory, 'first-message.md'), instructions);
-  write(path.join(opened.directory, 'deploy.mjs'), `import { main } from ${JSON.stringify(new URL('./cli.mjs', import.meta.url).href)};\nprocess.exitCode = await main(['--state', ${JSON.stringify(options.state)}, '--session', import.meta.dirname, ...process.argv.slice(2)]);\n`);
-  return { ...opened, current: baseline, proposal };
+async function readCurrent(state, pipeline, notice = () => {}) {
+  const target = pipelineTarget(pipeline);
+  const row = await withSession(state, daemon => standingRow(
+    daemon,
+    rows => rows.findLast(item => siteOf(item) === pipeline) ?? null,
+    () => notice(`waiting to see whether pipeline ${pipeline} reaches the standing state`),
+  ), { target: { kind: 'Daemon' } });
+  const readOnly = row?.execution === 'retired' || row?.execution === 'retiring';
+  if (readOnly) {
+    notice(`note: pipeline ${pipeline} is ${row.execution} (read-only; edits cannot be deployed)`);
+  }
+  const standing = await withSession(state, snapshotFromSession, { target });
+  return { ...standing, readOnly };
 }
 
-export function sessionDirectory(state, directory) {
-  const root = path.join(validateState(state), CHAT_DIRECTORY) + path.sep;
+function assertWritableSession(session, pipeline) {
+  const roles = session?.established?.roles;
+  if (Array.isArray(roles) && !roles.some(role => Array.isArray(role) && role[0] === 2n)) {
+    throw Object.assign(
+      new Error(`pipeline ${pipeline ?? ''} is retired and read-only; edits cannot be deployed (code 38)`.replace(/\s+/g, ' ')),
+      { code: 38 },
+    );
+  }
+}
+
+export async function createEditSession({ state, pipeline }, dependencies = {}) {
+  state = requireState({ state });
+  const standing = await (dependencies.readCurrent ?? readCurrent)(state, pipeline, dependencies.notice);
+  const parent = path.join(state, EDIT_DIRECTORY);
+  privateDirectory(parent);
+  const stamp = (dependencies.now?.() ?? new Date()).toISOString().replaceAll(':', '-');
+  let directory = path.join(parent, stamp);
+  for (let collision = 1; ; collision++) {
+    try { fs.mkdirSync(directory, { mode: 0o700 }); break; }
+    catch (error) {
+      if (error.code !== 'EEXIST') throw error;
+      directory = path.join(parent, `${stamp}-${collision}`);
+    }
+  }
+  const current = replaceCurrent(directory, standing);
+  const proposal = path.join(directory, PROPOSAL);
+  const isEmpty = standing.actors === 0;
+  write(proposal, startingProposal(path.relative(directory, current), isEmpty));
+  return { directory, current, proposal, ...(standing.readOnly ? { readOnly: true } : {}) };
+}
+
+export function sessionDirectory(state, directory, argument) {
+  const root = path.join(requireState({ state }), EDIT_DIRECTORY) + path.sep;
   const actual = fs.realpathSync(directory);
-  if (!actual.startsWith(root)) throw new Error('--session must be inside this state\'s chat directory');
+  if (!actual.startsWith(root)) {
+    if (!argument) throw new Error(`--session must be inside ${root}`);
+    const operand = argument === '--rollback' ? 'a file' : 'a directory';
+    throw Object.assign(new UsageError(`${argument} must name ${operand} inside ${root}`), { argument });
+  }
   const stat = fs.statSync(actual);
   if (!stat.isDirectory() || stat.uid !== process.getuid() || (stat.mode & 0o777) !== 0o700) {
-    throw new Error('session must be an owned directory with mode 0700');
+    const message = 'the session directory must belong to the current user and have mode 0700';
+    if (!argument) throw new Error(message);
+    throw Object.assign(new UsageError(`${argument}: ${message}`), { argument });
   }
   return actual;
 }
 
 export function rollbackProgram(state, file) {
   const actual = fs.realpathSync(file);
-  const directory = sessionDirectory(state, path.dirname(actual));
+  const directory = sessionDirectory(state, path.dirname(actual), '--rollback');
   if (path.basename(actual) !== 'current.ts' || !fs.existsSync(path.join(directory, 'committed.txt'))) {
     throw new Error('--rollback requires the preserved current.ts from a committed approval');
   }
   return actual;
 }
 
-export async function approveProgram({ state, directory, file, approve }, dependencies = {}) {
-  if (approve !== true) throw new Error('deployment requires --approve');
+/**
+ * Judges a saved program the way its approval would, without recording it in the pipeline journal. The
+ * program runs through the installed host as it does for --approve, at a fresh authoring snapshot, and
+ * its commands go to the daemon's `authoring.edit-admission` query instead of an edit. A refusal throws
+ * with the diagnostics an approval would have got. This writes no file.
+ */
+export async function dryRunProgram({ state, pipeline, directory, file }, dependencies = {}) {
   directory = sessionDirectory(state, directory);
   const program = loadProgram(file, directory);
-  const session = await (dependencies.openSession ?? openAuthoringSession)(state);
-  let committed = false, rollback, submitted, standingFile;
+  const session = await (dependencies.openSession ?? openAuthoringSession)(state, pipeline);
   try {
+    assertWritableSession(session, pipeline);
+    const result = await judgeProgram(session, program, await session.authoringSnapshot([], 256));
+    if (result.status !== 'admitted') throw refusal(result.diagnostics);
+    return result;
+  } finally {
+    await session.goodbye().catch(() => session.close());
+  }
+}
+
+export async function approveProgram({ state, pipeline, directory, file, approve, ifUnauthored, prepare }, dependencies = {}) {
+  if (approve !== true) throw new Error('deployment requires --approve');
+  function readProgram() {
+    directory = sessionDirectory(state, directory);
+    return loadProgram(file, directory);
+  }
+  let program = prepare ? undefined : readProgram();
+  const open = dependencies.openSession ?? openAuthoringSession;
+  const sessions = [];
+  const reopen = async () => {
+    const opened = await open(state, pipeline);
+    sessions.push(opened);
+    return opened;
+  };
+  let session = await reopen();
+  let committed = false, history, rollback, submitted, standingFile;
+  try {
+    assertWritableSession(session, pipeline);
     const snapshot = await session.authoringSnapshot([], 256);
-    const commits = await openCommits(session, cutOf(snapshot));
+    const accepted = acceptedSnapshot(snapshot);
+    if (ifUnauthored && accepted.anchor.authoringRevision.kind === 'At') {
+      return { committed: false, authoringRevision: 'At' };
+    }
+    const openedCursor = !prepare && directory ? readOpenedCursor(directory) : null;
+    const currentCursor = accepted.anchor.cursor;
+    const advancedSinceOpen = openedCursor !== null && typeof currentCursor === 'bigint' && currentCursor !== openedCursor;
+    const advanceNote = advancedSinceOpen
+      ? { advancedSinceOpen: true, openedAtCommit: String(openedCursor), appliedAtCommit: String(currentCursor) }
+      : {};
+    if (prepare) {
+      ({ directory, file } = await prepare());
+      program = readProgram();
+    }
+    const written = path.dirname(fs.realpathSync(file)) === directory
+      ? [...program.modules.keys()].map(module => path.join(directory, module)) : [];
+    let commits = await openCommits(session, cutOf(snapshot));
     const current = await snapshotFromSession({
       authoringSnapshot: async () => snapshot,
       exchange: (...args) => session.exchange(...args),
-    });
-    const history = fs.mkdtempSync(path.join(directory, 'approval-'));
-    const recovered = current.program ?? { entry: 'main.ts', modules: new Map([['main.ts', current.source]]) };
-    rollback = copyProgram(recovered, history, 'current.ts', { cursor: current.program ? current.cursor : null });
+    }, { explicitDefaults: true });
+    history = fs.mkdtempSync(path.join(directory, 'approval-'));
+    rollback = copyProgram(current.program, history, 'current.ts', { cursor: current.cursor });
     submitted = copyProgram(program, path.join(history, 'submitted'), program.entry);
-    const result = await (dependencies.executeProgram ?? executeProgram)(session, program, snapshot);
+    const result = await (dependencies.executeProgram ?? executeProgram)(session, program, snapshot, { openSession: reopen, skipEmpty: true });
+    if (result.status === 'unchanged') {
+      commits.feed?.release();
+      fs.rmSync(history, { recursive: true, force: true });
+      history = undefined;
+      return { committed: false, unchanged: true, current: currentFile(directory), program: file, ...advanceNote };
+    }
     if (result.status === 'unknown') {
-      throw Object.assign(new EpochRunnerError('EPOCH_COMMIT_UNKNOWN', result.diagnostics.map(d => diagnosticLine(d)).join('; ')),
-        { commitUnknown: true, commitId: result.commitId });
+      const code = 'EDIT_LOST_UNKNOWN';
+      throw Object.assign(new Error(`${code}: ${result.diagnostics.map(d => diagnosticLine(d)).join('; ')}`),
+        { code, commitUnknown: true, commitId: result.commitId });
     }
     if (result.status !== 'committed') throw refusal(result.diagnostics);
     committed = true;
-    write(path.join(history, 'committed.txt'), 'Approved SDK program committed. current.ts is the pre-execution recovery copy.\n');
-    let standing;
-    try { standing = await snapshotFromSession(session); }
-    catch (error) {
-      replaceCurrent(directory, null);
-      error.code = 'CURRENT_RECONSTRUCTION_FAILED';
-      throw error;
+    if (result.session !== undefined && result.session !== session) {
+      commits.feed?.release();
+      session = result.session;
+      commits = await openCommits(session, cutOf(snapshot));
     }
-    standingFile = replaceCurrent(directory, standing);
-    const delta = deltaSummary(await commitsAfter(session, commits, { sent: result.commit }));
+    write(path.join(history, 'committed.txt'), 'The approved SDK program was committed. current.ts contains the recovery copy from before the program ran.\n');
+    const adopted = result.adoption.status === 'adopted';
+    if (adopted) for (const module of written) fs.rmSync(module, { force: true });
+    const { standing, file: nextCurrentFile } = await writeCurrent(directory, session);
+    standingFile = nextCurrentFile;
+    const proposal = path.join(directory, PROPOSAL);
+    if (adopted && written.length > 0 && path.join(directory, program.entry) === proposal) {
+      write(proposal, startingProposal(path.relative(directory, standingFile)));
+    }
+    const delta = deltaSummary(await commitsAfter(session, commits, { sent: result.commit }),
+      { before: current.portFacts, after: standing.portFacts });
     if (result.adoption.status !== 'adopted') {
       throw Object.assign(new Error(`commit accepted; adoption ${result.adoption.status} (code ${result.adoption.code})`),
         { code: result.adoption.code, adoption: result.adoption });
     }
-    return { committed: true, current: standingFile, previous: rollback, program: submitted, delta };
+    return { committed: true, current: standingFile, previous: rollback, program: submitted, delta, ...advanceNote };
   } catch (error) {
     error.commitAccepted = committed;
     if (committed) {
       error.current = standingFile ?? null;
       error.previous = rollback;
       error.program = submitted;
+    } else if (history !== undefined && !error.commitUnknown) {
+      fs.rmSync(history, { recursive: true, force: true });
     }
     throw error;
-  } finally { await session.goodbye().catch(() => session.close()); }
+  } finally {
+    await Promise.all(sessions.map(opened => opened.goodbye().catch(() => opened.close())));
+  }
 }

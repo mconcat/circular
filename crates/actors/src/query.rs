@@ -3,14 +3,11 @@ use std::error::Error;
 use std::fmt;
 
 use circular_core::{BudgetExhausted, EvaluationBudget, Value};
-use circular_expr::{ConfigPath, Segment};
 
-use crate::capabilities::{Capability, Condition};
+use crate::capabilities::Capability;
 use crate::ports::{Arity, InletSpec, OutletSpec, PortId, Side};
 use crate::spec::ActorSpec;
 use crate::types::Flow;
-
-pub const ERROR_PORT_NAME: &str = "_error";
 
 pub const TIMER_PORT_NAME: &str = "_timer";
 
@@ -72,7 +69,7 @@ impl fmt::Display for StaticPortQueryError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::DynamicRulesRequireConfigFold => {
-                formatter.write_str("dynamic port rules require the unresolved plan-config fold")
+                formatter.write_str("dynamic port rules require the actor's configuration")
             }
             Self::MultiplePrimaryPorts(side) => {
                 write!(formatter, "more than one primary {side} port")
@@ -173,6 +170,18 @@ pub fn resolve_static_port<'a>(
     }
 }
 
+#[must_use]
+pub fn bypass_ports(actor_type: crate::ActorType) -> Option<(PortId, PortId)> {
+    let spec = crate::get(actor_type);
+    let inlet = resolve_static_port(spec, StaticPortRequest::Default { side: Side::Inlet })
+        .ok()
+        .flatten()?;
+    let outlet = resolve_static_port(spec, StaticPortRequest::Default { side: Side::Outlet })
+        .ok()
+        .flatten()?;
+    (inlet.ty() == outlet.ty()).then(|| (inlet.id().clone(), outlet.id().clone()))
+}
+
 fn default_inlet(ports: &[InletSpec]) -> Result<Option<StaticPort<'_>>, StaticPortQueryError> {
     let mut primary = ports.iter().filter(|port| port.primary());
     match (primary.next(), primary.next()) {
@@ -200,69 +209,17 @@ pub fn requires(
 ) -> Result<Vec<Capability>, BudgetExhausted> {
     let mut required = Vec::new();
     for rule in spec.requires() {
-        if condition_holds(rule.condition(), config, budget)? {
+        if rule.condition().holds(config, Some(budget))? {
             required.push(rule.capability());
         }
     }
     Ok(required)
 }
 
-pub fn derived_error_port(
-    spec: &ActorSpec,
-    config: &Value,
-    budget: &mut EvaluationBudget,
-) -> Result<Option<PortId>, BudgetExhausted> {
-    Ok((!requires(spec, config, budget)?.is_empty()).then(|| {
-        PortId::try_derived(ERROR_PORT_NAME.to_owned())
-            .expect("the canonical derived error port name is valid")
-    }))
-}
-
-pub fn derived_error_port_for_empty_config(
-    spec: &ActorSpec,
-    budget: &mut EvaluationBudget,
-) -> Result<Option<PortId>, BudgetExhausted> {
-    let config = Value::object(std::iter::empty::<(&str, Value)>())
-        .expect("empty config has no duplicate keys");
-    derived_error_port(spec, &config, budget)
-}
-
-fn condition_holds(
-    condition: &Condition,
-    config: &Value,
-    budget: &mut EvaluationBudget,
-) -> Result<bool, BudgetExhausted> {
-    match condition {
-        Condition::Always => Ok(true),
-        Condition::ConfigPresent(path) => Ok(value_at(config, path).is_some()),
-        Condition::ConfigEquals { at, value } => value_at(config, at).map_or(Ok(false), |actual| {
-            actual.strict_eq_with_budget(value, budget)
-        }),
-    }
-}
-
-fn value_at<'a>(root: &'a Value, path: &ConfigPath) -> Option<&'a Value> {
-    let mut current = root;
-    for segment in path.segments() {
-        current = match segment {
-            Segment::Key(key) => current.as_object()?.get(key)?,
-            Segment::Index(index) => {
-                let index = usize::try_from(*index).ok()?;
-                current.as_array()?.get(index)?
-            }
-        };
-    }
-    Some(current)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{ActorType, get};
-
-    fn empty_config() -> Value {
-        Value::object(std::iter::empty::<(&str, Value)>()).expect("empty object is unique")
-    }
+    use crate::{ActorType, Condition, ConfigPath, get};
 
     #[test]
     fn fixture_defaults_come_from_registered_fixed_ports() {
@@ -308,24 +265,6 @@ mod tests {
     }
 
     #[test]
-    fn error_port_is_derived_from_active_requirements_only() {
-        let config = empty_config();
-        let mut budget = EvaluationBudget::new(std::num::NonZeroUsize::new(1).unwrap());
-        assert_eq!(
-            derived_error_port(get(ActorType::FixtureTap), &config, &mut budget)
-                .expect("the fixture profile does not evaluate a composite equality")
-                .expect("fixture tap has active external requirements")
-                .as_str(),
-            "_error"
-        );
-        assert!(
-            derived_error_port(get(ActorType::FixtureMap), &config, &mut budget)
-                .expect("the fixture profile does not evaluate a composite equality")
-                .is_none()
-        );
-    }
-
-    #[test]
     fn config_equality_cannot_bypass_the_shared_budget() {
         let config = Value::Array(vec![Value::Null, Value::Bool(true)]);
         let condition = Condition::ConfigEquals {
@@ -333,11 +272,47 @@ mod tests {
             value: config.clone(),
         };
         let mut short = EvaluationBudget::new(std::num::NonZeroUsize::new(1).unwrap());
-        assert!(condition_holds(&condition, &config, &mut short).is_err());
+        assert!(condition.holds(&config, Some(&mut short)).is_err());
 
         let mut exact = EvaluationBudget::new(std::num::NonZeroUsize::new(2).unwrap());
-        assert_eq!(condition_holds(&condition, &config, &mut exact), Ok(true));
+        assert_eq!(condition.holds(&config, Some(&mut exact)), Ok(true));
         assert_eq!(exact.remaining(), 0);
+    }
+
+    #[test]
+    fn an_absent_inlet_names_what_does_exist() {
+        let spec = crate::get(crate::ActorType::Text);
+        let config = circular_runtime::FoldedConfig::minted(
+            crate::ActorType::Text,
+            circular_core::Value::object([(
+                "text".to_owned(),
+                circular_core::Value::string("hello"),
+            )])
+            .unwrap(),
+        );
+
+        let absent = answer_endpoint(spec, &config, Side::Inlet, &port("in")).unwrap();
+        let EndpointAnswer::Absent { available } = absent else {
+            panic!("`in` is not an inlet of this actor");
+        };
+        assert_eq!(
+            available.iter().map(PortId::as_str).collect::<Vec<_>>(),
+            ["bang", "set"]
+        );
+
+        for name in ["bang", "set"] {
+            assert!(
+                answer_endpoint(spec, &config, Side::Inlet, &port(name))
+                    .unwrap()
+                    .exists(),
+                "{name}"
+            );
+        }
+        assert!(
+            !answer_endpoint(spec, &config, Side::Outlet, &port("set"))
+                .unwrap()
+                .exists()
+        );
     }
 
     #[test]

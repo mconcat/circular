@@ -36,7 +36,7 @@ pub enum ScrubError {
 impl fmt::Display for ScrubError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         let diagnostic = match self {
-            Self::InvalidAttribute => "OTLP attribute shape is not classifiable",
+            Self::InvalidAttribute => "unrecognized OTLP attribute shape",
             Self::InvalidAttributeKey => "OTLP attribute key is not a string",
             Self::InvalidDroppedAttributesCount => {
                 "OTLP droppedAttributesCount is not an unsigned integer"

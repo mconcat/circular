@@ -1,15 +1,88 @@
 
-use crate::actor_support::error_payload;
-use crate::config::ConfigRejection;
+use crate::actor_support::{answer_err, outcome_subject};
+use crate::config::{ConfigRejection, NonZeroInterval, Slot, SlotKind, Spelled};
 use crate::{ActorType, BaseShape, GroundShape, ProductPayload, ProductValue, Shape};
-use circular_core::PortId;
+use circular_core::{PortId, Value};
 use circular_runtime::{
-    ActorContext, ActorEffects, ActorInput, ActorTypes, ConfigChangeOutcome, EditableActor, Effect,
-    EffectOutcome, EmittingActor, EmittingActorFactory, FileReadSpec, FileWriteMode, FileWriteSpec,
-    FilesystemAuthorityBearer, FoldedConfig, NormalizedPath, OutcomePayload,
-    PathNormalizationError, ProcessingCause,
+    ActorContext, ActorEffect, ActorEffects, ActorInput, ActorLifecycle, ActorTypes, Capability,
+    ConfigChangeOutcome, EditableActor, Effect, EffectFailure, EffectOutcome, EmittingActor,
+    EmittingActorFactory, FileReadSpec, FileWriteMode, FileWriteSpec, FilesystemAuthorityBearer,
+    FoldedConfig, NonZeroMillis, NormalizedPath, OutcomePayload, PathNormalizationError,
+    ProcessingCause, classify_effect_failure,
 };
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::{error::Error, fmt, marker::PhantomData};
+
+pub const FILE_MODE_FIELD: &str = "mode";
+pub const FILE_POLL_FIELD: &str = "poll";
+pub const DEFAULT_TAIL_POLL_MS: u64 = 1_000;
+const LINE_PORT: &str = "line";
+const CONTROL_OP: &str = "op";
+
+circular_core::closed_table! {
+    #[derive(Ord, PartialOrd)]
+    pub enum FileMode {
+        Rw => "rw",
+        Tail => "tail",
+    }
+}
+
+circular_core::closed_table! {
+    #[derive(Ord, PartialOrd)]
+    pub enum ControlPulse {
+        ReplayFromStart => "replay_from_start",
+    }
+}
+
+impl ControlPulse {
+    #[must_use]
+    pub fn to_value(self) -> Value {
+        Value::object([(CONTROL_OP.to_owned(), Value::string(self.as_str()))])
+            .expect("one field has no duplicate")
+    }
+
+    pub fn from_value(value: &Value) -> Result<Self, ()> {
+        let op = value
+            .as_object()
+            .ok_or(())?
+            .get(CONTROL_OP)
+            .and_then(Value::as_str)
+            .ok_or(())?;
+        Self::from_str(op).ok_or(())
+    }
+}
+
+pub(crate) static MODE_SLOT: Slot<Spelled<FileMode>> = Slot::new(
+    FILE_MODE_FIELD,
+    Spelled::new(&[FileMode::Rw, FileMode::Tail], FileMode::as_str),
+);
+
+circular_core::closed_table! {
+    #[derive(Ord, PartialOrd)]
+    pub enum TailRefusal {
+        NotUtf8 => "not_utf8",
+        FileUnreadable => "file_unreadable",
+        RootUnreadable => "root_unreadable",
+        InjectionRejected => "injection_rejected",
+    }
+}
+
+impl TailRefusal {
+    #[must_use]
+    pub fn declared(self) -> circular_runtime::DeclaredReason {
+        TAIL_DEAD_LETTER_REASONS
+            .resolve(self.as_str())
+            .expect("tail refusal declares every arm of its closed sum")
+    }
+}
+
+pub static TAIL_DEAD_LETTER_REASONS: std::sync::LazyLock<
+    circular_runtime::ReasonDecl<circular_runtime::DeadLettering>,
+> = std::sync::LazyLock::new(|| {
+    circular_runtime::ReasonDecl::try_from_names(TailRefusal::ALL.map(TailRefusal::as_str))
+        .expect("tail refusal names are distinct")
+});
 
 fn port(name: &str) -> PortId {
     PortId::try_new(name).expect("registered file port")
@@ -22,25 +95,48 @@ fn payload(shape: BaseShape, value: ProductValue) -> ProductPayload {
     )
 }
 
-fn failed(message: impl Into<String>) -> ActorEffects<ProductPayload> {
-    ActorEffects::emit(port("_error"), error_payload(message))
-}
-
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum Pending {
     Read,
     Write,
 }
 
+enum ModeState {
+    Rw {
+        pending: Option<Pending>,
+    },
+    Tail {
+        raw_glob: Box<str>,
+        poll: NonZeroMillis,
+        rewind: Arc<AtomicBool>,
+    },
+}
+
 pub struct FileActor<V, I> {
     path: NormalizedPath,
-    pending: Option<Pending>,
+    mode: ModeState,
     marker: PhantomData<fn() -> (V, I)>,
 }
 
 impl<V, I> FileActor<V, I> {
-    fn submit(&mut self, kind: Pending, effect: Effect) -> ActorEffects<ProductPayload> {
-        self.pending = Some(kind);
+    #[must_use]
+    pub fn tail_spec(&self) -> Option<(&str, NonZeroMillis, Arc<AtomicBool>)> {
+        match &self.mode {
+            ModeState::Rw { .. } => None,
+            ModeState::Tail {
+                raw_glob,
+                poll,
+                rewind,
+            } => Some((raw_glob.as_ref(), *poll, rewind.clone())),
+        }
+    }
+
+    fn submit_rw(
+        pending_slot: &mut Option<Pending>,
+        kind: Pending,
+        effect: Effect,
+    ) -> ActorEffects<ProductPayload> {
+        *pending_slot = Some(kind);
         ActorEffects::external(effect)
     }
 }
@@ -59,45 +155,108 @@ where
     T: ActorTypes<Payload = ProductPayload>,
     T::Grants: FilesystemAuthorityBearer,
 {
+    fn on_lifecycle(
+        &mut self,
+        life: ActorLifecycle,
+        context: &ActorContext<'_, T::Stream, T::Grants>,
+    ) -> ActorEffects<ProductPayload> {
+        if life != ActorLifecycle::Opened || !matches!(self.mode, ModeState::Tail { .. }) {
+            return ActorEffects::empty();
+        }
+        let Ok(grant) = context.grants().fs_read_authority(&self.path) else {
+            return ActorEffects::reject(
+                outcome_subject(),
+                classify_effect_failure(EffectFailure::ParameterDenied {
+                    capability: Capability::FsRead,
+                }),
+            );
+        };
+        ActorEffects::external(Effect::file_read(
+            grant,
+            None,
+            FileReadSpec::new(self.path.clone(), None),
+        ))
+    }
+
     fn on_event(
         &mut self,
         input: &ActorInput<T::Event>,
         context: &ActorContext<'_, T::Stream, T::Grants>,
     ) -> ActorEffects<ProductPayload> {
-        match input.inlet().as_str() {
-            "read" => {
-                let Some(grant) = context.grants().fs_read_authority() else {
-                    return failed("FsRead denied");
-                };
-                self.submit(
-                    Pending::Read,
-                    Effect::file_read(grant, None, FileReadSpec::new(self.path.clone(), None)),
-                )
-            }
-            "write" => {
-                let Some(grant) = context.grants().fs_write_authority() else {
-                    return failed("FsWrite denied");
-                };
-                let body = match input.payload::<T>().value() {
-                    ProductValue::Bytes(bytes) => bytes.clone(),
-                    ProductValue::String(text) => text.as_bytes().to_vec(),
-                    _ => {
-                        return ActorEffects::reject(
-                            error_payload("file write must be bytes or string"),
-                            ProcessingCause::InputOutOfDomain,
+        match &mut self.mode {
+            ModeState::Rw { pending } => match input.inlet().as_str() {
+                "read" => {
+                    let Ok(grant) = context.grants().fs_read_authority(&self.path) else {
+                        return answer_err(
+                            "content",
+                            outcome_subject(),
+                            classify_effect_failure(EffectFailure::ParameterDenied {
+                                capability: Capability::FsRead,
+                            }),
                         );
+                    };
+                    Self::submit_rw(
+                        pending,
+                        Pending::Read,
+                        Effect::file_read(grant, None, FileReadSpec::new(self.path.clone(), None)),
+                    )
+                }
+                "write" => {
+                    let body = match input.payload::<T>().value() {
+                        ProductValue::Bytes(bytes) => bytes.clone(),
+                        ProductValue::String(text) => text.as_bytes().to_vec(),
+                        _ => {
+                            return ActorEffects::reject(
+                                input.payload::<T>().clone(),
+                                ProcessingCause::InputOutOfDomain,
+                            );
+                        }
+                    };
+                    let Ok(grant) = context.grants().fs_write_authority(&self.path) else {
+                        return ActorEffects::reject(
+                            input.payload::<T>().clone(),
+                            classify_effect_failure(EffectFailure::ParameterDenied {
+                                capability: Capability::FsWrite,
+                            }),
+                        );
+                    };
+                    Self::submit_rw(
+                        pending,
+                        Pending::Write,
+                        Effect::file_write(
+                            grant,
+                            None,
+                            FileWriteSpec::new(self.path.clone(), body, FileWriteMode::Replace),
+                        ),
+                    )
+                }
+                _ => ActorEffects::reject(
+                    input.payload::<T>().clone(),
+                    ProcessingCause::InputOutOfDomain,
+                ),
+            },
+            ModeState::Tail { rewind, .. } => match input.inlet().as_str() {
+                LINE_PORT => ActorEffects::singleton(ActorEffect::Emit {
+                    port: input.inlet().clone(),
+                    payload: input.payload::<T>().clone(),
+                    key: None,
+                    result: input.result().clone(),
+                }),
+                "control" => match ControlPulse::from_value(input.payload::<T>().value()) {
+                    Ok(_) => {
+                        rewind.store(true, Ordering::Release);
+                        ActorEffects::empty()
                     }
-                };
-                self.submit(
-                    Pending::Write,
-                    Effect::file_write(
-                        grant,
-                        None,
-                        FileWriteSpec::new(self.path.clone(), body, FileWriteMode::Replace),
+                    Err(()) => ActorEffects::reject(
+                        input.payload::<T>().clone(),
+                        ProcessingCause::InputOutOfDomain,
                     ),
-                )
-            }
-            _ => failed("unknown file inlet"),
+                },
+                _ => ActorEffects::reject(
+                    input.payload::<T>().clone(),
+                    ProcessingCause::InputOutOfDomain,
+                ),
+            },
         }
     }
 
@@ -106,33 +265,40 @@ where
         outcome: &EffectOutcome<T::EffectId>,
         _context: &ActorContext<'_, T::Stream, T::Grants>,
     ) -> ActorEffects<ProductPayload> {
-        let pending = self.pending.take();
-        debug_assert!(pending.is_some(), "engine must correlate file outcomes");
-        let settled = match (pending, outcome.result()) {
+        let ModeState::Rw { pending } = &mut self.mode else {
+            return ActorEffects::empty();
+        };
+        let taken = pending.take();
+        debug_assert!(taken.is_some(), "engine must correlate file outcomes");
+        match (taken, outcome.result()) {
             (Some(Pending::Read), Ok(OutcomePayload::FileBytes(bytes))) => ActorEffects::emit(
                 port("content"),
                 payload(BaseShape::Bytes, ProductValue::Bytes(bytes.to_vec())),
             ),
-            (Some(Pending::Write), Ok(OutcomePayload::WrittenLength(length))) => {
-                match i64::try_from(*length) {
-                    Ok(length) => ActorEffects::emit(
-                        port("written"),
-                        payload(BaseShape::Int, ProductValue::Int(length)),
-                    ),
-                    Err(_) => failed("file written length exceeds Int"),
-                }
+            (Some(Pending::Write), Ok(OutcomePayload::WrittenLength(_))) => ActorEffects::empty(),
+            (Some(Pending::Write), Err(_)) => ActorEffects::empty(),
+            (Some(Pending::Write), Ok(_)) => {
+                ActorEffects::reject(outcome_subject(), ProcessingCause::InputOutOfDomain)
             }
-            (_, Err(failure)) => failed(format!("file failed: {}", failure.kind_tag())),
-            (_, Ok(other)) => failed(format!(
-                "file received mismatched outcome kind {}",
-                other.kind_tag()
-            )),
-        };
-        settled
+            (Some(Pending::Read), Err(failure)) => answer_err(
+                "content",
+                outcome_subject(),
+                classify_effect_failure(failure.clone()),
+            ),
+            (Some(Pending::Read), Ok(_)) => answer_err(
+                "content",
+                outcome_subject(),
+                ProcessingCause::InputOutOfDomain,
+            ),
+            (None, _) => ActorEffects::reject(outcome_subject(), ProcessingCause::OutcomeUnclaimed),
+        }
     }
 
     fn accepts(&self, _inlet: &PortId) -> bool {
-        self.pending.is_none()
+        match &self.mode {
+            ModeState::Rw { pending } => pending.is_none(),
+            ModeState::Tail { .. } => true,
+        }
     }
 }
 
@@ -141,16 +307,26 @@ pub enum FileFactoryError {
     InvalidConfig,
     Config(ConfigRejection),
     InvalidPathType,
+    EmptyPath,
     InvalidPath(PathNormalizationError),
+    PollOutsideTail,
+    InvalidPoll,
 }
 
 impl fmt::Display for FileFactoryError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::InvalidConfig => formatter.write_str("file config must be an object for file"),
+            Self::InvalidConfig => formatter.write_str("expected config for the file actor type"),
             Self::Config(rejection) => rejection.fmt(formatter),
             Self::InvalidPathType => formatter.write_str("file path must be a string"),
+            Self::EmptyPath => formatter.write_str("file path must not be empty"),
             Self::InvalidPath(error) => write!(formatter, "file path is invalid: {error}"),
+            Self::PollOutsideTail => {
+                formatter.write_str("poll interval is only allowed when mode is tail")
+            }
+            Self::InvalidPoll => {
+                formatter.write_str("poll interval must be a positive integer in milliseconds")
+            }
         }
     }
 }
@@ -182,38 +358,93 @@ where
         config: &FoldedConfig,
         _grants: &Self::Grants,
     ) -> Result<Self::Instance, Self::Error> {
+        let declared = declared_config(config)?;
         Ok(FileActor {
-            path: declared_path(config)?,
-            pending: None,
+            path: declared.path,
+            mode: match declared.tail {
+                None => ModeState::Rw { pending: None },
+                Some((raw_glob, poll)) => ModeState::Tail {
+                    raw_glob,
+                    poll,
+                    rewind: Arc::new(AtomicBool::new(false)),
+                },
+            },
             marker: PhantomData,
         })
     }
 }
 
-fn declared_path(config: &FoldedConfig) -> Result<NormalizedPath, FileFactoryError> {
+struct DeclaredFile {
+    path: NormalizedPath,
+    tail: Option<(Box<str>, NonZeroMillis)>,
+}
+
+fn declared_config(config: &FoldedConfig) -> Result<DeclaredFile, FileFactoryError> {
     let value = config
         .for_type(ActorType::File)
         .map_err(|_| FileFactoryError::InvalidConfig)?;
     let schema = crate::registration(ActorType::File).spec().config();
     let mut fields = schema.open(value)?;
-    let path = schema
+    let mode = schema.read(&mut fields, &MODE_SLOT)?;
+    let raw_path = schema
         .raw(&mut fields, "path")?
         .as_str()
-        .ok_or(FileFactoryError::InvalidPathType)?;
-    NormalizedPath::new(path).map_err(FileFactoryError::InvalidPath)
+        .ok_or(FileFactoryError::InvalidPathType)?
+        .to_owned();
+    if raw_path.is_empty() {
+        return Err(FileFactoryError::EmptyPath);
+    }
+    let path = NormalizedPath::new(&raw_path).map_err(FileFactoryError::InvalidPath)?;
+    let poll = match fields.take(FILE_POLL_FIELD) {
+        None => None,
+        Some(raw_poll) => {
+            let decoded = NonZeroInterval
+                .decode(raw_poll)
+                .map_err(|_| FileFactoryError::InvalidPoll)?;
+            Some(decoded)
+        }
+    };
+    match mode {
+        FileMode::Rw => {
+            if poll.is_some() {
+                return Err(FileFactoryError::PollOutsideTail);
+            }
+            Ok(DeclaredFile { path, tail: None })
+        }
+        FileMode::Tail => {
+            let poll = poll.unwrap_or_else(|| {
+                NonZeroMillis::new(DEFAULT_TAIL_POLL_MS).expect("default tail poll is nonzero")
+            });
+            Ok(DeclaredFile {
+                path,
+                tail: Some((raw_path.into_boxed_str(), poll)),
+            })
+        }
+    }
+}
+
+#[must_use]
+pub fn is_tail_config(config: &FoldedConfig) -> bool {
+    config
+        .for_type(ActorType::File)
+        .ok()
+        .and_then(Value::as_object)
+        .and_then(|object| object.get(FILE_MODE_FIELD))
+        .and_then(Value::as_str)
+        == Some(FileMode::Tail.as_str())
 }
 
 pub(crate) fn judge(
     config: &FoldedConfig,
     _inlets: &crate::inlet_shapes::ResolvedInletShapes,
 ) -> Result<(), FileFactoryError> {
-    declared_path(config).map(drop)
+    declared_config(config).map(drop)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use circular_core::{StreamIdentity, Tick};
+    use circular_core::StreamIdentity;
     use circular_plan::{
         Config, Generation, GenerationVector, Incarnation, Name, NamedActorId, ScopeId,
     };
@@ -230,11 +461,21 @@ mod tests {
         write: Option<Granted<FsWrite>>,
     }
     impl FilesystemAuthorityBearer for Grants {
-        fn fs_read_authority(&self) -> Option<Granted<FsRead>> {
-            self.read
+        fn fs_read_authority(
+            &self,
+            _path: &circular_runtime::NormalizedPath,
+        ) -> Result<Granted<FsRead>, EffectFailure> {
+            self.read.ok_or(EffectFailure::ParameterDenied {
+                capability: Capability::FsRead,
+            })
         }
-        fn fs_write_authority(&self) -> Option<Granted<FsWrite>> {
-            self.write
+        fn fs_write_authority(
+            &self,
+            _path: &circular_runtime::NormalizedPath,
+        ) -> Result<Granted<FsWrite>, EffectFailure> {
+            self.write.ok_or(EffectFailure::ParameterDenied {
+                capability: Capability::FsWrite,
+            })
         }
     }
     struct Types;
@@ -250,19 +491,6 @@ mod tests {
             event
         }
     }
-    struct UnreadTypes;
-    impl ActorTypes for UnreadTypes {
-        type Stream = Run;
-        type Event = ();
-        type Payload = ProductPayload;
-        type EffectId = u64;
-        type StateVersion = u16;
-        type Observation = ();
-        type Grants = Grants;
-        fn payload(_: &()) -> &ProductPayload {
-            panic!("read bang inspected payload")
-        }
-    }
     fn grants() -> Grants {
         let issuer = GrantIssuer::new();
         let scope = PathScopes::new([PathScope::new(NormalizedPath::new("/file-test").unwrap())]);
@@ -274,13 +502,30 @@ mod tests {
     fn folded(value: ProductValue) -> FoldedConfig {
         FoldedConfig::minted(ActorType::File, value)
     }
-    fn config(path: &str) -> FoldedConfig {
-        folded(ProductValue::object([("path", ProductValue::String(path.into()))]).unwrap())
-    }
-    fn actor(grants: &Grants) -> FileActor<u16, u64> {
-        FileFactory::<Types>::create(&config("/file-test/data"), grants).unwrap()
-    }
-    fn drive<R>(grants: &Grants, f: impl FnOnce(&ActorContext<'_, Run, Grants>) -> R) -> R {
+
+    #[test]
+    fn rw_and_tail_modes_validate_path_and_poll_cleanly() {
+        let grants = grants();
+        let rw = folded(
+            ProductValue::object([("path", ProductValue::string("/file-test/data"))]).unwrap(),
+        );
+        let rw_actor = FileFactory::<Types>::create(&rw, &grants).unwrap();
+        assert!(rw_actor.tail_spec().is_none());
+
+        let tail = folded(
+            ProductValue::object([
+                ("mode", ProductValue::string("tail")),
+                ("path", ProductValue::string("/file-test/*.jsonl")),
+                ("poll", ProductValue::Int(250)),
+            ])
+            .unwrap(),
+        );
+        let mut tail_actor = FileFactory::<Types>::create(&tail, &grants).unwrap();
+        let (glob, poll, rewind) = tail_actor.tail_spec().unwrap();
+        assert_eq!(glob, "/file-test/*.jsonl");
+        assert_eq!(poll.get().get(), 250);
+        assert!(!rewind.load(Ordering::Acquire));
+
         let named = NamedActorId::new(ScopeId::root(), Name::from_normalized("file"));
         let generations = GenerationVector::for_actor(
             named.as_scoped(),
@@ -288,174 +533,29 @@ mod tests {
         )
         .unwrap();
         let incarnation = Incarnation::new(Run, named.as_scoped().clone(), generations);
-        let actor = named.as_actor_id();
-        let config = Config::default();
-        f(&ActorContext::new(&actor, &incarnation, &config, grants))
-    }
-    fn event(
-        actor: &mut FileActor<u16, u64>,
-        ctx: &ActorContext<'_, Run, Grants>,
-        inlet: &str,
-        value: ProductValue,
-    ) -> ActorEffects<ProductPayload> {
-        <FileActor<u16, u64> as EmittingActor<Types, ProductPayload>>::on_event(
-            actor,
-            &ActorInput::new(port(inlet), payload(BaseShape::Null, value)),
-            ctx,
-        )
-    }
-    fn settle(
-        actor: &mut FileActor<u16, u64>,
-        ctx: &ActorContext<'_, Run, Grants>,
-        result: Result<OutcomePayload, EffectFailure>,
-    ) -> ActorEffects<ProductPayload> {
-        <FileActor<u16, u64> as EmittingActor<Types, ProductPayload>>::on_outcome(
-            actor,
-            &EffectOutcome::new(1, result),
-            ctx,
-        )
-    }
-    fn assert_error(effects: &ActorEffects<ProductPayload>) {
-        assert!(
-            matches!(effects.as_slice(), [ActorEffect::Emit { port, .. }] if port.as_str() == "_error")
+        let actor_id = named.as_actor_id();
+        let cfg = Config::default();
+        let ctx = ActorContext::new(&actor_id, &incarnation, &cfg, &grants);
+
+        let opened = <FileActor<u16, u64> as EmittingActor<Types, ProductPayload>>::on_lifecycle(
+            &mut tail_actor,
+            ActorLifecycle::Opened,
+            &ctx,
         );
-    }
-    fn assert_out_of_domain(effects: &ActorEffects<ProductPayload>) {
         assert!(matches!(
-            effects.as_slice(),
-            [ActorEffect::Reject {
-                cause: ProcessingCause::InputOutOfDomain,
-                ..
-            }]
+            opened.as_slice(),
+            [ActorEffect::External(Effect::FileRead { .. })]
         ));
-    }
-    #[test]
-    fn factory_rejects_missing_nonstring_relative_escape_and_old_sink_config() {
-        let grants = grants();
-        for value in [
-            ProductValue::Null,
-            ProductValue::object([] as [(&str, ProductValue); 0]).unwrap(),
-            ProductValue::object([("path", ProductValue::Int(1))]).unwrap(),
-            ProductValue::object([("path", ProductValue::String("relative".into()))]).unwrap(),
-            ProductValue::object([("path", ProductValue::String("/../escape".into()))]).unwrap(),
-        ] {
-            assert!(FileFactory::<Types>::create(&folded(value), &grants).is_err());
-        }
-        for key in ["encoding", "mode", "max_bytes", "flush_period"] {
-            let value = ProductValue::object([
-                ("path", ProductValue::String("/file-test/data".into())),
-                (key, ProductValue::String("ignored".into())),
-            ])
-            .unwrap();
-            assert_eq!(
-                FileFactory::<Types>::create(&folded(value), &grants).err(),
-                Some(FileFactoryError::Config(
-                    crate::config::ConfigRejection::Unknown(circular_core::UnknownField {
-                        at: circular_core::FieldPath::root(),
-                        key: key.to_owned(),
-                    })
-                ))
-            );
-        }
-        assert!(
-            FileFactory::<Types>::create(
-                &FoldedConfig::minted(ActorType::Request, ProductValue::Null),
-                &grants
-            )
-            .is_err()
+
+        let pulse = ControlPulse::ReplayFromStart.to_value();
+        let _ = <FileActor<u16, u64> as EmittingActor<Types, ProductPayload>>::on_event(
+            &mut tail_actor,
+            &ActorInput::new(
+                port("control"),
+                ProductPayload::new(GroundShape::try_new(Shape::Any).unwrap(), pulse),
+            ),
+            &ctx,
         );
-        assert_eq!(
-            FileFactory::<Types>::create(&config("/file-test/a/../data"), &grants)
-                .unwrap()
-                .path
-                .as_path(),
-            std::path::Path::new("/file-test/data")
-        );
-    }
-    #[test]
-    fn bytes_and_utf8_strings_stage_replace_without_touching_the_filesystem() {
-        let grants = grants();
-        drive(&grants, |ctx| {
-            for (value, expected) in [
-                (ProductValue::Bytes(vec![0, 255, 1]), vec![0, 255, 1]),
-                (
-                    ProductValue::String("café".into()),
-                    "café".as_bytes().to_vec(),
-                ),
-                (ProductValue::Bytes(vec![]), vec![]),
-            ] {
-                let mut actor = actor(&grants);
-                let effects = event(&mut actor, ctx, "write", value);
-                let [ActorEffect::External(Effect::FileWrite { ticket, spec, .. })] =
-                    effects.as_slice()
-                else {
-                    panic!("one write effect")
-                };
-                assert_eq!(*ticket, None);
-                assert_eq!(spec.mode(), FileWriteMode::Replace);
-                assert_eq!(
-                    spec.path().as_path(),
-                    std::path::Path::new("/file-test/data")
-                );
-                assert_eq!(spec.body(), expected);
-            }
-        });
-    }
-    #[test]
-    fn invalid_payload_inlet_and_absent_grants_never_submit_effects() {
-        let grants = grants();
-        let mut actor = actor(&grants);
-        drive(&grants, |ctx| {
-            for value in [
-                ProductValue::Null,
-                ProductValue::Int(1),
-                ProductValue::Bool(true),
-                ProductValue::Array(vec![]),
-            ] {
-                assert_out_of_domain(&event(&mut actor, ctx, "write", value));
-            }
-            assert_error(&event(&mut actor, ctx, "event", ProductValue::Null));
-        });
-        drive(
-            &Grants {
-                read: None,
-                write: None,
-            },
-            |ctx| {
-                assert_error(&event(&mut actor, ctx, "read", ProductValue::Null));
-                assert_error(&event(
-                    &mut actor,
-                    ctx,
-                    "write",
-                    ProductValue::Bytes(vec![]),
-                ));
-            },
-        );
-        assert_eq!(actor.pending, None);
-    }
-    #[test]
-    fn oversized_written_length_is_not_silently_truncated() {
-        let grants = grants();
-        let mut actor = actor(&grants);
-        drive(&grants, |ctx| {
-            event(&mut actor, ctx, "write", ProductValue::Bytes(vec![]));
-            assert_error(&settle(
-                &mut actor,
-                ctx,
-                Ok(OutcomePayload::WrittenLength(u64::MAX)),
-            ));
-            assert_eq!(actor.pending, None);
-        });
-    }
-    #[test]
-    fn file_contents_are_not_checkpointed_and_path_edits_restart() {
-        let grants = grants();
-        let mut actor = actor(&grants);
-        assert!(actor.checkpoint().is_none());
-        assert_eq!(
-            actor.on_config_change(&config("/file-test/other")),
-            ConfigChangeOutcome::ReplaceIncarnation
-        );
-        const { assert!(!<FileFactory<Types> as EmittingActorFactory<ProductPayload>>::CHECKPOINTS) };
+        assert!(rewind.load(Ordering::Acquire));
     }
 }

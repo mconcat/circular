@@ -1,5 +1,6 @@
 
-import { observeActors } from './scene.mjs';
+import { observeActors, observedNodes } from './scene.mjs';
+import { actorColumns, readInlets, recordedArrivalsText } from './arrivals.mjs';
 import { codeText, reasonText } from './reasons.mjs';
 import { recordValue } from './record-text.mjs';
 import { DETAIL, NAMES, wordsHTML } from './tier.mjs';
@@ -41,12 +42,17 @@ export function factHTML(name, fact, tier) {
   if ('spark' in fact) return `<canvas class="viewer-spark glance-spark"${at} width="480" height="130" aria-label="${escape(fact.spark)}"></canvas>`;
   if ('count' in fact) return `<p class="glance-words"${at}><b${liveAttribute(fact)}>${escape(fact.count)}</b>${fact.unit !== undefined ? escape(fact.unit)
     : ` ${tier === NAMES ? escape(fact.noun) : words(fact.noun)}`}</p>`;
-  if ('words' in fact) return `<p class="glance-words"${at}>${tier === NAMES ? escape(fact.words) : words(fact.words)}</p>`;
+  if ('words' in fact) return `<p class="glance-words"${at}>${tier === NAMES ? escape(fact.words) : words(fact.whole ?? fact.words)}</p>`;
   return `<p class="glance-reading${fact.lead ? ' lead' : ''}"${at}>${fact.caption ? `<small>${escape(fact.caption)}</small> ` : ''}<span${liveAttribute(fact)}>${escape(fact.reading)}</span></p>`;
 }
+const cellMarkup = new WeakMap();
 const glanceCells = (glance, node, tier, t, source) => {
   const cells = glance.cells(node, t, source);
-  return glance[tier].filter(name => cells[name]).map(name => [name, factHTML(name, cells[name], tier)]);
+  let held = cellMarkup.get(cells);
+  if (!held) { held = new Map(); cellMarkup.set(cells, held); }
+  const names = glance[tier], key = `${tier}:${names.join()}`;
+  if (!held.has(key)) held.set(key, names.filter(name => cells[name]).map(name => [name, factHTML(name, cells[name], tier)]));
+  return held.get(key);
 };
 export const glanceHTML = (glance, node, tier, t = Infinity, source) =>
   `<div class="glance">${glanceCells(glance, node, tier, t, source).map(([, html]) => html).join('')}</div>`;
@@ -112,14 +118,12 @@ export function writeFacts(line, facts) {
 }
 export const empty = (code, action = '', tier = DETAIL, mark = '') =>
   `<div class="empty-state" data-reason="${escape(codeText(code))}"${styleAt(tier, '', 'gap:0')}>${mark}<span${styleAt(tier, '', `${ROW};${ONE_LINE}`)}>${escape(reasonText(code))}</span>${action}</div>`;
-export const EMPTY_MARKS = Object.freeze({ projects: 'Layers', outputs: 'ArrowUpRight', inspector: 'MousePointer2' });
+export const EMPTY_MARKS = Object.freeze({ projects: 'Layers', outputs: 'ArrowUpRight' });
 const iconMarkup = shape => shape ? `<svg class="icon" aria-hidden="true" viewBox="0 0 24 24">${shape.map(([tag, attrs]) =>
   `<${tag} ${Object.entries(attrs).map(([k, v]) => `${k}="${escape(v)}"`).join(' ')}></${tag}>`).join('')}</svg>` : '';
 export const objectMembers = availability => availability?.kind === 'Known'
   && availability.flow.item.kind === 'Object' ? availability.flow.item.fields : [];
-export const declaredCapacity = n => n?.config?.queue_capacity ?? null;
-export const capacityText = n => String(declaredCapacity(n) ?? 'undeclared');
-export const bytesText = bytes => bytes == null ? '—' : bytes >= 1024 ? (bytes / 1024).toFixed(1) + ' kB' : bytes + ' B';
+export const bytesText = bytes => bytes == null ? '—' : bytes >= 1024 ? (bytes / 1024).toFixed(1) + ' KiB' : bytes + ' B';
 
 export function formatReading(recorded, { fixed = false, label = '' } = {}) {
   const value = typeof recorded?.value === 'bigint' && Object.keys(recorded).length === 1 ? recorded.value : recorded;
@@ -170,7 +174,7 @@ export function durationMs(text, unit = 'ms') {
 export const durationUnitSelect = (name, unit, label) => `<select class="config-unit" name="${escape(name)}" data-duration-unit aria-label="${escape(label)} unit">`
   + DURATION_UNITS.map(([u]) => `<option value="${u}"${u === unit ? ' selected' : ''}>${u}</option>`).join('') + '</select>';
 
-export function formatTime(recorded, spell = globalThis.window?.studyTimeFormat, describe = globalThis.window?.studyTimeTitle) {
+export function formatTime(recorded, spell, describe) {
   const reading = formatReading(recorded);
   if (!reading || !/^\d+$/.test(reading.full)) return null;
   const seconds = Number(reading.full) / 1000, ms = `${reading.full} ms`;
@@ -188,7 +192,7 @@ export function formatRate(counted, code = null) {
   return { ...count, title: `${count.full} ${count.full === '1' ? 'arrival' : 'arrivals'} recorded in the last ${RATE_SECONDS} s of recorded time`, code: null };
 }
 
-export function draw(canvas, values, paint = globalThis.window?.StudyPaint) {
+export function draw(canvas, values, paint) {
   const ctx = canvas.getContext('2d'), w = canvas.width, h = canvas.height,
     max = Math.max(4, ...values.filter(v => v != null)) * 1.15;
   ctx.clearRect(0, 0, w, h);
@@ -220,7 +224,23 @@ export function draw(canvas, values, paint = globalThis.window?.StudyPaint) {
 
 const refusal = (code, detail) => Object.assign(new Error(code), { code, ...detail });
 
-export function viewRegistry(descriptors) {
+export const actorConfig = node => node?.declaration?.config ?? node?.config;
+export const choiceConfig = node => node?.meantConfig ?? actorConfig(node);
+const valueAtPath = (config, path) => {
+  let value = config;
+  for (const key of path) value = value?.[key];
+  return value;
+};
+const matchesDefault = (rule, actorType, config) => typeof rule === 'string' ? rule === actorType
+  : rule.actorType === actorType && rule.config.every(condition => {
+    const value = valueAtPath(config, condition.path);
+    return (!Object.hasOwn(condition, 'present') || (value !== undefined) === condition.present)
+      && (!Object.hasOwn(condition, 'equals') || value === condition.equals);
+  });
+const eligible = (entry, type, config) => !entry.when || entry.when.some(rule => matchesDefault(rule, type, config));
+const readsActor = (entry, node) => node.viewKind?.kind === entry.kind
+  || Boolean(entry.when && eligible(entry, node.type, choiceConfig(node)));
+export function viewRegistry(descriptors, surfaceRows = () => []) {
   const entries = new Map();
   for (const descriptor of descriptors) {
     if (entries.has(descriptor.kind)) throw refusal('VIEW_KIND_DUPLICATE', { kind: descriptor.kind });
@@ -234,34 +254,69 @@ export function viewRegistry(descriptors) {
   const registry = {
     has: kind => typeof kind === 'string' && entries.has(kind),
     of: kind => entries.get(kind) ?? entries.get('basic'),
-    defaultFor(actorType) {
-      for (const [kind, entry] of entries) if (entry.defaultFor.includes(actorType)) return { kind, code: null };
+    accepts: (kind, type, config) => entries.has(kind) && eligible(entries.get(kind), type, config),
+    defaultFor(actorType, config) {
+      for (const [kind, entry] of entries) if (eligible(entry, actorType, config) && entry.defaultFor.some(rule => matchesDefault(rule, actorType, config))) return { kind, code: null };
       return undefined;
     },
+    readsLeftOut: (declared, actorType, config) => [...entries.values()].filter(entry => !declared || entry.kind === declared)
+      .some(entry => [...(entry.when ?? []), ...(declared ? [] : entry.defaultFor)]
+        .some(rule => typeof rule !== 'string' && rule.actorType === actorType
+          && rule.config.some(condition => valueAtPath(config, condition.path) === undefined))),
     kinds: () => [...entries.keys()],
     all: () => [...entries.values()],
-    choices(type, declared, shown) {
-      return [...entries.values()].filter(entry => entry.kind === shown || entry.defaultFor.includes(type)
-        || entry.reads?.every(key => declared?.includes(key))).map(entry => entry.kind);
+    choices(type, declared, shown, node) {
+      const config = choiceConfig(node);
+      return [...entries.values()].filter(entry => eligible(entry, type, config) && (entry.kind === shown || entry.defaultFor.some(rule => matchesDefault(rule, type, config))
+        || entry.reads?.every(key => declared?.includes(key))
+        || node?.out?.some(([, flow]) => flow?.kind === 'Available' && entry.acceptsOutput?.(flow.flow.shape))))
+        .map(entry => entry.kind);
     },
     page(graph, page, only) {
       if (!page) return graph;
-      return observeActors(graph, node => registry.of(node.viewKind?.kind).page?.(node, page), only);
+      return observeActors(graph, node => {
+        let patch;
+        for (const entry of entries.values()) {
+          if (!entry.page || !readsActor(entry, node)) continue;
+          const facts = entry.page(node, page);
+          if (facts) {
+            patch = { ...patch, ...facts };
+            node = { ...node, ...facts };
+          }
+        }
+        return patch;
+      }, only);
     },
-    async read(session, graph, page) {
+    async read(session, graph, page, lens, wireRows) {
       for (const entry of entries.values())
-        if (entry.read) graph = await entry.read(session, graph, page, node => node.viewKind?.kind === entry.kind);
-      return graph;
+        if (entry.read) graph = await entry.read(session, graph, page, node => readsActor(entry, node), lens);
+      const answers = await registry.inlets(session, graph, page, undefined, wireRows);
+      return observeActors(graph, node => answers.get(node.id));
+    },
+    async inlets(session, graph, page, batch, wireRows) {
+      const nodes = observedNodes(graph, batch?.touched), columns = batch?.columns ?? actorColumns(page);
+      const rows = new Map();
+      const surfacePage = batch && graph.exportMounts?.length
+        ? { ...page, items: nodes.flatMap(node => columns.get(node.id) ?? []) } : page;
+      const surface = batch ? { ...graph, nodes, journalPage: surfacePage } : graph;
+      for (const [id, requested] of surfaceRows(surface, surfacePage, registry))
+        rows.set(id, [...(rows.get(id) ?? []), ...requested]);
+      return readInlets(session, nodes, node => {
+        const column = { ...page, items: columns.get(node.id) ?? [] };
+        const canvas = registry.of(node.viewKind?.kind)?.inlets?.(node, column), surface = rows.get(node.id);
+        return canvas || surface ? [...(canvas ?? []), ...(surface ?? [])] : undefined;
+      }, batch?.columns, wireRows);
     },
     rows: () => Math.max(0, ...[...entries.values()].map(entry => entry.rows ?? 0)),
-    viewOf: (declared, actorType) => viewOf(declared, actorType, registry),
+    viewOf: (declared, actorType, config) => viewOf(declared, actorType, registry, config),
   };
   return Object.freeze(registry);
 }
 
-export const viewOf = (declared, actorType, registry) =>
-  declared ? (registry.has(declared) ? { kind: declared, code: null } : { kind: 'basic', code: 'VIEW_KIND_UNREGISTERED' })
-    : registry.defaultFor(actorType) ?? { kind: 'basic', code: 'VIEW_ACTOR_TYPE_UNREGISTERED' };
+export const viewOf = (declared, actorType, registry, config) =>
+  declared ? (registry.accepts(declared, actorType, config) ? { kind: declared, code: null }
+    : { kind: 'basic', code: registry.has(declared) ? 'VIEW_ACTOR_TYPE_UNREGISTERED' : 'VIEW_KIND_UNREGISTERED' })
+    : registry.defaultFor(actorType, config) ?? { kind: 'basic', code: 'VIEW_ACTOR_TYPE_UNREGISTERED' };
 
 export function renderView(views, n, own = {}, selected = n.viewKind, tier = DETAIL, accepts = true) {
   const { kind, code } = selected;
@@ -269,106 +324,3 @@ export function renderView(views, n, own = {}, selected = n.viewKind, tier = DET
   return `<div class="node-viewer" data-viewer="${escape(kind)}"${code ? ` data-reason="${escape(code)}"` : ''}>${body}${code ? `<div class="viewer-message">${escape(reasonText(code))}</div>` : ''}</div>`;
 }
 
-const WHOLE = Object.freeze({ tier: DETAIL, scale: 1 });
-
-export function liveViewers(views, win = globalThis.window) {
-  const select = node => {
-    if (node.viewKind) return node.viewKind;
-    const declared = node.viewer || node.view;
-    return viewOf(declared, declared ? undefined : node.type, views);
-  };
-  const set = (el, key, value) => {
-    const target = el.querySelector(`[data-live="${key}"]`);
-    if (target && target.textContent !== value) target.textContent = value;
-  };
-  const observation = (n, t, rate) => win.StudySource.observation(n, t, rate);
-  const hosts = n => win.document.querySelectorAll(`[data-view-host="${n.id}"]`);
-  const projection = (el, node) => el.viewProjection?.() ?? { node, source: win.StudySource };
-  const drawnAt = (el, drawn) => el.viewProjection ? WHOLE : drawn;
-  function paint(el, n, t, rate, records, source) {
-    const obs = source.observation(n, t, rate(n.id, t));
-    const rateReading = source.arrivalsIn
-      ? formatRate(source.arrivalsIn(n.id, t - RATE_SECONDS, t))
-      : formatReading(obs.value, { fixed: true, label: 'events / s' });
-    set(el, 'rate', rateReading?.text ?? '—');
-    const rateSlot = el.querySelector('[data-live="rate"]');
-    if (rateSlot) rateSlot.title = rateReading?.title ?? reasonText('READ_UNAVAILABLE');
-    set(el, 'bytes', bytesText(n.preview?.bytes));
-    const canvas = el.querySelector('.viewer-spark');
-    if (canvas) {
-      const history = Array.from({ length: 40 }, (_, i) => {
-        const at = Math.max(0, t - (39 - i) * 0.2);
-        return source.observation(n, at, rate(n.id, at)).value ?? null;
-      });
-      draw(canvas, history, win.StudyPaint);
-    }
-    const rows = el.querySelectorAll('.tools-table .viewer-table-row');
-    if (rows.length && obs.activeTool !== undefined)
-      rows.forEach((r, i) => {
-        r.classList.toggle('current', i === obs.activeTool % rows.length);
-        r.lastElementChild.textContent = i === obs.activeTool % rows.length ? 'active' : 'idle';
-      });
-    const recordRows = el.querySelectorAll('.records-table .viewer-table-row');
-    if (recordRows.length) {
-      const arrivals = records(n.id).filter(r => r.event === 'actor_arrival');
-      recordRows.forEach((r, i) => {
-        const arrival = arrivals[i];
-        r.firstElementChild.textContent = arrival ? '#' + arrival.index : '—';
-        r.lastElementChild.textContent = arrival ? arrival.value?.kind || 'arrival' : '';
-      });
-    }
-  }
-  const writer = (view, drawn) => drawn.tier !== DETAIL && view.glance
-    ? (el, node, t, source) => writeGlance(el, view.glance, node, t, source, drawn.tier) : view.update;
-  function update(el, n, t = win.StudySource.head ?? 0, { rate = () => 0, records = () => [], drawn = WHOLE } = {}) {
-    const { node, source } = projection(el, n);
-    const view = views.of(select(node).kind), paintsOnly = source.paintsOnly;
-    const at = drawnAt(el, drawn), write = writer(view, at);
-    if (!paintsOnly && at.tier !== DETAIL && view.glance) write?.(el, node, t, source, at);
-    if (paintsOnly || view.tick !== 'replace') paint(el, node, t, rate, records, source);
-    if (!paintsOnly && (at.tier === DETAIL || !view.glance)) write?.(el, node, t, source, at);
-  }
-  let last = -1;
-  return {
-    render(n, own = {}, tier = DETAIL, accepts = true) {
-      return renderView(views, n, own, select(n), tier, accepts);
-    },
-    select,
-    choices: (n, declared) => views.choices(n.type, declared, select(n).kind).map(kind => [kind, kind]),
-    capacity: capacityText,
-    declaredCapacity,
-    formatReading,
-    formatDuration,
-    formatTime,
-    durationShown,
-    durationMs,
-    durationUnitName,
-    durationUnitSelect,
-    drawSpark: draw,
-    empty: (code, action = '', frame) => empty(code, action, DETAIL, iconMarkup(win.ICONS?.[EMPTY_MARKS[frame]])),
-    traits: kind => views.has(kind) ? views.of(kind).traits : Object.freeze({}),
-    size: n => views.of(select(n).kind).size,
-    kinds: () => views.kinds(),
-    update,
-    tick(nodes, t, rate, force = false, records = () => [], drawn = WHOLE) {
-      const due = force || !(t >= last && t - last < 0.2);
-      if (due) last = t;
-      for (const n of nodes) {
-        for (const el of hosts(n)) {
-          const { node, source } = projection(el, n);
-          const view = views.of(select(node).kind), policy = source.paintsOnly ? 'painter' : view.tick ?? 'painter';
-          const at = drawnAt(el, drawn), write = writer(view, at), first = at.tier !== DETAIL && Boolean(view.glance);
-          const writes = !(policy === 'painter' || !write || (policy === 'paced' && !due));
-          if (writes && first) write(el, node, t, source, at);
-          if (due && policy !== 'replace') paint(el, node, t, rate, records, source);
-          if (writes && !first) write(el, node, t, source, at);
-        }
-      }
-    },
-    draw(nodes, t, rate, records = () => [], drawn = WHOLE) {
-      for (const n of nodes) for (const el of hosts(n)) update(el, n, t, { rate, records, drawn });
-    },
-    reset: () => { last = -1; },
-    observation,
-  };
-}

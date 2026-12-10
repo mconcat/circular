@@ -8,10 +8,11 @@ use std::collections::BTreeSet;
 use std::error::Error;
 use std::fmt;
 
-use circular_core::{BaseShape, NonZeroTicks, Shape, Value};
+use circular_core::{BaseShape, Boundary, Ceilings, NonZeroTicks, Shape, Value};
 
 use crate::wire_value::{WireError, exhausted, object_from_value, take};
 
+/// Canonical type-expression nesting ceiling.
 pub const PORT_SHAPE_MAX_DEPTH: usize = 16;
 /// Canonical object-shape width ceiling.
 pub const PORT_OBJECT_MAX_FIELDS: usize = 64;
@@ -94,8 +95,18 @@ impl fmt::Display for PortTypeCodecError {
 impl Error for PortTypeCodecError {}
 
 pub fn encode_port_shape(shape: &PortShape) -> Result<Value, PortTypeCodecError> {
-    validate_port_shape(shape, 0)?;
+    validate_port_shape(shape, 0, None)?;
     encode_port_shape_unchecked(shape)
+}
+
+/// Recorded payload shapes use the same arms as declarations, with value bounds.
+pub fn encode_payload_shape(shape: &PortShape) -> Result<Value, PortTypeCodecError> {
+    validate_port_shape(shape, 0, Some(Ceilings::for_boundary(Boundary::Journal)))?;
+    encode_port_shape_unchecked(shape)
+}
+
+pub fn decode_payload_shape(value: Value) -> Result<PortShape, PortTypeCodecError> {
+    decode_port_shape_at(value, 0, Some(Ceilings::for_boundary(Boundary::Journal)))
 }
 
 fn encode_port_shape_unchecked(shape: &PortShape) -> Result<Value, PortTypeCodecError> {
@@ -131,12 +142,18 @@ fn encode_port_shape_unchecked(shape: &PortShape) -> Result<Value, PortTypeCodec
 }
 
 pub fn decode_port_shape(value: Value) -> Result<PortShape, PortTypeCodecError> {
-    decode_port_shape_at(value, 0)
+    decode_port_shape_at(value, 0, None)
 }
 
-fn decode_port_shape_at(value: Value, depth: usize) -> Result<PortShape, PortTypeCodecError> {
-    if depth > PORT_SHAPE_MAX_DEPTH {
-        return fail(format!("port shape depth exceeds {PORT_SHAPE_MAX_DEPTH}"));
+fn decode_port_shape_at(
+    value: Value,
+    depth: usize,
+    payload: Option<Ceilings>,
+) -> Result<PortShape, PortTypeCodecError> {
+    let max_depth = payload.map_or(PORT_SHAPE_MAX_DEPTH, Ceilings::max_depth);
+    let max_fields = payload.map_or(PORT_OBJECT_MAX_FIELDS, Ceilings::max_container_entries);
+    if depth > max_depth {
+        return fail(format!("port shape depth exceeds {max_depth}"));
     }
     let Value::Array(arm) = value else {
         return fail("port shape is not an Array");
@@ -147,11 +164,12 @@ fn decode_port_shape_at(value: Value, depth: usize) -> Result<PortShape, PortTyp
         [Value::Int(3), item] => Ok(PortShape::Array(Box::new(decode_port_shape_at(
             item.clone(),
             depth + 1,
+            payload,
         )?))),
         [Value::Int(4), Value::Array(raw_fields), Value::Bool(open)] => {
-            if raw_fields.len() > PORT_OBJECT_MAX_FIELDS {
+            if raw_fields.len() > max_fields {
                 return fail(format!(
-                    "port object shape has {} fields; maximum is {PORT_OBJECT_MAX_FIELDS}",
+                    "port object shape has {} fields; maximum is {max_fields}",
                     raw_fields.len()
                 ));
             }
@@ -163,12 +181,13 @@ fn decode_port_shape_at(value: Value, depth: usize) -> Result<PortShape, PortTyp
                     take(&mut raw, "name").map_err(port_shape_field)?,
                     "field name",
                 )?;
-                if name.is_empty() {
+                if payload.is_none() && name.is_empty() {
                     return fail("port object shape has an empty field name");
                 }
                 let shape = decode_port_shape_at(
                     take(&mut raw, "shape").map_err(port_shape_field)?,
                     depth + 1,
+                    payload,
                 )?;
                 exhausted(raw).map_err(port_shape_field)?;
                 if !seen.insert(name.clone()) {
@@ -184,32 +203,45 @@ fn decode_port_shape_at(value: Value, depth: usize) -> Result<PortShape, PortTyp
         [Value::Int(5), Value::String(name)] if !name.is_empty() => {
             Ok(PortShape::Variable(name.clone()))
         }
-        _ => fail(format!("port shape has an unknown closed arm: {arm:?}")),
+        [Value::Int(1), ..] => fail("Any shape takes no arguments"),
+        [Value::Int(2), ..] => fail("Base shape requires one string argument"),
+        [Value::Int(3), ..] => fail("Array shape requires one item shape"),
+        [Value::Int(4), ..] => fail("Object shape requires a field array and a boolean open flag"),
+        [Value::Int(5), ..] => fail("Variable shape requires one nonempty string name"),
+        _ => fail(format!("port shape has an unknown tag: {arm:?}")),
     }
 }
 
-fn validate_port_shape(shape: &PortShape, depth: usize) -> Result<(), PortTypeCodecError> {
-    if depth > PORT_SHAPE_MAX_DEPTH {
-        return fail(format!("port shape depth exceeds {PORT_SHAPE_MAX_DEPTH}"));
+fn validate_port_shape(
+    shape: &PortShape,
+    depth: usize,
+    payload: Option<Ceilings>,
+) -> Result<(), PortTypeCodecError> {
+    let max_depth = payload.map_or(PORT_SHAPE_MAX_DEPTH, Ceilings::max_depth);
+    let max_fields = payload.map_or(PORT_OBJECT_MAX_FIELDS, Ceilings::max_container_entries);
+    if depth > max_depth {
+        return fail(format!("port shape depth exceeds {max_depth}"));
     }
     match shape {
-        PortShape::Array(item) => validate_port_shape(item, depth + 1),
+        PortShape::Array(item) => validate_port_shape(item, depth + 1, payload),
         PortShape::Object { fields, .. } => {
-            if fields.len() > PORT_OBJECT_MAX_FIELDS {
+            if fields.len() > max_fields {
                 return fail(format!(
-                    "port object shape has {} fields; maximum is {PORT_OBJECT_MAX_FIELDS}",
+                    "port object shape has {} fields; maximum is {max_fields}",
                     fields.len()
                 ));
             }
             let mut names = BTreeSet::new();
             for field in fields {
-                if field.name.is_empty() || !names.insert(field.name.as_str()) {
+                if (payload.is_none() && field.name.is_empty())
+                    || !names.insert(field.name.as_str())
+                {
                     return fail(format!(
                         "port object shape has an empty or duplicate field {:?}",
                         field.name
                     ));
                 }
-                validate_port_shape(&field.shape, depth + 1)?;
+                validate_port_shape(&field.shape, depth + 1, payload)?;
             }
             Ok(())
         }
@@ -241,7 +273,9 @@ pub fn decode_port_flow(value: Value) -> Result<PortFlow, PortTypeCodecError> {
             item: decode_port_shape(item.clone())?,
             rate: decode_port_rate(rate.clone())?,
         }),
-        _ => fail(format!("port flow has an unknown closed arm: {arm:?}")),
+        [Value::Int(1), ..] => fail("Stream flow requires one item shape"),
+        [Value::Int(2), ..] => fail("Signal flow requires an item shape and a rate"),
+        _ => fail(format!("port flow has an unknown tag: {arm:?}")),
     }
 }
 
@@ -249,7 +283,7 @@ fn encode_port_rate(rate: &PortRate) -> Result<Value, PortTypeCodecError> {
     match rate {
         PortRate::Period(period) => {
             let ticks = i64::try_from(period.get().get())
-                .map_err(|_| codec_error("port signal period exceeds the Value::Int wire"))?;
+                .map_err(|_| codec_error("port signal period is too large for Value::Int"))?;
             Ok(Value::array([Value::Int(1), Value::Int(ticks)]))
         }
         PortRate::Variable(name) => Ok(Value::array([Value::Int(2), Value::String(name.clone())])),
@@ -268,7 +302,9 @@ fn decode_port_rate(value: Value) -> Result<PortRate, PortTypeCodecError> {
             ))
         }
         [Value::Int(2), Value::String(name)] => Ok(PortRate::Variable(name.clone())),
-        _ => fail(format!("port rate has an unknown or zero arm: {arm:?}")),
+        [Value::Int(1), ..] => fail("Period rate requires one positive integer tick count"),
+        [Value::Int(2), ..] => fail("Variable rate requires one string name"),
+        _ => fail(format!("port rate has an unknown tag: {arm:?}")),
     }
 }
 
@@ -302,17 +338,17 @@ fn fail<T>(detail: impl Into<String>) -> Result<T, PortTypeCodecError> {
 mod tests {
     use super::*;
 
-    fn nested_shape() -> PortShape {
+    fn nested_shape(seed: u64) -> PortShape {
         PortShape::Object {
             fields: vec![
                 PortShapeField {
                     name: "items".to_owned(),
                     shape: PortShape::Array(Box::new(PortShape::Object {
                         fields: vec![PortShapeField {
-                            name: "value".to_owned(),
-                            shape: PortShape::Variable("T".to_owned()),
+                            name: format!("value{seed}"),
+                            shape: PortShape::Variable(format!("T{seed}")),
                         }],
-                        open: false,
+                        open: seed & 1 == 0,
                     })),
                 },
                 PortShapeField {
@@ -320,26 +356,71 @@ mod tests {
                     shape: PortShape::Base(BaseShape::String),
                 },
             ],
-            open: true,
+            open: seed & 2 == 0,
         }
     }
 
     #[test]
-    fn nested_shape_and_both_signal_rate_arms_round_trip_losslessly() {
-        for flow in [
-            PortFlow::Stream(nested_shape()),
-            PortFlow::Signal {
-                item: nested_shape(),
-                rate: PortRate::Period(NonZeroTicks::new(8).expect("period")),
-            },
-            PortFlow::Signal {
-                item: PortShape::Variable("Sample".to_owned()),
-                rate: PortRate::Variable("R".to_owned()),
-            },
-        ] {
-            let value = encode_port_flow(&flow).expect("encode");
-            assert_eq!(decode_port_flow(value).expect("decode"), flow);
+    fn generated_port_flows_round_trip_canonically() {
+        let ceilings = circular_core::Ceilings::for_boundary(circular_core::Boundary::Wire);
+        for seed in 1_u64..=32 {
+            for flow in [
+                PortFlow::Stream(nested_shape(seed)),
+                PortFlow::Signal {
+                    item: nested_shape(seed),
+                    rate: PortRate::Period(NonZeroTicks::new(seed).unwrap()),
+                },
+                PortFlow::Signal {
+                    item: PortShape::Variable(format!("Sample{seed}")),
+                    rate: PortRate::Variable(format!("R{seed}")),
+                },
+            ] {
+                let context = format!("seed={seed} input={flow:?}");
+                let value = encode_port_flow(&flow).expect(&context);
+                let bytes = circular_core::encode(&value, ceilings).expect(&context);
+                let decoded = decode_port_flow(value).expect(&context);
+                assert_eq!(decoded, flow, "{context}");
+                assert_eq!(
+                    circular_core::encode(&encode_port_flow(&decoded).unwrap(), ceilings),
+                    Ok(bytes),
+                    "{context}"
+                );
+            }
         }
+    }
+
+    #[test]
+    fn payload_shapes_share_arms_but_keep_value_bounds() {
+        let wide = PortShape::Object {
+            fields: (0..=PORT_OBJECT_MAX_FIELDS)
+                .map(|n| PortShapeField {
+                    name: n.to_string(),
+                    shape: PortShape::Base(BaseShape::Int),
+                })
+                .collect(),
+            open: false,
+        };
+        let mut deep = PortShape::Any;
+        for _ in 0..Ceilings::for_boundary(Boundary::Journal).max_depth() {
+            deep = PortShape::Array(Box::new(deep));
+        }
+        for shape in [wide, deep] {
+            let value = encode_payload_shape(&shape).unwrap();
+            assert_eq!(decode_payload_shape(value.clone()).unwrap(), shape);
+            assert!(encode_port_shape(&shape).is_err());
+            assert!(decode_port_shape(value).is_err());
+        }
+        let ordinary = nested_shape(1);
+        assert_eq!(
+            encode_payload_shape(&ordinary),
+            encode_port_shape(&ordinary)
+        );
+        let mut beyond = PortShape::Any;
+        for _ in 0..=Ceilings::for_boundary(Boundary::Journal).max_depth() {
+            beyond = PortShape::Array(Box::new(beyond));
+        }
+        assert!(encode_payload_shape(&beyond).is_err());
+        assert!(decode_payload_shape(encode_port_shape_unchecked(&beyond).unwrap()).is_err());
     }
 
     #[test]

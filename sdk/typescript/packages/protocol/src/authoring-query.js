@@ -1,3 +1,4 @@
+import { uint } from "./value.js";
 import { scopeIdentityFromValue, scopeIdentityValue } from "./establishment.js";
 import { authoringCommitFrameFromValue } from "./declaration.js";
 import {
@@ -5,6 +6,7 @@ import {
   currentAuthoringRevisionFromValue,
 } from "./declaration-values.js";
 import { reconstructiveCommandFromValue } from "./declaration.js";
+import { rejectionFromValue } from "./internal/result-values.js";
 
 function fail(code, message) {
   const error = new TypeError(`${code}: ${message}`);
@@ -20,30 +22,34 @@ function currentRevision(value) {
 }
 
 function rejection(value) {
-  if (value === null || typeof value !== "object" || typeof value.code !== "bigint") {
+  if (value === null || typeof value !== "object" || Array.isArray(value)
+    || typeof value.code !== "bigint" || typeof value.message !== "string") {
     fail("QUERY_REJECTION", "query rejection is malformed");
   }
-  return Object.freeze({
-    status: "rejected",
-    reason: "Invalid",
-    diagnostics: Object.freeze([Object.freeze({
-      code: Number(value.code),
-      message: String(value.message),
-      hint: value.hint ?? null,
-      at: value.at ?? null,
-    })]),
-  });
+  return rejectionFromValue(value, "Query");
 }
 
-export function authoringSnapshotArgumentsValue(scope) {
-  return Object.freeze({ scope: scopeIdentityValue(scope) });
+export function authoringSnapshotArgumentsValue(scope, declarationRevision) {
+  return Object.freeze({ scope: scopeIdentityValue(scope), ...(declarationRevision === undefined ? {} : { declaration_revision: uint(declarationRevision) }) });
 }
 
-export function authoringCommitArgumentsValue(scope, after) {
-  if (typeof after !== "bigint" || after < 0n) {
+function anchorProject(project, code, place) {
+  if (!(project instanceof Uint8Array) || project.length !== 32) {
+    fail(code, `${place} must be the 32-byte project ID of the pipeline that issued the cursor`);
+  }
+  return project;
+}
+
+/** `from` is the anchor the feed follows: its `cursor` and the `project` of its pipeline. */
+export function authoringCommitArgumentsValue(scope, from) {
+  if (from === null || typeof from !== "object" || Array.isArray(from)) {
+    fail("AUTHORING_COMMIT_AFTER", "from must be an authoring anchor with cursor and project fields");
+  }
+  if (typeof from.cursor !== "bigint" || from.cursor < 0n) {
     fail("AUTHORING_COMMIT_AFTER", "after is a non-negative StructureCursor Int");
   }
-  return Object.freeze({ after, scope: scopeIdentityValue(scope) });
+  const project = anchorProject(from.project, "AUTHORING_COMMIT_PROJECT", "project");
+  return Object.freeze({ after: from.cursor, project, scope: scopeIdentityValue(scope) });
 }
 
 export { authoringCommitFrameFromValue };
@@ -57,6 +63,7 @@ export function authoringSnapshotAnchorFromValue(value) {
     authoringRevision: currentRevision(value.authoring_revision),
     topologyRevision: currentRevision(value.topology_revision),
     cursor: value.cursor,
+    project: anchorProject(value.project, "SNAPSHOT_ANCHOR", "authoring snapshot anchor project"),
     environment: Object.freeze(authoringEnvironmentFromValue(value.environment)),
   });
 }
@@ -70,7 +77,7 @@ export function authoringSnapshotQueryResultFromValue(value) {
     fail("QUERY_RESULT", "QueryResult page arm is malformed");
   }
   const page = value[1];
-  if (!Array.isArray(page.items)) fail("QUERY_ITEMS", "query page items is an Array");
+  if (!Array.isArray(page.items)) fail("QUERY_ITEMS", "the items field of a query page must be an Array");
   const base = {
     anchor: authoringSnapshotAnchorFromValue(page.anchor),
     items: Object.freeze(page.items.map(reconstructiveCommandFromValue)),
@@ -92,7 +99,7 @@ export function authoringSnapshotQueryResultFromValue(value) {
         terminal: "Diagnostic",
         diagnostic: Object.freeze({
           code: Number(page.terminal[1]),
-          message: "The authoring snapshot page ended diagnostically.",
+          message: "The authoring snapshot page ended with a diagnostic.",
           hint: null,
           at: null,
         }),

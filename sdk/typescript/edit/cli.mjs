@@ -1,119 +1,98 @@
-import fs from 'node:fs';
 import path from 'node:path';
-import { runEditHarness } from './harness.mjs';
-import { approveProgram, copyProgram, createEditSession, currentFile, rollbackProgram, sessionDirectory } from './workflow.mjs';
-import { diagnosticLine, loadProgram } from '../chat/execution.mjs';
-import { shellQuote } from '../chat/launcher.mjs';
-import { EXIT, exitFor, failure } from '../cli/common.mjs';
+import { PROPOSAL, approveProgram, createEditSession, currentFile, dryRunProgram, rollbackProgram, sessionDirectory } from './workflow.mjs';
+import { copyProgram } from './current.mjs';
+import { diagnosticLine, loadProgram } from './program.mjs';
+import { EXIT, UsageError, exitFor, failure, failureReport, parseFlags, requirePipeline, requireState, shellQuote } from '../cli/common.mjs';
 
-export const usage = `usage: circular edit --state <dir> --harness <bound-name>
-    [--template <name>] [--instruction <text>] [--harness-bin <absolute-path>]
-    [--timeout-ms <milliseconds>] [--dry-run | --approve]
-  circular edit --state <dir> --session <session-dir> [--program <relative.ts>] --approve
-  circular edit --state <dir> --rollback <approved-current.ts> [--dry-run | --approve]
+export const usage = `usage: circular edit --state <dir> --pipeline <hex>
+  circular edit --state <dir> --pipeline <hex> --session <dir> [--program <relative.ts>] (--dry-run | --approve)
+  circular edit --state <dir> --pipeline <hex> --rollback <approval-*/current.ts> [--dry-run | --approve]
 
-Harness names and executables come from the daemon agent.harnesses query.
-An offline dry-run leaves harness binding unverified; it never launches a harness.
-Templates supply task text only: agent-session-monitor, incident-autopilot.
---dry-run writes chat recovery and proposal files only. No harness runs or packages install.
-Without --approve a harness proposal is saved for review; no program is executed.
---approve executes SDK code through the installed host. Rollback reexecutes preserved code
-with the current revision anchor; it does not rewind the authoring journal.
-Options come only from arguments, never environment variables.
+Open an edit session to read the current pipeline and write a program to change it.
+--dry-run checks the saved program against the daemon's current state without recording an edit.
+--approve applies the program through the installed host. Rollback runs the saved code again
+using the current revision anchor. Actors added after that approval stay in place.
 `;
 
-const flags = { '--state': { key: 'state', value: true }, '--harness': { key: 'harness', value: true },
-  '--harness-bin': { key: 'harnessBin', value: true }, '--template': { key: 'template', value: true },
-  '--instruction': { key: 'instruction', value: true }, '--timeout-ms': { key: 'timeoutMs', value: true },
-  '--session': { key: 'session', value: true }, '--program': { key: 'program', value: true },
-  '--rollback': { key: 'rollback', value: true }, '--approve': { key: 'approve' },
-  '--dry-run': { key: 'dryRun' }, '--help': { key: 'help' }, '-h': { key: 'help' } };
-const LONGEST_TIMER_MS = 2 ** 31 - 1;
-const isOption = value => Object.hasOwn(flags, value);
+const flags = {
+  values: { '--state': 'state', '--pipeline': 'pipeline', '--session': 'session', '--program': 'program', '--rollback': 'rollback' },
+  flags: { '--dry-run': 'dryRun', '--approve': 'approve' },
+};
 
 export function parseArguments(argv) {
-  const options = { approve: false, dryRun: false };
-  const seen = new Set();
-  for (let i = 0; i < argv.length; i++) {
-    const arg = argv[i];
-    if (seen.has(arg)) throw new Error(`duplicate argument: ${arg}`);
-    seen.add(arg);
-    if (!isOption(arg)) throw new Error(`unknown argument: ${arg}`);
-    const flag = flags[arg];
-    if (flag.value) {
-      const value = argv[++i];
-      if (arg === '--instruction') {
-        if (!value || isOption(value) || /[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/.test(value)) {
-          throw new Error(`${arg} requires a value; line breaks and tabs are allowed, other control characters are not`);
-        }
-      } else if (!value || (arg === '--timeout-ms' ? isOption(value) : value.startsWith('-')) || /[\x00-\x1f\x7f]/.test(value)) {
-        throw new Error(`${arg} requires a value without control characters`);
-      }
-      options[flag.key] = arg === '--timeout-ms' ? Number(value) : value;
-    } else options[flag.key] = true;
+  const { positional, ...options } = parseFlags(argv, flags);
+  if (positional.length) throw new UsageError(`unknown argument: ${positional[0]}`);
+  for (const [flag, key] of Object.entries(flags.values)) {
+    if (options[key] === '') throw new UsageError(`${flag} requires a value`);
   }
   if (options.help) return options;
-  if (!options.state || !path.isAbsolute(options.state)) throw new Error('--state requires an absolute directory');
-  if (options.approve && options.dryRun) throw new Error('--approve and --dry-run are mutually exclusive');
-  if (options.session && options.rollback) throw new Error('--session and --rollback are mutually exclusive');
-  if (options.program && !options.session) throw new Error('--program requires --session');
-  if ((options.session || options.rollback) && (options.template || options.instruction || options.harness || options.harnessBin)) {
-    throw new Error('saved code execution does not accept template, instruction, or harness options');
-  }
-  if (!options.session && !options.rollback && !options.harness) throw new Error('--harness must name a binding reported by agent.harnesses');
-  if (options.harnessBin && !path.isAbsolute(options.harnessBin)) throw new Error('--harness-bin requires an absolute path');
-  if (options.timeoutMs !== undefined && (!Number.isInteger(options.timeoutMs) || options.timeoutMs < 1 || options.timeoutMs > LONGEST_TIMER_MS)) {
-    throw Object.assign(new Error(`--timeout-ms is a whole number of milliseconds from 1 to ${LONGEST_TIMER_MS}, the longest timer Node keeps`), { code: 'EDIT_TIMEOUT_RANGE' });
+  requireState(options, { mustExist: false });
+  requirePipeline(options);
+  if (options.approve && options.dryRun) throw new UsageError('--approve and --dry-run are mutually exclusive');
+  if (options.session && !options.approve && !options.dryRun) throw new UsageError('--session requires --dry-run or --approve');
+  if (options.session && options.rollback) throw new UsageError('--session and --rollback are mutually exclusive');
+  if (options.program && !options.session) throw new UsageError('--program requires --session');
+  if ((options.dryRun || options.approve) && !options.session && !options.rollback) {
+    throw new UsageError(`${options.dryRun ? '--dry-run' : '--approve'} requires --session or --rollback`);
   }
   return options;
 }
-
-/** One denied harness call: our code, the harness's own reason as it gave it, the tool and its target. */
-const deniedLine = harness => call => `circular edit: ${call.code} (${call.reason ?? 'no reason given'}): ${harness} ${call.tool}: ${call.summary}\n`;
 
 export async function main(argv, io = process, dependencies = {}) {
   let options;
   try { options = parseArguments(argv); }
   catch (error) { io.stderr.write(`circular edit: ${error.code ? `${error.code}: ` : ''}${error.message}\n${usage}`); return EXIT.USAGE; }
   if (options.help) { io.stdout.write(usage); return EXIT.OK; }
-  let directory, file, current, turn;
+  let directory, file, current, readOnly = false;
   try {
     if (options.session) {
-      directory = sessionDirectory(options.state, options.session);
+      directory = sessionDirectory(options.state, options.session, '--session');
       current = currentFile(directory);
-      file = path.resolve(directory, options.program ?? 'proposal.ts');
-      loadProgram(file, directory);
+      file = path.resolve(directory, options.program ?? PROPOSAL);
     } else {
       const rollback = options.rollback ? rollbackProgram(options.state, options.rollback) : null;
-      const created = await (dependencies.createEditSession ?? createEditSession)({ ...options,
-        harness: options.harness ?? 'codex', dryRun: options.dryRun || Boolean(rollback) });
+      const created = await (dependencies.createEditSession ?? createEditSession)(options,
+        { notice: line => io.stderr.write(`circular edit: ${line}\n`) });
       ({ directory, current } = created);
+      readOnly = Boolean(created.readOnly);
       file = created.proposal;
       if (rollback) {
         const source = loadProgram(rollback);
         file = copyProgram(source, path.join(directory, 'rollback'), 'current.ts');
-      } else if (!options.dryRun) {
-        turn = await (dependencies.runEditHarness ?? runEditHarness)({ harness: options.harness,
-          program: options.harnessBin ?? created.harnessProgram,
-          prompt: fs.readFileSync(path.join(directory, 'first-message.md'), 'utf8'), cwd: directory, timeoutMs: options.timeoutMs,
-          onEvent: event => io.stderr.write(`circular edit: ${event.harness} ${event.type}: ${event.summary}\n`), proposal: file });
       }
     }
-    const denied = turn?.denied ?? [];
-    io.stderr.write(denied.map(deniedLine(options.harness)).join('')
-      + (turn?.unreadable > 0 ? `circular edit: ${options.harness} wrote ${turn.unreadable} output lines this command could not read\n` : ''));
-    if (options.dryRun || !options.approve) {
-      io.stdout.write(`${JSON.stringify({ committed: false, session: directory, current, program: file, ...(turn ? { denied, unreadable: turn.unreadable ?? 0 } : {}) })}\n`);
-      if (!options.dryRun) io.stderr.write(`circular edit: ready — review ${shellQuote(path.relative(directory, file))}${turn?.apply ? `, then approve it with: ${turn.apply}` : ''}\n`);
+    if (options.dryRun) {
+      const judged = await (dependencies.dryRunProgram ?? dryRunProgram)({ state: options.state, pipeline: options.pipeline, directory, file });
+      io.stdout.write(`${JSON.stringify({ committed: false, session: directory, current, program: file })}\n`);
+      io.stderr.write(`circular edit: the daemon accepted the program's ${judged.commands.length} command${judged.commands.length === 1 ? '' : 's'} for this dry run. It did not record an edit in the pipeline journal or compare the authoring revision.\n`);
       return EXIT.OK;
     }
-    const result = await (dependencies.approveProgram ?? approveProgram)({ state: options.state, directory, file, approve: true });
+    if (!options.approve) {
+      const relative = path.relative(directory, file);
+      const command = `circular edit --state ${shellQuote(options.state)} --pipeline ${shellQuote(options.pipeline)} --session ${shellQuote(directory)} --program ${shellQuote(relative)}`;
+      io.stdout.write(`${JSON.stringify({ committed: false, session: directory, current, program: file, ...(readOnly ? { readOnly: true } : {}) })}\n`);
+      if (readOnly) {
+        io.stderr.write(`circular edit: reconstructed read-only recovery copy at ${shellQuote(current)} (retired pipelines cannot deploy edits).\n`);
+      } else {
+        io.stderr.write(`circular edit: ${options.rollback ? 'review' : 'write the change in'} ${shellQuote(relative)}. Check it with ${command} --dry-run, then apply it with ${command} --approve.\n`);
+      }
+      return EXIT.OK;
+    }
+    const result = await (dependencies.approveProgram ?? approveProgram)({ state: options.state, pipeline: options.pipeline, directory, file, approve: true });
     io.stdout.write(`${JSON.stringify({ ...result, session: directory, rollback: Boolean(options.rollback) })}\n`);
+    if (result.advancedSinceOpen) {
+      io.stderr.write(`circular edit: note: pipeline advanced from commit ${result.openedAtCommit} to ${result.appliedAtCommit} since this session opened; evaluated against commit ${result.appliedAtCommit}.\n`);
+    }
+    if (result.unchanged) {
+      io.stderr.write('circular edit: program emitted 0 commands; nothing was committed to the pipeline journal.\n');
+    }
     return EXIT.OK;
   } catch (error) {
-    if (error.commitUnknown) return failure(io, 'circular edit', error);
+    const report = { state: options.state, pipeline: options.pipeline, command: 'circular edit', argv };
+    if (error.commitUnknown || error.code === 'ESTABLISHMENT_REJECTED' || (error.rejection && !error.commitAccepted)
+      || (directory === undefined && exitFor(error) === EXIT.WAIT)) return failure(io, 'circular edit', error, report);
     const head = `circular edit: ${error.commitAccepted
-      ? error.adoption ? 'commit accepted; adoption not recorded as successful' : 'commit accepted; history finalization failed'
+      ? error.adoption ? 'commit accepted' : 'commit accepted, could not finish recording edit history'
       : 'refused'} — `;
     const code = error.code ?? (error.commitAccepted ? 'HISTORY_FINALIZATION_FAILED' : null);
     if (error.commitAccepted) io.stdout.write(`${JSON.stringify({ committed: true,
@@ -125,7 +104,8 @@ export async function main(argv, io = process, dependencies = {}) {
     const diagnostics = error.diagnostics ?? error.circularDiagnostics;
     const lines = diagnostics?.length ? diagnostics.map(diagnostic => diagnosticLine(diagnostic, locate))
       : [code && !error.message.startsWith(`${code}:`) ? `${code}: ${error.message}` : error.message];
-    io.stderr.write(lines.map(line => `${head}${line}\n`).join(''));
+    const { next } = failureReport(error, report);
+    io.stderr.write(lines.map(line => `${head}${line}\n`).join('') + (next ? `${next}\n` : ''));
     return exitFor(error);
   }
 }

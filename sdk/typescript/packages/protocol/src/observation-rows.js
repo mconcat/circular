@@ -1,11 +1,16 @@
+import { unexpectedResult } from './internal/read-failure.js';
 import { sameValue } from './internal/value-equal.js';
 import { CircularUInt } from './value.js';
 import { actorIdentityFromValue, scopeIdentityFromValue } from './establishment.js';
 import { recordStampFromValue } from './internal/record-values.js';
-import { DeadLetterReasonKind, EvalMode, LifecyclePhase } from './internal/closed-tables.js';
-import { decodePortFlow } from './port-type.js';
+import { armName, ConfigConstraint, CreateInputRelation, CreateInputState, EvalMode, IntervalDomain, LifecyclePhase, Required, TextDomain } from './internal/closed-tables.js';
+import { portFlowFromAnswer, portShapeFromAnswer } from './port-type.js';
+import { DEAD_LETTER_REASONS, deadLetterReasonFromValue, deadLetterTargetFromValue,
+  preprocessFailurePoint, readStepLocation, envelopeResultFromValue, envelopeResultReason } from './internal/envelope-result.js';
+export { DEAD_LETTER_REASONS, deadLetterReasonFromValue, deadLetterTargetFromValue, preprocessFailurePoint,
+  envelopeResultReason };
 
-function fail(place) { throw new TypeError(`invalid observation row: ${place}`); }
+function fail(place) { throw unexpectedResult(`invalid observation row: ${place}`); }
 function record(value) {
   return value !== null && typeof value === 'object' && !Array.isArray(value)
     && !(value instanceof Uint8Array) && !(value instanceof CircularUInt);
@@ -21,45 +26,16 @@ const uintValue = (value, place) => {
   return value.value;
 };
 
-/** `DeadLetterReasonKind` spellings in declaration order, from `@circular/protocol/tables`. */
-export const DEAD_LETTER_REASONS = DeadLetterReasonKind;
-const UNIT_REASONS = Object.freeze(['outcome_unclaimed', 'destination_gone', 'poisoned', 'capacity']);
-
-/** `decode_dead_letter_reason`: `{code, detail}` with the arm's own detail. */
-export function deadLetterReasonFromValue(value) {
-  fields(value, ['code', 'detail'], [], 'dead letter reason');
-  if (!DEAD_LETTER_REASONS.includes(value.code)) fail('dead letter reason code');
-  if (UNIT_REASONS.includes(value.code) && value.detail !== null) fail('dead letter unit reason detail');
-  if (value.code === 'actor_declared' && !text(value.detail)) fail('dead letter actor_declared name');
-  if (value.code === 'processing') preprocessFailurePoint(value.detail);
-  return value;
-}
-function deadLetterEndpoint(value) {
-  fields(value, ['actor', 'port'], [], 'dead letter endpoint');
-  actorIdentityFromValue(value.actor);
-  if (!text(value.port)) fail('dead letter endpoint port');
-}
-export function deadLetterTargetFromValue(value) {
-  if (Array.isArray(value)) {
-    if (value[0] === 1n && value.length === 4) {
-      deadLetterEndpoint(value[1]);
-      deadLetterEndpoint(value[2]);
-      if (!int(value[3]) || value[3] < 0n || value[3] > 0xffffffffn) fail('dead letter edge ordinal');
-    } else if (value[0] === 2n && value.length === 2) {
-      actorIdentityFromValue(value[1]);
-    } else fail('dead letter edge');
-  } else deadLetterEndpoint(value);
-  return value;
-}
 function readDeadLetterItem(value, bucketField) {
-  fields(value, ['dropped', 'origin', 'reason', 'scope', 'subject'], ['target', bucketField], 'dead letter item');
+  fields(value, ['at', 'dropped', 'origin', 'reason', 'scope', 'subject'], ['target', bucketField], 'rejected input item');
+  recordStampFromValue(value.at);
   recordStampFromValue(value.dropped);
-  fields(value.origin, ['actor', 'port'], [], 'dead letter origin');
+  fields(value.origin, ['actor', 'port'], [], 'rejected input origin');
   actorIdentityFromValue(value.origin.actor);
-  if (value.origin.port !== null && !text(value.origin.port)) fail('dead letter origin port');
+  if (value.origin.port !== null && !text(value.origin.port)) fail('rejected input origin port');
   deadLetterReasonFromValue(value.reason);
   scopeIdentityFromValue(value.scope);
-  fields(value.subject, ['shape', 'value'], [], 'dead letter subject');
+  fields(value.subject, ['shape', 'value'], [], 'rejected input subject');
   if (Object.hasOwn(value, 'target')) deadLetterTargetFromValue(value.target);
   if (!Object.hasOwn(value, bucketField)) return value;
   const bucket = value[bucketField];
@@ -75,24 +51,21 @@ function readDeadLetterItem(value, bucketField) {
 export function deadLetterItemFromValue(value) {
   return readDeadLetterItem(value, 'observation_bucket');
 }
-export function preprocessFailurePoint(detail) {
-  if (!Array.isArray(detail) || !(detail[0] instanceof CircularUInt) || detail[0].value !== 3n
-    || detail.length === 1) return null;
-  if (detail.length !== 2) fail('preprocess failure detail');
-  fields(detail[1], ['failure_point'], ['code'], 'preprocess failure metadata');
-  const code = Object.hasOwn(detail[1], 'code') ? detail[1].code : null;
-  if (code !== null && !failureCode(code)) fail('preprocess failure code');
-  const point = detail[1].failure_point;
-  fields(point, ['edge', 'step'], [], 'preprocess failure point');
-  fields(point.step, ['index', 'kind'], [], 'preprocess failure step');
-  deadLetterTargetFromValue(point.edge);
-  if (!Array.isArray(point.edge)) fail('preprocess failure edge');
-  const index = uintValue(point.step.index, 'preprocess failure index');
-  if (!text(point.step.kind)) fail('preprocess failure kind');
-  return Object.freeze({ edge: point.edge, index, kind: point.step.kind, code });
-}
-function failureCode(value) {
-  return typeof value === 'string' && /^[a-z][a-z0-9_]*\.[a-z][a-z0-9_]*$/.test(value);
+/** Ordered inlet outcomes: [UInt 1, body, result], [UInt 2, {edge, step}], [UInt 3, reason]. */
+export function preprocessElementsFromValue(value) {
+  if (!Array.isArray(value)) fail('preprocess elements');
+  for (const element of value) {
+    if (!Array.isArray(element)) fail('preprocess element');
+    const tag = uintValue(element[0], 'preprocess element tag');
+    if (tag === 1n && element.length === 3 && Object.hasOwn(element, 1)) {
+      envelopeResultFromValue(element[2]);
+    } else if (tag === 2n && element.length === 2) {
+      readStepLocation(element[1]);
+    } else if (tag === 3n && element.length === 2) {
+      if (deadLetterReasonFromValue(element[1]).code !== 'processing') fail('preprocess failure');
+    } else fail('preprocess element');
+  }
+  return value;
 }
 function streamAnchor(anchor, query) {
   if (anchor !== null) fail(`${query} anchor is not Null`);
@@ -107,6 +80,7 @@ export function decodeDeadLetters(anchor, items) {
       ? 'observationBucket' : 'observation_bucket');
     return Object.freeze({
       ordinal: BigInt(index),
+      at: item.at,
       dropped: item.dropped,
       actor: item.origin.actor,
       port: item.origin.port,
@@ -138,7 +112,7 @@ function instanceKey(value) {
 }
 /**
  * One `instance.transitions` row. An instance-set transition reads as `InstanceTransition`
- * `{kind, container, key}`; an incarnation transition reads as `IncarnationTransition`
+ * `{kind, container, key, at}` (Minted) or `{kind, container, key}` (Retired); an incarnation transition reads as `IncarnationTransition`
  * `{phase, actor, generation, …}` (`LifecycleIdentity` + `LifecycleProjection`).
  */
 export function instanceTransitionFromValue(value) {
@@ -152,11 +126,12 @@ export function instanceTransitionFromValue(value) {
     INCARNATION_FIELDS.forEach((name, index) => { row[name] = uintValue(value[3 + index], `incarnation ${name}`); });
     return Object.freeze(row);
   }
-  if (value.length !== 3) fail('instance transition arity');
   const kind = int(value[0]) ? INSTANCE_TRANSITION_KINDS[value[0]] : undefined;
   if (kind === undefined) fail('instance transition kind');
+  if (value.length !== (kind === 'Minted' ? 4 : 3)) fail('instance transition arity');
   scopeIdentityFromValue(value[1]);
-  return Object.freeze({ kind, container: value[1], key: instanceKey(value[2]) });
+  return Object.freeze({ kind, container: value[1], key: instanceKey(value[2]),
+    ...(kind === 'Minted' ? { at: recordStampFromValue(value[3]) } : {}) });
 }
 export function decodeInstanceTransitions(items) {
   if (!Array.isArray(items)) fail('instance.transitions items');
@@ -184,126 +159,135 @@ export function projectActiveInstanceFacts(anchor, items, container) {
   return Object.freeze({ container, rows: Object.freeze(live.map(key => Object.freeze({ key }))) });
 }
 
-const INTERVAL_DOMAINS = Object.freeze(['milliseconds', 'nonzero_milliseconds']);
-const TEXT_DOMAINS = Object.freeze(['label', 'name', 'tool_name', 'model_provider_name', 'model_name']);
-/** Rust `circular_expr::EvalMode` spellings, from `@circular/protocol/tables`. */
-const SNIPPET_MODES = EvalMode;
-const nonempty = (value, place) => { if (!text(value) || value.length === 0) fail(place); return value; };
-const utf8 = new TextEncoder();
-function compareText(left, right) {
-  const a = utf8.encode(left), b = utf8.encode(right);
-  for (let i = 0; i < Math.min(a.length, b.length); i++) if (a[i] !== b[i]) return a[i] - b[i];
-  return a.length - b.length;
-}
-function compareSegment(left, right) {
-  if (left[0] !== right[0]) return left[0] < right[0] ? -1 : 1;
-  return left[0] === 1n ? compareText(left[1], right[1]) : left[1] < right[1] ? -1 : left[1] > right[1] ? 1 : 0;
-}
-function comparePath(left, right) {
-  for (let i = 0; i < Math.min(left.length, right.length); i++) {
-    const order = compareSegment(left[i], right[i]);
-    if (order) return order;
-  }
-  return left.length - right.length;
-}
-function strictOrder(values, compare, place) {
-  for (let i = 1; i < values.length; i++) if (compare(values[i - 1], values[i]) >= 0) fail(`${place} order`);
-}
-function configPath(value, place) {
-  if (!Array.isArray(value) || value.length === 0) fail(place);
-  for (const segment of value) {
-    if (!Array.isArray(segment) || segment.length !== 2) fail(`${place} segment`);
-    if (segment[0] === 1n ? !text(segment[1]) : segment[0] !== 2n || !int(segment[1]) || segment[1] < 0n) fail(`${place} segment`);
-  }
-  return value;
-}
-function constraint(value) {
-  if (value === null) return;
-  if (!Array.isArray(value)) fail('create-input constraint');
-  const [tag, ...args] = value;
-  const ok = ((tag === 1n || tag === 10n) && args.length === 1 && INTERVAL_DOMAINS.includes(args[0]))
-    || (tag === 2n && args.length === 2 && (args[0] === 0n || args[0] === 1n)
-      && (args[1] === null || (int(args[1]) && args[1] >= args[0])))
-    || ((tag === 3n || tag === 4n || tag === 7n || tag === 8n || tag === 9n) && args.length === 0)
-    || (tag === 6n && args.length === 1 && TEXT_DOMAINS.includes(args[0]));
-  if (tag === 5n && args.length === 1 && Array.isArray(args[0]) && args[0].length > 0 && args[0].every(text)) {
-    strictOrder(args[0], compareText, 'create-input closed tags');
-    return;
-  }
-  if (!ok) fail('create-input constraint arm');
-}
-function snippet(value) {
-  if (value === null) return;
-  fields(value, ['inlets', 'mode'], [], 'create-input snippet');
-  if (!SNIPPET_MODES.includes(value.mode)) fail('create-input snippet mode');
-  if (!Array.isArray(value.inlets)) fail('create-input snippet inlets');
-  value.inlets.forEach(inlet => nonempty(inlet, 'create-input snippet inlet'));
-  if (new Set(value.inlets).size !== value.inlets.length) fail('create-input snippet repeats inlet');
-}
-/** `decode_slot`: one config slot — also the `query.catalog` preprocess slot projection. */
-export function actorCreateInputSlotFromValue(value) {
-  fields(value, ['constraint', 'path', 'requirement', 'shape', 'snippet', 'label', 'description', 'group'], ['policies'], 'create-input slot');
-  for (const key of ['label', 'description', 'group']) {
-    if (value[key] !== null && typeof value[key] !== 'string') fail(`create-input slot ${key}`);
-  }
-  constraint(value.constraint);
-  configPath(value.path, 'create-input slot path');
-  const requirement = value.requirement;
-  if (!Array.isArray(requirement) || !((requirement[0] === 1n && requirement.length === 1)
-    || ((requirement[0] === 2n || requirement[0] === 3n) && requirement.length === 2))) fail('create-input requirement');
-  if (requirement[0] === 3n) {
-    try { decodePortFlow(requirement[1]); } catch { fail('create-input omittable Flow'); }
-  }
-  snippet(value.snippet);
-  if (Object.hasOwn(value, 'policies')) {
-    const names = record(value.policies) ? Object.keys(value.policies) : [];
-    if (names.length === 0) fail('capability policies');
-    for (const name of names) {
-      nonempty(name, 'capability policy name');
-      const inputs = value.policies[name];
-      if (!Array.isArray(inputs) || inputs.length === 0) fail('capability policy inputs');
-      const prefix = [...value.path, [1n, name]];
-      for (const input of inputs) {
-        actorCreateInputSlotFromValue(input);
-        if (Object.hasOwn(input, 'policies') || input.requirement[0] !== 1n
-          || input.path.length !== prefix.length + 1
-          || !sameValue(input.path.slice(0, prefix.length), prefix)) fail('capability policy input');
-      }
-      strictOrder(inputs.map(input => input.path), comparePath, 'capability policy inputs');
+const nonempty = (value, place) => { if (!text(value) || !value.length) fail(place); };
+
+export function createInputReaders({ integer, unsigned, shape, flow }) {
+  const nameOf = (table, value) => armName(table, value, integer);
+  const tuple = (value, length) => Array.isArray(value) && value.length === length;
+
+  function path(value) {
+    if (!Array.isArray(value) || !value.length) fail('create-input path');
+    for (const segment of value) {
+      if (!tuple(segment, 2)) fail('create-input path segment');
+      if (segment[0] === integer(1) && text(segment[1])) continue;
+      if (segment[0] === integer(2) && unsigned(segment[1])) continue;
+      fail('create-input path segment');
     }
+    return value;
   }
-  return value;
+
+  function constraint(value) {
+    if (value === null) return null;
+    if (!Array.isArray(value)) fail('create-input constraint');
+    const name = nameOf(ConfigConstraint, value[0]);
+    switch (name) {
+      case 'Interval':
+      case 'IntervalList':
+        if (tuple(value, 2) && IntervalDomain.includes(value[1])) return name;
+        break;
+      case 'IntegerCount':
+        if (tuple(value, 3) && [integer(0), integer(1)].includes(value[1])
+          && (value[2] === null || unsigned(value[2]))) return name;
+        break;
+      case 'ClosedTags':
+      case 'TextWithSuggestions':
+        if (tuple(value, 2) && Array.isArray(value[1]) && value[1].every(text)) return name;
+        break;
+      case 'CanonicalText':
+        if (tuple(value, 2) && TextDomain.includes(value[1])) return name;
+        break;
+      case 'FiniteNumber':
+      case 'ClosedUnitInterval':
+      case 'CanonicalTypeExpr':
+      case 'ExactPayloadPath':
+      case 'CanonicalBaseStream':
+        if (tuple(value, 1)) return name;
+    }
+    fail('create-input constraint has an unknown tag or invalid arguments');
+  }
+
+  function slot(value) {
+    fields(value, ['constraint', 'path', 'requirement', 'shape', 'snippet', 'label', 'description', 'group'],
+      ['policies', 'start'], 'create-input slot');
+    for (const key of ['label', 'description', 'group']) {
+      if (value[key] !== null && !text(value[key])) fail(`the ${key} field of the create-input slot must be text or null`);
+    }
+    path(value.path);
+    shape(value.shape);
+    constraint(value.constraint);
+    const req = value.requirement;
+    const requirement = Array.isArray(req) && nameOf(Required, req[0]);
+    switch (requirement) {
+      case 'Mandatory':
+        if (!tuple(req, 1)) fail('create-input requirement');
+        break;
+      case 'Optional':
+      case 'Omittable':
+        if (!tuple(req, 2)) fail('create-input requirement');
+        if (requirement === 'Omittable' && req[1] !== null) flow(req[1]);
+        break;
+      default: fail('create-input requirement');
+    }
+    if (value.snippet !== null) {
+      fields(value.snippet, ['inlets', 'mode'], [], 'create-input snippet');
+      if (!EvalMode.includes(value.snippet.mode)) fail('create-input snippet mode');
+      if (!Array.isArray(value.snippet.inlets) || !value.snippet.inlets.every(text)) fail('create-input snippet inlets');
+    }
+    if (Object.hasOwn(value, 'policies')) {
+      if (!record(value.policies)) fail('capability policies');
+      for (const inputs of Object.values(value.policies)) {
+        if (!Array.isArray(inputs)) fail('capability policy inputs');
+        inputs.forEach(slot);
+      }
+    }
+    return value;
+  }
+
+  function relation(value) {
+    if (!Array.isArray(value)) fail('create-input relation');
+    path(value[1]);
+    switch (nameOf(CreateInputRelation, value[0])) {
+      case 'UniqueObjectValues':
+        if (tuple(value, 2)) return;
+        break;
+      case 'ForbiddenWhenPresent':
+        if (tuple(value, 3)) { path(value[2]); return; }
+        break;
+      case 'RequiresValue':
+        if (tuple(value, 4) && text(value[3])) { path(value[2]); return; }
+        break;
+      case 'StartsWhen':
+        if (tuple(value, 5) && Array.isArray(value[4])) { path(value[3]); return; }
+    }
+    fail('create-input relation has an unknown tag or invalid arguments');
+  }
+
+  function state(value) {
+    if (nameOf(CreateInputState, value) === 'NotRequired') return value;
+    if (!tuple(value, 4) || nameOf(CreateInputState, value[0]) !== 'Authoring') fail('expected the NotRequired tag or a four-item Authoring array for the create-input state');
+    const [, schema, draft, missing] = value;
+    fields(schema, ['relations', 'slots'], [], 'create-input schema');
+    if (!record(draft) || !Array.isArray(schema.slots) || !Array.isArray(schema.relations)
+      || !Array.isArray(missing)) fail('expected a create-input draft object and arrays for slots, relations, and missing paths');
+    schema.slots.forEach(slot);
+    schema.relations.forEach(relation);
+    missing.forEach(path);
+    return value;
+  }
+  return { slot, state, path, constraint, nameOf };
 }
-function contract(schema, draft, missing) {
-  fields(schema, ['relations', 'slots'], [], 'create-input schema');
-  if (!record(draft)) fail('create-input draft');
-  if (!Array.isArray(schema.slots) || schema.slots.length === 0) fail('create-input slots');
-  schema.slots.forEach(actorCreateInputSlotFromValue);
-  const paths = schema.slots.map(slot => slot.path);
-  strictOrder(paths, comparePath, 'create-input slots');
-  if (!Array.isArray(schema.relations)) fail('create-input relations');
-  schema.relations.forEach((relation, index) => {
-    if (!Array.isArray(relation) || relation.length !== 2 || relation[0] !== 1n) fail('create-input relation');
-    configPath(relation[1], 'create-input relation path');
-    if (!paths.some(path => sameValue(path, relation[1]))) fail('create-input relation targets undeclared path');
-    if (schema.relations.slice(0, index).some(prior => sameValue(prior, relation))) fail('create-input relation repeats');
-  });
-  if (!Array.isArray(missing)) fail('create-input missing');
-  missing.forEach(path => configPath(path, 'create-input missing path'));
-  strictOrder(missing, comparePath, 'create-input missing paths');
-  const mandatory = schema.slots.filter(slot => slot.requirement[0] === 1n).map(slot => slot.path);
-  if (!sameValue(missing, mandatory)) fail('create-input missing paths do not match mandatory slots');
-}
-/** One `actor.create-inputs` entry: `{actor_type, state}` with its closed state arm. */
+
+export const { slot: actorCreateInputSlotFromValue, state: createInputStateFromValue,
+  path: createInputPathFromValue } = createInputReaders({
+  integer: BigInt, unsigned: value => int(value) && value >= 0n,
+  shape: portShapeFromAnswer, flow: portFlowFromAnswer,
+});
+
 export function actorCreateInputCatalogEntryFromValue(value) {
   fields(value, ['actor_type', 'state'], [], 'create-input item');
   nonempty(value.actor_type, 'create-input actor_type');
-  const state = value.state;
-  if (!Array.isArray(state)) fail('create-input state');
-  if (state[0] === 1n && state.length === 1) return value;
-  if (state[0] === 2n && state.length === 4) { contract(state[1], state[2], state[3]); return value; }
-  if (state[0] === 3n && state.length === 2) { nonempty(state[1], 'create-input unavailable reason'); return value; }
-  return fail('create-input state arm');
+  createInputStateFromValue(value.state);
+  return value;
 }
 /** `decode_actor_create_inputs`: the anchor names every entry, in order, once. */
 export function decodeActorCreateInputs(anchor, items) {

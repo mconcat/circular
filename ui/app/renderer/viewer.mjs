@@ -24,7 +24,9 @@ export function cardViewer() {
     },
     previews: () => [...cards].filter(([, value]) => value.preview).map(([id, value]) => [id, value.preview]),
     draft: (id, next) => change(id, { draft: parts(entry(id).draft, next) }),
-    answer: (id, kind, answer) => change(id, { answers: parts(entry(id).answers, { [kind]: answer }) }),
+    drafts: () => [...cards].filter(([, value]) => value.draft).map(([id]) => id),
+    answer: (id, kind, answer) => change(id, { answers: parts(entry(id).answers,
+      { [kind]: answer && { ...answer, turn: (entry(id).answers?.[kind]?.turn ?? 0) + 1 } }) }),
     message: (id, text) => change(id, { message: text ? text : undefined }),
     keep(holds) {
       for (const id of [...cards.keys()]) if (!holds(id)) cards.delete(id);

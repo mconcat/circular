@@ -4,9 +4,9 @@
 usage: flag-off <demo url> [flag | -]
 
 The flag comes from the second argument. "-" reads it from standard input instead: the
-pipeline's flag_off tool passes "-", so the flag comes from the tool call's arguments. With
-no flag named (no argument, or empty input), every flag whose default variant is not "off"
-is set to "off".
+pipeline's flag_off tool passes "-", so the flag comes from the tool call's arguments, and
+empty input is refused. With no second argument, flag-off checks every flag. It sets the
+default to "off", skipping flags already off or without an "off" variant.
 
 It touches one thing: the demo's flag file (src/flagd/demo.flagd.json in the demo
 checkout), read and written through the Feature Flags page's own API at
@@ -26,6 +26,9 @@ def main():
     wanted = sys.argv[2] if len(sys.argv) == 3 else ""
     if wanted == "-":
         wanted = sys.stdin.read().strip()
+        if not wanted:
+            print("flag-off: no flag on standard input", file=sys.stderr)
+            return 2
     with urllib.request.urlopen(api + "read-file", timeout=10) as response:
         config = json.load(response)
     flags = config["flags"]
@@ -41,7 +44,12 @@ def main():
         changed.append(name + ": " + str(flag["defaultVariant"]) + " -> off")
         flag["defaultVariant"] = "off"
     if not changed:
-        print("no fault flag is on" if not wanted else wanted + " is already off")
+        if not wanted:
+            print("no flags changed")
+        elif flags[wanted].get("defaultVariant") == "off":
+            print(wanted + " is already off")
+        else:
+            print(wanted + " has no off variant")
         return 0
     body = json.dumps({"data": config}).encode()
     request = urllib.request.Request(api + "write-to-file", data=body, method="POST",

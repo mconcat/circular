@@ -24,41 +24,22 @@ pub(crate) fn debounce_source() -> SpecSource<NoExternalEffect> {
     )]))
 }
 
-pub(crate) fn throttle_source() -> SpecSource<NoExternalEffect> {
-    published_effect_free_source(
-        actor_label("Throttle"),
-        Description::from_static("Immediately pass events separated by a minimum interval."),
-        event_passthrough_rule(Shape::Var(Name::from_static("T"))),
-        suppressed_create_config_schema(
-            [(
-                config_path("minimum_interval"),
-                mandatory_slot_in(interval_space(IntervalDomain::Milliseconds), None),
-            )],
-            decision_suppression("throttled"),
-        ),
-    )
-}
-
 pub(crate) fn alert_source() -> SpecSource<NoExternalEffect> {
-    let polymorphic = polymorphic_event_flow();
     let fixed = PortSet::try_new(
         vec![required_primary_inlet(
             "event",
-            polymorphic.clone(),
+            polymorphic_event_flow(),
             "Event",
         )],
-        vec![
-            primary_outlet("event", polymorphic, "Event"),
-            OutletSpec::new(
-                authored_port_id("transition"),
-                Flow::Stream(alert_transition_shape()),
-                Arity::Many,
-                false,
-                port_label("Transition"),
-            ),
-        ],
+        vec![OutletSpec::new(
+            authored_port_id("transition"),
+            Flow::Stream(alert_transition_shape()),
+            Arity::Many,
+            false,
+            port_label("Transition"),
+        )],
     )
-    .expect("alert's event and transition outlets have distinct names");
+    .expect("alert inlet and transition outlet have distinct names");
 
     published_effect_free_source(
         actor_label("Alert"),

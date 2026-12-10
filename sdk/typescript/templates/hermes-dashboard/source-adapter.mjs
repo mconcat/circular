@@ -3,17 +3,16 @@
  *
  * Everything this file knows about Hermes lives in two regular expressions, one level table and
  * one contention-marker table — all of them authored `parse`/`map` configuration on a wire, never
- * an engine primitive. `graph.mjs` downstream reads the normalized envelope only and contains no
+ * an engine primitive. `program.ts` downstream reads the normalized envelope only and contains no
  * Hermes spelling. Replacing Hermes with another log-writing harness means replacing this file's
- * `hermesSource()` topology and its two patterns while preserving the normalized contract
+ * patterns and normalization settings while preserving the normalized contract
  *
  *   {agent, log, at, level, logger, message, session, recognized, evidence{}, contention{}}
  *
  * ## Format source
  *
- * Measured on this host, 2026-09-19: Hermes Agent 0.20.6
- * (`hermes-agent/pyproject.toml` version = "0.20.6"; Nous Research `hermes-agent`), installed at
- * `~/hermes-fleet/hermes-agent` (stock) and `~/hermes-meerkat/hermes-agent` (OAuth build).
+ * Hermes Agent 0.20.6 (`hermes-agent/pyproject.toml` version = `"0.20.6"`, Nous Research
+ * `hermes-agent`).
  *
  * The line shape is not inferred from samples alone. `hermes-agent/hermes_logging.py` holds
  *
@@ -32,19 +31,17 @@
  * `named_profile_home()`), so the agent identity is the profile directory in the file path —
  * which is why the first `parse` reads `path` and not the line body.
  *
- * ## What was measured and what was not
+ * ## Observed log records and format-derived cases
  *
- * - **Measured** (724 lines across five fleet profiles and the personal home, 2026-09-19):
- *   levels `INFO` and `WARNING`; the timestamp, logger and message layout; the four contention
- *   markers below; and that 102 of those 724 lines (14%) carry no log prefix at all (start-up
- *   banner art and the `gateway-*-diag.log` dumps). That last number is why the normalization
- *   chain ends at a `match` actor instead of assuming every tailed line parses.
- * - **Not measured**: a session-tagged line (no session ran while these logs were written), and
- *   an `ERROR`/`CRITICAL` line. Both shapes come from the format string and Python's stdlib,
- *   cited above, not from a sample.
- * - **Not present, therefore not invented**: `conflict`, `exception`, `Traceback`, `timeout`,
- *   `busy`, `in use`, `retry`, `throttle`, `degraded` occur zero times in the measured corpus.
- *   Git-conflict and worktree-contention spellings are absent from this surface entirely.
+ * - **Observed in live gateway logs**: levels `INFO` and `WARNING`; the timestamp, logger and
+ *   message layout; the four contention markers below; and unprefixed lines such as start-up
+ *   banner art and `gateway-*-diag.log` JSON dumps. Those unprefixed lines are why the
+ *   normalization chain ends at a `match` actor instead of assuming every tailed line parses.
+ * - **Derived from `_LOG_FORMAT` and Python `logging`**: session-tagged lines and
+ *   `ERROR`/`CRITICAL` lines.
+ * - **Not invented**: generic words such as `conflict`, `exception`, `Traceback`, `timeout`,
+ *   `busy`, `in use`, `retry`, `throttle` and `degraded` are not added as contention markers
+ *   without a concrete Hermes log record that emits them.
  */
 
 /** Hermes' own `parse` patterns, in the engine's RE2 dialect (no lookaround, no backreferences). */
@@ -61,7 +58,7 @@ export const LINE_PATTERN =
  * reads marker text because the OTLP severity it receives is untrustworthy (a Codex error arrives
  * there carrying `severityText: "INFO"`).
  * This source has no such gap: `%(levelname)s` is emitted by the logging module for every record,
- * and it was present on every one of the 622 parseable measured lines. Folding message text into
+ * and it is present on every parseable line. Folding message text into
  * severity here would instead misclassify — `WS error … reconnecting` and
  * `payment / credit error` are both WARNING records whose text contains `error`.
  */
@@ -121,42 +118,3 @@ export const NORMALIZATION_TRANSFORM = [
 
 /** The predicate the conflict wire carries: one contention marker is enough. */
 export const CONTENTION_PREDICATE = "event.contention.any";
-
-/**
- * The listener declaration and the wire that normalizes what it tails.
- *
- * The source is one `listener` for the whole fleet, not one per agent: the glob spans every
- * profile and the agent identity comes back in `path`. That keeps adding an agent a matter of the
- * `agents` list this template routes on, with no second reader of the same directory tree.
- */
-export function hermesSource({ root, glob, pollMs, capabilityRoots }) {
-  return Object.freeze({
-    actors: [
-      {
-        id: "hermes_logs",
-        actorType: "listener",
-        config: {
-          source: { kind: "file_tail", value: { glob, poll: pollMs } },
-          capabilities: { FsRead: { approval: "none", roots: capabilityRoots ?? [root] } },
-        },
-      },
-      {
-        id: "parse_path",
-        actorType: "parse",
-        config: { decoder: "regex", field: "path", arguments: { pattern: PATH_PATTERN } },
-      },
-      {
-        id: "parse_line",
-        actorType: "parse",
-        config: { decoder: "regex", field: "body", arguments: { pattern: LINE_PATTERN } },
-      },
-      { id: "normalize", actorType: "map", config: { transform: NORMALIZATION_TRANSFORM } },
-    ],
-    edges: [
-      { from: "hermes_logs", fromPort: "line", to: "parse_path", toPort: "event" },
-      { from: "parse_path", fromPort: "event", to: "parse_line", toPort: "event" },
-      { from: "parse_line", fromPort: "event", to: "normalize", toPort: "event" },
-      { from: "normalize", fromPort: "event", to: "line_match", toPort: "event" },
-    ],
-  });
-}

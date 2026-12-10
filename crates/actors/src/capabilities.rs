@@ -17,6 +17,31 @@ pub enum Condition {
     Always,
     ConfigPresent(ConfigPath),
     ConfigEquals { at: ConfigPath, value: Value },
+    ConfigAbsent(ConfigPath),
+}
+
+impl Condition {
+    /// Read only this actor's config. A caller evaluating under a budget shares
+    /// that budget for structural equality and receives exhaustion as an error.
+    pub(crate) fn holds(
+        &self,
+        config: &Value,
+        budget: Option<&mut EvaluationBudget>,
+    ) -> Result<bool, BudgetExhausted> {
+        let at = |path: &ConfigPath| crate::config::config_at(config, path.segments());
+        match self {
+            Self::Always => Ok(true),
+            Self::ConfigPresent(path) => Ok(at(path).is_some()),
+            Self::ConfigAbsent(path) => Ok(at(path).is_none()),
+            Self::ConfigEquals { at: path, value } => match at(path) {
+                None => Ok(false),
+                Some(actual) => match budget {
+                    Some(budget) => actual.strict_eq_with_budget(value, budget),
+                    None => Ok(actual == value),
+                },
+            },
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]

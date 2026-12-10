@@ -1,8 +1,7 @@
 # route
 
 Sends each incoming event to exactly one outlet, chosen by comparing a value taken from the
-payload against a finite set of cases you declare. Anything that does not match a declared
-case goes to `unmatched`, which is an ordinary output and not a failure lane.
+payload against a finite set of cases you declare. An event that matches no case leaves on the regular `unmatched` outlet.
 
 ## Ports
 
@@ -13,15 +12,15 @@ case goes to `unmatched`, which is an ordinary output and not a failure lane.
 | Outlet | `unmatched` | The same payload, unchanged | No — but it is the only place an unmatched event goes |
 
 The case outlets are generated from your configuration: a `cases` key `k` produces an
-outlet named `route_<k>`. Case names must survive being spelled into a port name. There is
+outlet named `route_<k>`. Each case name must produce a valid port name. There is
 no primary outlet — `unmatched` is not an implicit default, so every outlet you want is
-wired by name. There is no `_error` outlet.
+wired by name.
 
 ## Configuration
 
 | Key | Type | Required | Meaning |
 | --- | --- | --- | --- |
-| `at` | Array of path segments | **Yes — no default** | The exact payload path whose value is compared. An empty array selects the whole payload. |
+| `at` | Array of path segments | **Yes — no default** | The exact path to the payload value to compare. An empty array selects the whole payload. |
 | `cases` | Object: case name → match value | **Yes — no default** | Each case pairs a name with a value; an event whose value matches leaves on that case's outlet. A case named `k` makes the outlet `route_k`. May be empty, in which case everything goes to `unmatched`. |
 
 Match values are compared by **structural equality**, with no coercion: the number `1`, the

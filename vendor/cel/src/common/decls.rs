@@ -67,7 +67,9 @@ impl FunctionDecl {
 pub struct OverloadDecl {
     pub id: String,
     arg_types: Vec<Type>,
+    //result_type: &'a Type<'a>,
     member_function: bool,
+    //operand_traits: TraitSet,
     op: Function,
 }
 

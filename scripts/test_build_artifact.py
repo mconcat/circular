@@ -28,6 +28,7 @@ def complete_asset(root):
     (root / "reference").mkdir()
     (root / "reference/retired.md").write_text("# Retired\n")
     builder.build_bundle(root, asset)
+    builder.stage_notices(builder.ROOT, asset)
     # Test fixture only: production values come from artifact-self.rs.
     description = {"identity": {"version": "fixture"}, "fixture-axis": {"state": "undeclared"}}
     builder.write_json(asset / "self.json", description)
@@ -56,9 +57,9 @@ def committed_checkout(root):
 
 class DaemonAssetTest(unittest.TestCase):
     def test_a_tree_with_changes_is_refused_before_anything_is_built(self):
-        refusal = ("build-artifact: ASSET_SOURCE_MISMATCH: the checkout has uncommitted or untracked "
-                   "files (git status lists them), and the installer refuses a daemon asset built "
-                   "from such a tree; build from a clean checkout of the commit\n")
+        refusal = ("build-artifact: ASSET_SOURCE_MISMATCH: the checkout contains uncommitted changes "
+                   "or untracked files (see git status). The installer rejects daemon assets built "
+                   "from this source. Build from a clean checkout of the commit.\n")
         changes = {
             "untracked file": lambda root: (root / "notes.txt").write_text("not committed\n"),
             "changed tracked file": lambda root: (root / ".gitignore").write_text("/dist/\n/BUILD_INFO\n# edited\n"),
@@ -125,7 +126,9 @@ class DaemonAssetTest(unittest.TestCase):
             self.assertEqual(names, sorted([
                 asset.name, f"{asset.name}/bin", f"{asset.name}/bin/circular-daemon",
                 f"{asset.name}/docs", f"{asset.name}/docs/index.json", f"{asset.name}/docs/pages",
-                f"{asset.name}/docs/pages/retired.md", f"{asset.name}/self.json"]))
+                f"{asset.name}/docs/pages/retired.md", f"{asset.name}/self.json",
+                f"{asset.name}/NOTICE", f"{asset.name}/LICENSE", f"{asset.name}/vendor",
+                f"{asset.name}/vendor/cel", f"{asset.name}/vendor/cel/LICENSE"]))
             # Owner columns: uid and gid 0, no account name of the machine that built it.
             self.assertEqual({tuple(line.split()[2:4]) for line in listed}, {("0", "0")})
             unpacked = root / "unpacked"

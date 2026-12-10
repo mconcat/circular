@@ -9,9 +9,33 @@ use std::{
 };
 use tokio::sync::{mpsc, oneshot};
 
+#[derive(Debug)]
+pub(crate) enum TimeActorError {
+    Unavailable,
+}
+
+impl TimeActorError {
+    pub(crate) fn detail(&self) -> circular_actors::FailureDetail {
+        match self {
+            Self::Unavailable => {
+                circular_actors::FailureDetail::new("time_actor.unavailable", None)
+            }
+        }
+    }
+}
+
+impl std::fmt::Display for TimeActorError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Unavailable => f.write_str("the time actor stopped answering"),
+        }
+    }
+}
+
 type TimeQuery = oneshot::Sender<Tick>;
 
 pub struct TimeActor {
+    diagnostics: crate::diagnostics::Diagnostics,
     queries: arc_swap::ArcSwap<mpsc::UnboundedSender<TimeQuery>>,
     runtime: tokio::runtime::Handle,
     declared: Arc<dyn TickSource>,
@@ -20,10 +44,15 @@ pub struct TimeActor {
 }
 
 impl TimeActor {
-    pub fn spawn(handle: &tokio::runtime::Handle, source: Arc<dyn TickSource>) -> Self {
+    pub fn spawn(
+        handle: &tokio::runtime::Handle,
+        source: Arc<dyn TickSource>,
+        execution: &crate::execution_profile::ProductExecutionProfile,
+    ) -> Self {
         let (queries, join) = Self::stand_task(handle, &source);
         drop(join);
         Self {
+            diagnostics: execution.diagnostics(),
             queries: arc_swap::ArcSwap::from_pointee(queries),
             runtime: handle.clone(),
             declared: source,
@@ -69,9 +98,9 @@ impl TimeActor {
             return false;
         }
         drop(join);
-        eprintln!(
-            "circular: the time actor task ended while its mailbox was open; a successor stands"
-        );
+        self.diagnostics.send(format!(
+            "circular: the time actor task ended while its mailbox was open. A replacement time actor is standing."
+        ));
         self.successor_stood.store(true, Ordering::SeqCst);
         self.queries.store(Arc::new(queries));
         true
@@ -134,7 +163,11 @@ mod tests {
             .build()
             .unwrap();
         let source = manual(11);
-        let time = Arc::new(TimeActor::spawn(runtime.handle(), source.clone()));
+        let time = Arc::new(TimeActor::spawn(
+            runtime.handle(),
+            source.clone(),
+            &Default::default(),
+        ));
         runtime.block_on(async move {
             let arrivals = Arc::new(AtomicUsize::new(0));
             let asking = {

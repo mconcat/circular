@@ -3,7 +3,7 @@ import type {
   CircularValue,
   ActorId,
 } from "@circular/protocol";
-import type { ActorInputName, ActorOutputName } from "@circular/specs";
+import type { ActorInjectableInputName, ActorInputName, ActorOutputName } from "@circular/specs";
 import type {
   AuthoringConfigFor,
   BoundaryInterface,
@@ -14,7 +14,6 @@ import type {
 import type {
   LayoutActorReference,
   ActorAuthoringSurface,
-  Presentation,
 } from "./presentation.js";
 import type {
   CurrentHandleMode,
@@ -35,12 +34,10 @@ type OverridePortValue<Ports, Name extends string> = [Ports] extends [never] ? C
 type InputPortValue<Name, Ports, Port extends string> = Name extends "agent"
   ? Port extends "turn" ? string | Uint8Array | { readonly op: never } : OverridePortValue<Ports, Port>
   : OverridePortValue<Ports, Port>;
-export type InputNameFor<Name extends PublicActorSpelling, Overrides = never> =
-  Name extends "agent"
-    ? Exclude<ActorInputName<CanonicalActorTypeFor<Name>> | OverridePortName<Overrides>, "control">
-    : ActorInputName<CanonicalActorTypeFor<Name>> | OverridePortName<Overrides>;
-type OutputNameFor<Name extends PublicActorSpelling, Overrides> =
-  | ActorOutputName<CanonicalActorTypeFor<Name>>
+export type InputNameFor<Name extends PublicActorSpelling, Overrides = never, Config = never> =
+  ActorInputName<CanonicalActorTypeFor<Name>, Config> | OverridePortName<Overrides>;
+type OutputNameFor<Name extends PublicActorSpelling, Overrides, Config = never> =
+  | ActorOutputName<CanonicalActorTypeFor<Name>, Config>
   | OverridePortName<Overrides>;
 type BoundaryValues<Names extends string> = {
   readonly [Name in Names]: CircularValue;
@@ -50,12 +47,13 @@ import type { SourceOnlyActorSpelling, FlowActorSpelling, TerminalActorSpelling,
 import type { DownstreamActorMethods } from "./catalog.generated.js";
 export type { SourceOnlyActorSpelling, FlowActorSpelling, TerminalActorSpelling, MultiOutletActorSpelling, DynamicPortActorSpelling } from "./surface.generated.js";
 
-/** Provides actor identity, named endpoint selection, and authored non-edge operations. */
+/** Provides the actor's identity, its named endpoints, and authoring operations other than wiring. */
 export interface ActorHandle<
   Name extends PublicActorSpelling = PublicActorSpelling,
   Mode extends HandleMode = HandleMode,
   Inputs = never,
   Outputs = never,
+  Config = never,
 > extends LayoutActorReference,
     ActorAuthoringSurface {
   /** Names the public constructor spelling that created or resolved this handle. */
@@ -63,19 +61,17 @@ export interface ActorHandle<
   /** Distinguishes new and anchored-current handles. */
   readonly mode: Mode;
   /** Endpoints named by the pinned catalog or program admission. */
-  readonly in: { readonly [P in InputNameFor<Name, Inputs>]: TargetEndpoint<InputPortValue<Name, Inputs, P>, Mode> & InletObservation };
+  readonly in: { readonly [P in InputNameFor<Name, Inputs, Config>]: TargetEndpoint<InputPortValue<Name, Inputs, P>, Mode> & InletObservation<P extends ActorInjectableInputName<CanonicalActorTypeFor<Name>, Config> ? true : false> };
   /** Endpoints named by the pinned catalog or program admission. */
-  readonly out: { readonly [P in OutputNameFor<Name, Outputs>]: SourceEndpoint<OverridePortValue<Outputs, P>, Mode> };
+  readonly out: { readonly [P in OutputNameFor<Name, Outputs, Config>]: SourceEndpoint<OverridePortValue<Outputs, P>, Mode> };
   /** Claims one observed fixed export role without defining a full export mount. */
   export(role: "progress" | "result" | "error"): this;
-  /** Replaces the complete generated actor configuration (every handle, new or current). */
+  /** Replaces the actor's entire generated configuration. This applies to both new and current handles. */
   replaceConfig(config: AuthoringConfigFor<Name>): void;
-  /** Replaces the complete normalized presentation value. */
-  replacePresentation(presentation: Presentation): void;
   /**
-   * Retires the bound actor: first each export mount that names it in any role, then the actor. The
-   * mount verbs are the ones a canvas Delete sends; the actor's wires go with the actor in the
-   * daemon. A handle made by this program names no mount yet.
+   * Emits one RetireActor. The daemon retires the actor, its wires and presentation, and its child
+   * scope and contents. It also retires any mount in the edit target that names the actor or a
+   * descendant in any role.
    */
   remove(): void;
 }
@@ -94,8 +90,9 @@ export interface FlowActorHandle<
   Mode extends HandleMode,
   Input = CircularValue,
   Output = CircularValue,
-> extends ActorHandle<Name, Mode>,
-    TargetEndpoint<InputPortValue<Name, { turn: Input }, "turn">, Mode>,
+  Config = never,
+> extends ActorHandle<Name, Mode, never, never, Config>,
+    TargetEndpoint<"turn" extends InputNameFor<Name, never, Config> ? InputPortValue<Name, { turn: Input }, "turn"> : Input, Mode>,
     SourceEndpoint<Output, Mode> {}
 
 /** Represents a target-only terminal actor. */
@@ -106,7 +103,7 @@ export interface TerminalActorHandle<
 > extends ActorHandle<Name, Mode>,
     TargetEndpoint<Input, Mode> {}
 
-/** Represents an actor without primary endpoints; named ports require explicit selection. */
+/** Represents an actor with no primary endpoints. Select named ports explicitly. */
 export interface MultiOutletActorHandle<
   Name extends MultiOutletActorSpelling,
   Mode extends HandleMode,
@@ -126,6 +123,8 @@ export interface WritableBoundaryActorHandle<
   export(role: "request" | "progress" | "result" | "error"): this;
 }
 
+declare const templateNames: unique symbol;
+
 /** Represents a nested pipeline with literal config-derived endpoint names. */
 export interface PipelineActorHandle<
   Mode extends HandleMode,
@@ -139,7 +138,7 @@ export interface PipelineActorHandle<
     BoundaryValues<OutputNames>
   > {
   /** Preserves the template-name parameter for exact config-derived typing. */
-  readonly templateNames?: TemplateNames;
+  readonly [templateNames]?: TemplateNames;
 }
 
 export type ReplicatorActorHandle<
@@ -151,7 +150,7 @@ export type ReplicatorActorHandle<
 
 /** Holds the anchor of a current actor: its stable identity and the revision it is bound to. */
 export interface CurrentActorOperations<Name extends PublicActorSpelling> {
-  /** Holds the stable authoring actor identity and never a runtime actor identity. */
+  /** The actor's stable authoring identity. Runtime actor identities cannot be used here. */
   readonly actorId: ActorId;
   /** Holds the authoring revision to which this handle is bound. */
   readonly revision: AuthoringRevision;
@@ -173,7 +172,8 @@ export interface NewFlowActorHandle<
   Name extends FlowActorSpelling,
   Input = CircularValue,
   Output = CircularValue,
-> extends FlowActorHandle<Name, NewHandleMode, Input, Output> {}
+  Config = never,
+> extends FlowActorHandle<Name, NewHandleMode, Input, Output, Config> {}
 
 /** Represents a newly declared terminal actor. */
 export interface NewTerminalActorHandle<

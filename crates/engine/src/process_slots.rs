@@ -141,9 +141,39 @@ mod tests {
                 self.0.send(()).unwrap();
             }
         }
-        let slots = ProcessSlots::new(NonZeroUsize::new(1).unwrap(), None);
+        let config = crate::execution_profile::ProcessExecutorConfig {
+            max_concurrent: NonZeroUsize::new(1).unwrap(),
+            queue_capacity: Some(NonZeroUsize::new(1).unwrap()),
+            max_output_bytes: 1024,
+            deadline: std::time::Duration::from_secs(1),
+        };
+        let assemble = || {
+            crate::execution_profile::ProductExecutionProfile::new().with_process_executor(
+                &config,
+                circular_runtime::NormalizedPath::new("/workspace").unwrap(),
+                std::path::PathBuf::from("/state"),
+            )
+        };
+        let first = assemble();
+        let slots = first.process_slots().unwrap();
         let active = slots.reserve(&crate::test_effect(0), 1).unwrap();
-        let next = slots.reserve(&crate::test_effect(1), 1).unwrap();
+        let next = first
+            .clone()
+            .process_slots()
+            .unwrap()
+            .reserve(&crate::test_effect(1), 1)
+            .unwrap();
+        assert!(!next.ready());
+        assert!(slots.reserve(&crate::test_effect(2), 1).is_none());
+        let other = assemble()
+            .process_slots()
+            .unwrap()
+            .reserve(&crate::test_effect(0), 1)
+            .unwrap();
+        assert!(
+            other.ready(),
+            "another root owns its own running slot and queue"
+        );
         let (send, receive) = std::sync::mpsc::channel();
         next.set_waker(std::task::Waker::from(Arc::new(Ready(send))));
         assert!(receive.try_recv().is_err());

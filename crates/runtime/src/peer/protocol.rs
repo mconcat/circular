@@ -3,9 +3,7 @@ use std::error::Error;
 use std::fmt;
 use std::num::NonZeroUsize;
 
-use crate::capability::{
-    Capability, CapabilitySet, Granted, PeerAdvertise, PeerDiscover, PeerReceive, PeerSend,
-};
+use crate::capability::{Capability, CapabilitySet, Granted, PeerAdvertise, PeerReceive, PeerSend};
 use crate::effect::EffectCtor;
 
 use super::ids::*;
@@ -42,12 +40,6 @@ impl PeerCursor {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum PeerDiscoveryMode {
-    Snapshot,
-    Streaming,
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum PeerAdvertisementMode {
     NativePeer,
     RelayPeer,
@@ -79,108 +71,6 @@ circular_core::closed_table! {
         Expired = 6 => "expired",
         Unreachable = 7 => "unreachable",
     }
-}
-
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct DiscoverRequest {
-    adapter: PeerAdapterName,
-    pub(super) realm: PeerRealmId,
-    display_name: Option<PeerDisplayName>,
-}
-
-impl DiscoverRequest {
-    #[must_use]
-    pub const fn new(
-        adapter: PeerAdapterName,
-        realm: PeerRealmId,
-        display_name: Option<PeerDisplayName>,
-    ) -> Self {
-        Self {
-            adapter,
-            realm,
-            display_name,
-        }
-    }
-
-    #[must_use]
-    pub const fn adapter(&self) -> &PeerAdapterName {
-        &self.adapter
-    }
-
-    #[must_use]
-    pub const fn realm(&self) -> &PeerRealmId {
-        &self.realm
-    }
-
-    #[must_use]
-    pub const fn display_name(&self) -> Option<&PeerDisplayName> {
-        self.display_name.as_ref()
-    }
-}
-
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct PeerSnapshot {
-    realm: PeerRealmId,
-    peers: Box<[Peer]>,
-    observed_at: PeerStamp,
-}
-
-impl PeerSnapshot {
-    #[must_use]
-    pub fn new(realm: PeerRealmId, peers: impl Into<Box<[Peer]>>, observed_at: PeerStamp) -> Self {
-        Self {
-            realm,
-            peers: peers.into(),
-            observed_at,
-        }
-    }
-
-    #[must_use]
-    pub const fn realm(&self) -> &PeerRealmId {
-        &self.realm
-    }
-
-    #[must_use]
-    pub const fn peers(&self) -> &[Peer] {
-        &self.peers
-    }
-
-    #[must_use]
-    pub const fn observed_at(&self) -> PeerStamp {
-        self.observed_at
-    }
-
-    pub fn resolve_unique(
-        &self,
-        display_name: &PeerDisplayName,
-    ) -> Result<&Peer, PeerResolveError> {
-        let matches = self
-            .peers
-            .iter()
-            .filter(|peer| peer.display_name() == display_name)
-            .collect::<Vec<_>>();
-        match matches.as_slice() {
-            [] => Err(PeerResolveError::NotFound(display_name.clone())),
-            [peer] => Ok(peer),
-            _ => Err(PeerResolveError::Ambiguous {
-                display_name: display_name.clone(),
-                candidates: matches
-                    .into_iter()
-                    .map(|peer| peer.address().clone())
-                    .collect::<Vec<_>>()
-                    .into_boxed_slice(),
-            }),
-        }
-    }
-}
-
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub enum PeerResolveError {
-    NotFound(PeerDisplayName),
-    Ambiguous {
-        display_name: PeerDisplayName,
-        candidates: Box<[PeerAddress]>,
-    },
 }
 
 #[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
@@ -570,6 +460,7 @@ pub struct SubmissionReceipt {
     provider_id: Option<ProviderMessageId>,
     disposition: DeliveryDisposition,
     accepted_at: PeerStamp,
+    provider: OpaqueProviderFields,
 }
 
 impl SubmissionReceipt {
@@ -578,6 +469,7 @@ impl SubmissionReceipt {
         provider_id: Option<ProviderMessageId>,
         disposition: DeliveryDisposition,
         accepted_at: PeerStamp,
+        provider: OpaqueProviderFields,
     ) -> Result<Self, SubmissionReceiptError> {
         if !matches!(
             disposition,
@@ -590,6 +482,7 @@ impl SubmissionReceipt {
             provider_id,
             disposition,
             accepted_at,
+            provider,
         })
     }
 
@@ -611,6 +504,40 @@ impl SubmissionReceipt {
     #[must_use]
     pub const fn accepted_at(&self) -> PeerStamp {
         self.accepted_at
+    }
+
+    #[must_use]
+    pub const fn provider(&self) -> &OpaqueProviderFields {
+        &self.provider
+    }
+}
+
+/// Actor-local fold handed directly to a new adapter, never encoded in a Bind term.
+/// Each outstanding owned submission retains at most its last acknowledged envelope.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct BindResume {
+    pub binding: Option<PeerBinding>,
+    pub submissions:
+        std::collections::BTreeMap<PeerMessageId, (SubmissionReceipt, Option<PeerEventEnvelope>)>,
+    pub acknowledged: Option<PeerCursor>,
+}
+
+impl BindResume {
+    /// Common cursor fold; ownership and terminal events belong to the provider bridge.
+    pub fn recorded(&mut self, outcome: &crate::OutcomePayload) {
+        match outcome {
+            crate::OutcomePayload::PeerBinding(binding) => {
+                self.binding = Some(binding.clone());
+            }
+            crate::OutcomePayload::PeerAcknowledged(envelope) => {
+                self.acknowledged = Some(
+                    self.acknowledged
+                        .map_or(envelope.cursor(), |cursor| cursor.max(envelope.cursor())),
+                );
+            }
+            crate::OutcomePayload::UnbindReceipt(_) => *self = Self::default(),
+            _ => {}
+        }
     }
 }
 
@@ -669,7 +596,6 @@ impl PeerDiagnostic {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum PeerEvent {
     Inbound(PeerMessage),
-    PeerSnapshotChanged(PeerSnapshot),
     BindingStateChanged {
         binding: PeerBindingId,
         state: PeerBindingState,
@@ -824,6 +750,9 @@ circular_core::closed_table! {
         UnsupportedCapability = 12 => "peer_unsupported_capability",
         SubmissionUnknown = 13 => "peer_submission_unknown",
         NameConflict = 14 => "peer_name_conflict",
+        NoPendingEvent = 15 => "peer_no_pending_event",
+        OutOfOrder = 16 => "peer_out_of_order",
+        EventMismatch = 17 => "peer_event_mismatch",
     }
 }
 
@@ -851,10 +780,6 @@ impl PeerFailure {
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum PeerEffect {
-    Discover {
-        grant: Granted<PeerDiscover>,
-        request: DiscoverRequest,
-    },
     Bind {
         advertise: Granted<PeerAdvertise>,
         receive: Granted<PeerReceive>,
@@ -869,6 +794,10 @@ pub enum PeerEffect {
         binding: PeerBindingId,
         after: Option<PeerCursor>,
     },
+    Acknowledge {
+        grant: Granted<PeerReceive>,
+        envelope: super::PeerEventEnvelope,
+    },
     Unbind {
         grant: Granted<PeerAdvertise>,
         binding: PeerBindingId,
@@ -879,11 +808,11 @@ impl PeerEffect {
     #[must_use]
     pub const fn constructor(&self) -> EffectCtor {
         match self {
-            Self::Discover { .. } => EffectCtor::PeerDiscover,
             Self::Bind { .. } => EffectCtor::PeerBind,
             Self::Send { .. } => EffectCtor::PeerSend,
             Self::Unbind { .. } => EffectCtor::PeerUnbind,
             Self::Receive { .. } => EffectCtor::PeerReceive,
+            Self::Acknowledge { .. } => EffectCtor::PeerAcknowledge,
         }
     }
 
@@ -892,12 +821,13 @@ impl PeerEffect {
     #[must_use]
     pub fn required_capabilities(&self) -> CapabilitySet {
         match self {
-            Self::Discover { .. } => CapabilitySet::singleton(Capability::PeerDiscover),
             Self::Bind { .. } => CapabilitySet::singleton(Capability::PeerAdvertise)
                 .join(&CapabilitySet::singleton(Capability::PeerReceive)),
             Self::Send { .. } => CapabilitySet::singleton(Capability::PeerSend),
             Self::Unbind { .. } => CapabilitySet::singleton(Capability::PeerAdvertise),
-            Self::Receive { .. } => CapabilitySet::singleton(Capability::PeerReceive),
+            Self::Receive { .. } | Self::Acknowledge { .. } => {
+                CapabilitySet::singleton(Capability::PeerReceive)
+            }
         }
     }
 }
@@ -905,10 +835,10 @@ impl PeerEffect {
 /// Capability evidence erased from the normalized, recordable peer request term.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum PeerEffectTerm {
-    Discover(DiscoverRequest),
     Bind(BindRequest),
     Send(SendRequest),
     Unbind(PeerBindingId),
+    Acknowledge(super::PeerEventEnvelope),
     Receive {
         binding: PeerBindingId,
         after: Option<PeerCursor>,
@@ -918,10 +848,10 @@ pub enum PeerEffectTerm {
 impl From<&PeerEffect> for PeerEffectTerm {
     fn from(effect: &PeerEffect) -> Self {
         match effect {
-            PeerEffect::Discover { request, .. } => Self::Discover(request.clone()),
             PeerEffect::Bind { request, .. } => Self::Bind(request.clone()),
             PeerEffect::Send { request, .. } => Self::Send(request.clone()),
             PeerEffect::Unbind { binding, .. } => Self::Unbind(binding.clone()),
+            PeerEffect::Acknowledge { envelope, .. } => Self::Acknowledge(envelope.clone()),
             PeerEffect::Receive { binding, after, .. } => Self::Receive {
                 binding: binding.clone(),
                 after: *after,

@@ -1,0 +1,154 @@
+<!doctype html>
+<html lang="en" data-theme="light">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover" />
+    <meta name="apple-mobile-web-app-capable" content="yes" />
+    <meta name="mobile-web-app-capable" content="yes" />
+    <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+    <title>Circular</title>
+    <link rel="stylesheet" href="float/tokens.css" />
+    <link rel="stylesheet" href="float/parts/window.css" />
+    <link rel="stylesheet" href="float/parts/wire.css" />
+    <link rel="stylesheet" href="float/parts/hands.css" />
+    <link rel="stylesheet" href="float/parts/list.css" />
+    <link rel="stylesheet" href="float/parts/menu.css" />
+    <link rel="stylesheet" href="float/journal.css" />
+    <link rel="stylesheet" href="float/secrets.css" />
+    <link rel="stylesheet" href="float/form.css" />
+    <link rel="stylesheet" href="float/parts/fill.css" />
+    <link rel="stylesheet" href="float/parts/run.css" />
+    <link rel="stylesheet" href="float/parts/fly.css" />
+    <link rel="stylesheet" href="float/parts/path.css" />
+    <link rel="stylesheet" href="float/parts/attention.css" />
+    <link rel="stylesheet" href="float/parts/sheet.css" />
+    <link rel="stylesheet" href="float/walk.css" />
+    <style>
+      /* The window has no frame of its own (hiddenInset): this strip is where it is dragged by. */
+      .window-drag { position: fixed; inset: 0 0 auto 0; height: calc(28px + env(safe-area-inset-top, 0px)); -webkit-app-region: drag; }
+      /* The strip precedes the stage. Only content inside its DOM layers cuts the native drag region. */
+      #stage > :not(canvas) * { -webkit-app-region: no-drag; }
+      /* What the ground says while no pipeline's windows say what is there (float/first.mjs): why, and
+         what to do next — the pipelines to choose from among them. */
+      #ground-note { position: fixed; inset: 0; z-index: 4000; display: grid; place-items: center; pointer-events: none; }
+      #ground-note[hidden] { display: none; }
+      #ground-note .line { display: flex; flex-direction: column; gap: 6px; min-width: 220px; pointer-events: auto;
+        font: var(--fs-read)/var(--lh-read) var(--sans); color: var(--ink2); }
+      #ground-note .line p { margin: 0 0 4px; }
+      /* A code's sentence (why, its cause, a press's refusal) takes the observation's ink and ground
+         (tokens.css .float-observation), so it reads over the grid and over a window. The list's heading
+         stays quiet. */
+      #ground-note .line .said { padding: 2px 6px; color: var(--ink); background: var(--paper2); }
+      #ground-note .line .heading { color: var(--ink3); }
+      #ground-note .line button { all: unset; padding: 6px 10px; border-radius: 6px; background: var(--panel);
+        color: var(--ink); box-shadow: var(--shadow); cursor: pointer; font: var(--fs-read)/var(--lh-read) var(--sans); }
+      #ground-note .line button:disabled { color: var(--ink3); box-shadow: none; cursor: default; }
+      #ground-note .line button:focus-visible { outline: 1.5px solid var(--ink); }
+    </style>
+    <script type="importmap">
+      {"imports": {"@xterm/xterm": "./node_modules/@xterm/xterm/lib/xterm.mjs", "@circular/protocol/tables": "./node_modules/@circular/protocol/src/tables.generated.js", "@circular/protocol/internal/declaration-rows": "./node_modules/@circular/protocol/src/internal/declaration-rows.js", "@circular/exports/internal": "./node_modules/@circular/exports/src/surface-value.js", "@circular/client": "./node_modules/@circular/client/src/index.js", "@circular/client/subscription": "./node_modules/@circular/client/src/subscription.js", "@circular/protocol": "./node_modules/@circular/protocol/src/index.js", "@circular/protocol/actor-query": "./node_modules/@circular/protocol/src/actor-query.js", "@circular/protocol/authoring-query": "./node_modules/@circular/protocol/src/authoring-query.js", "@circular/protocol/declaration": "./node_modules/@circular/protocol/src/declaration.js", "@circular/protocol/establishment": "./node_modules/@circular/protocol/src/establishment.js", "@circular/protocol/subscription": "./node_modules/@circular/protocol/src/subscription-values.js", "@circular/core": "./node_modules/@circular/core/src/index.js", "@circular/exports": "./node_modules/@circular/exports/src/index.js", "@circular/specs": "./node_modules/@circular/specs/src/index.js", "@circular/core/internal": "./node_modules/@circular/core/src/internal.js", "@circular/generator": "./node_modules/@circular/generator/src/generator-entry.js", "@circular/generator/internal": "./node_modules/@circular/generator/src/internal.js"}}
+    </script>
+  </head>
+  <body>
+    <div class="window-drag"></div>
+    <div id="stage"></div>
+    <div id="ground-note" hidden></div>
+    <script type="module">
+      import { createCanvas } from './float/core.mjs';
+      import { viewingPlace } from './float/where.mjs';
+      import installFly from './float/parts/fly.mjs';
+      import installWindow from './float/parts/window.mjs';
+      import installWire from './float/parts/wire.mjs';
+      import installHands from './float/parts/hands.mjs';
+      import installList from './float/parts/list.mjs';
+      import installMenu from './float/parts/menu.mjs';
+      import installFill from './float/parts/fill.mjs';
+      import installJournal from './float/journal.mjs';
+      import installSecrets from './float/secrets.mjs';
+      import installRun from './float/parts/run.mjs';
+      import installTouchHands from './float/parts/touch-hands.mjs';
+      import installAttention from './float/parts/attention.mjs';
+      import installSheet from './float/parts/sheet.mjs';
+      import installKeysSheet from './float/parts/keys-sheet.mjs';
+      import { start } from './float/source.mjs';
+      import { groundLine } from './float/first.mjs';
+      import { bindShortcuts, floatingShortcuts } from './renderer/shortcuts.mjs';
+      import { reattacher, awaitsDaemon } from './renderer/attachment.mjs';
+      import { wallClocks } from './renderer/wall-clock.mjs';
+      const params = new URLSearchParams(location.search);
+      const state = params.get('state');
+      if (state) document.title = state.replace(/\/+$/, '').split('/').pop() || 'Circular';
+      const canvas = createCanvas(document.getElementById('stage'), { theme: params.get('theme') === 'dark' ? 'dark' : 'light' });
+      canvas.provide('where', viewingPlace());
+      installFly(canvas);
+      installWindow(canvas);
+      installWire(canvas);
+      installHands(canvas, document.querySelector('.window-drag'));
+      installList(canvas);
+      installMenu(canvas);
+      installJournal(canvas);
+      installSecrets(canvas, { connect: req => window.circularConnection?.(req) });
+      installFill(canvas);
+      installRun(canvas, params.get('recentCode'));
+      installTouchHands(canvas);
+      installAttention(canvas);
+      installSheet(canvas);
+      installKeysSheet(canvas);
+      canvas.start();
+      let held;
+      let clocks = wallClocks();
+      let windows = new Map();
+      const ENTER_AT_OPEN = false;
+      let leave = null, away = null, back = null, opened = false;
+      const mode = pause => pause ? pause.force : null;
+      const rejoin = {
+        away: () => away,
+        back(pause) { away = null; back = { mode: mode(pause) }; },
+        shown(pause) { if (back && mode(pause) !== back.mode) back = null; return back !== null; },
+      };
+      const reattach = reattacher({ ask: async () => {
+        const answer = await run({ attach: true }, true);
+        if (answer === true) { reattach.stop(); return true; }
+        if (awaitsDaemon(answer?.connection)) reattach.tried(answer.connection); else reattach.stop();
+        return false;
+      } });
+      const run = async (first, again = false) => {
+        const answer = await start(canvas, { connect: window.circularConnection, frames: window.circularFrames,
+          pipeline: held ?? params.get('pipeline'), ground, first, again, clocks, windows, rejoin,
+          chose: project => {
+            if (held && held !== project) {
+              reattach.stop();
+              away = back = null;
+              clocks = wallClocks();
+              windows = new Map();
+            }
+            held = project;
+            return { clocks, windows };
+          },
+          observing: next => { leave?.(); leave = next; },
+          ended: (code, at, reopening) => {
+            if (!reopening && !awaitsDaemon(code)) return;
+            away = { code, at, held: clocks.at() };
+            back = null;
+            if (!reopening) reattach.watch({ code, at });
+          } });
+        if (answer === true && !opened) {
+          opened = true;
+          const { tx, ty } = canvas.cam, far = n => Math.hypot(n.x - tx, n.y - ty);
+          const n = ENTER_AT_OPEN && !again ? [...canvas.nodes.values()].filter(n => n.view?.floating?.keys).sort((a, b) => far(a) - far(b))[0] : null;
+          if (n) { canvas.setFocus(n); hands.actions.confirm(); }
+        }
+        return answer;
+      };
+      const hands = canvas.use('hands');
+      const ground = groundLine(document.getElementById('ground-note'), { connect: window.circularConnection, canvas, pipeline: () => held,
+        restart: () => { void run({ attach: true, start: true }); }, started: hands.actions.help });
+      bindShortcuts(document, { actions: hands.actions, active: () => true, table: floatingShortcuts, ...canvas.keyRoots,
+        key: (event, owner, row) => (row?.action === 'cancel' && ground.closeSettings()) || hands.key(event, owner, row) });
+      window.Product = Object.freeze({ actions: Object.freeze({ undo: hands.actions.undo, redo: hands.actions.redo, guide: ground.guide, settings: ground.settings,
+        connection: () => run({ attach: true }), 'start-daemon': () => run({ attach: true, start: true }) }),
+        handoff: () => ({ pipeline: held }) });
+      window.floatReady = run();
+    </script>
+  </body>
+</html>

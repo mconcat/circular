@@ -1,4 +1,5 @@
-//! Comparison operands of different value kinds are evaluation errors.
+//! Comparison operands of different value kinds are evaluation errors unless both are numeric.
+//! The numeric comparers preserve integer precision across kinds.
 //! Lower only comparison calls after admission. CEL still owns evaluation order,
 //! short-circuiting and comprehension bindings; these private names are not syntax.
 use cel::common::ast::{EntryExpr, Expr, IdedExpr};
@@ -15,6 +16,10 @@ const CALLS: [(&str, &str); 6] = [
     ("_>_", "#comparison.gt"),
     ("_>=_", "#comparison.ge"),
 ];
+
+pub(crate) fn is_comparison(operator: &str) -> bool {
+    CALLS.iter().any(|(op, _)| *op == operator)
+}
 
 pub(crate) fn lower(term: &mut IdedExpr) {
     match &mut term.expr {
@@ -67,7 +72,14 @@ fn compare<'a>(args: Vec<Cow<'a, dyn Val>>, op: usize) -> Result<Cow<'a, dyn Val
     let [left, right] = args.as_slice() else {
         return Err(ExecutionError::NoSuchOverload);
     };
-    if left.get_type() != right.get_type() {
+    if left.get_type() != right.get_type()
+        && ![left, right].into_iter().all(|operand| {
+            cel::Value::try_from(operand.as_ref())
+                .ok()
+                .and_then(|value| crate::bridge::lower(&value).ok())
+                .is_some_and(|value| value.kind().is_numeric())
+        })
+    {
         return Err(ExecutionError::NoSuchOverload);
     }
     let result = match op {
@@ -91,9 +103,9 @@ fn compare<'a>(args: Vec<Cow<'a, dyn Val>>, op: usize) -> Result<Cow<'a, dyn Val
     Ok(Cow::<dyn Val>::Owned(Box::new(CelBool::from(result))))
 }
 
-/// Two operands of one kind that have no order between them.
+/// Two operands that have no order between them.
 ///
-/// The kinds already agree here, so the pair has an ordering overload. Within the value
+/// The kinds agree or are both numeric, so the pair has an ordering overload. Within the value
 /// model the only such pair without an order holds a NaN `Float`. CEL does not order NaN:
 /// the reference runtime answers "NaN values cannot be ordered" (cel-go `Double.Compare`),
 /// and langdef "Ordering" requires `e1 <= e2` to equal `!(e1 > e2)`, which no Bool answer
@@ -162,19 +174,36 @@ mod tests {
     }
 
     #[test]
-    fn mixed_kind_comparisons_fail_and_same_kind_comparisons_work() {
-        for op in ["==", "!=", "<", "<=", ">", ">="] {
-            let bindings = [("event".to_owned(), Value::uint(0))].into();
-            let term = parse_bounded(&format!("event {op} 0")).unwrap();
-            assert!(
-                matches!(
-                    evaluate(&term, &bindings, EvalMode::Predicate),
-                    Err(EvalError::Evaluation(_))
-                ),
-                "{op}"
-            );
-        }
+    fn numeric_comparisons_order_values_across_kinds_exactly() {
+        let bindings = [
+            (
+                "event".to_owned(),
+                Value::object([("n", Value::float(1.0)), ("ms", Value::float(1500.0))]).unwrap(),
+            ),
+            ("nan".to_owned(), Value::float(f64::NAN)),
+            ("inf".to_owned(), Value::float(f64::INFINITY)),
+            ("neg_inf".to_owned(), Value::float(f64::NEG_INFINITY)),
+        ]
+        .into();
         for (code, expected) in [
+            ("event.n == 1", true),
+            ("event.ms > 1000", true),
+            ("1000.0 > 1000", false),
+            ("0u == 0", true),
+            ("0u != 0", false),
+            ("9007199254740993 != 9007199254740992.0", true),
+            ("9007199254740993 > 9007199254740992.0", true),
+            ("9007199254740992.0 < 9007199254740993u", true),
+            ("9007199254740995u < 9007199254740996.0", true),
+            ("-9007199254740993 < -9007199254740992.0", true),
+            ("9223372036854775807 < 9223372036854775808.0", true),
+            ("18446744073709551616.0 > 18446744073709551615u", true),
+            ("18446744073709551615u < inf", true),
+            ("neg_inf < -1", true),
+            ("-0.5 < 0u", true),
+            ("0u == -0.0", true),
+            ("nan == 0", false),
+            ("0u != nan", true),
             ("0u == 0u", true),
             ("0u != 0u", false),
             ("1 < 2", true),
@@ -183,20 +212,34 @@ mod tests {
             assert_eq!(
                 evaluate(
                     &parse_bounded(code).unwrap(),
-                    &Default::default(),
+                    &bindings,
                     EvalMode::Predicate
                 )
                 .unwrap(),
-                Value::bool(expected)
+                Value::bool(expected),
+                "{code}"
+            );
+        }
+        for code in ["nan < 0u", "0 >= nan"] {
+            assert_eq!(
+                evaluate(
+                    &parse_bounded(code).unwrap(),
+                    &bindings,
+                    EvalMode::Predicate
+                ),
+                Err(EvalError::Evaluation(
+                    crate::eval::EvaluationFailure::ValuesNotComparable
+                )),
+                "{code}"
             );
         }
     }
     #[test]
     fn comparisons_keep_short_circuiting_and_comprehension_bindings() {
         for (code, expected) in [
-            ("false && 0u != 0", false),
-            ("true || 0u == 0", true),
-            ("true ? true : 0u == 0", true),
+            ("false && 0u != false", false),
+            ("true || 0u == false", true),
+            ("true ? true : 0u == false", true),
             ("[0u, 1u].all(x, x >= 0u)", true),
         ] {
             assert_eq!(
@@ -212,7 +255,7 @@ mod tests {
         }
         assert!(
             evaluate(
-                &parse_bounded("[0u].all(x, x != 0)").unwrap(),
+                &parse_bounded("[0u].all(x, x != false)").unwrap(),
                 &Default::default(),
                 EvalMode::Predicate
             )

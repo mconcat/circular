@@ -1,8 +1,9 @@
 //! Boundary-source registration sources.
 
 use super::support::*;
+use crate::config::SlotKind;
 
-pub(crate) fn json_source() -> SpecSource<NoExternalEffect> {
+pub(crate) fn text_source() -> SpecSource<NoExternalEffect> {
     let bang = InletSpec::try_new(
         authored_port_id("bang"),
         Flow::Stream(Shape::Any),
@@ -11,27 +12,84 @@ pub(crate) fn json_source() -> SpecSource<NoExternalEffect> {
         true,
         port_label("Bang"),
     )
-    .expect("optional json bang has no default to mismatch");
-    let fixed = PortSet::try_new(
-        vec![
-            required_inlet("set", Flow::Stream(Shape::Any), false, "Set"),
-            bang,
-        ],
-        vec![primary_outlet("value", Flow::Stream(Shape::Any), "Value")],
+    .expect("optional text bang has no default to mismatch")
+    .with_direct_injection();
+    let set = InletSpec::try_new(
+        authored_port_id("set"),
+        Flow::Stream(Shape::Var(Name::from_static("Content"))),
+        Arity::Many,
+        Presence::Optional,
+        false,
+        port_label("Set"),
     )
-    .expect("json roles are unique in each direction");
+    .expect("optional text set has no default to mismatch");
+    let fixed = PortSet::try_new(
+        vec![bang, set],
+        vec![primary_outlet(
+            "text",
+            Flow::Stream(Shape::Var(Name::from_static("Content"))),
+            "Content",
+        )],
+    )
+    .expect("text ports are distinct in each direction");
+    let arms: Vec<_> = crate::text_actor::text_format_arms()
+        .into_iter()
+        .map(|(tag, shape)| (tag, Flow::Stream(shape)))
+        .collect();
+    let set_choice = FlowChoice::new(
+        Side::Inlet,
+        authored_port_id("set"),
+        crate::text_actor::FORMAT_SLOT.path(),
+        arms.clone(),
+    );
+    let out_choice = FlowChoice::new(
+        Side::Outlet,
+        authored_port_id("text"),
+        crate::text_actor::FORMAT_SLOT.path(),
+        arms,
+    );
     published_effect_free_source(
-        actor_label("JSON"),
-        Description::from_static("Send a value you write, at start and whenever asked."),
-        PortRule::new(fixed, Box::new([])),
-        create_config_schema([described(
-            (config_path("initial"), mandatory_slot(Shape::Any, None)),
-            "Initial value",
-            "The authored starting value.",
-        )]),
+        actor_label("Text"),
+        Description::from_static("Hold text or JSON and send it on startup or when triggered."),
+        PortRule::new(fixed, Box::new([])).with_flow_choices(Box::new([set_choice, out_choice])),
+        create_config_schema([
+            described(
+                (
+                    config_path(crate::text_actor::TEXT_FORMAT_FIELD),
+                    optional_slot_in(
+                        crate::text_actor::FORMAT_SLOT.space(),
+                        Value::string(crate::text_actor::TextFormat::Text.as_str()),
+                        None,
+                    )
+                    .preserving_omission(),
+                ),
+                "Format",
+                "Selects plain text or structured JSON content.",
+            ),
+            starting(
+                described(
+                    (
+                        config_path("text"),
+                        mandatory_slot(Shape::Base(BaseShape::String), None),
+                    ),
+                    "Content",
+                    "Text or JSON literal to send when triggered.",
+                ),
+                Value::string(""),
+            ),
+            described(
+                (
+                    config_path(crate::text_actor::EMIT_ON_START_FIELD),
+                    optional_slot(Shape::Base(BaseShape::Bool), Value::Bool(false), None)
+                        .preserving_omission(),
+                ),
+                "Send on startup",
+                "Whether to emit the stored content once when the actor starts.",
+            ),
+        ]),
     )
     .with_view_config(view_defaults([
-        ("heading", Value::string("Stored value")),
+        ("heading", Value::string("Content")),
         ("side", Value::string("emitted")),
         ("spark", Value::string("none")),
     ]))
@@ -46,7 +104,8 @@ pub(crate) fn timer_source() -> SpecSource<NoExternalEffect> {
         true,
         port_label("Bang"),
     )
-    .expect("optional timer inlet has no default to mismatch");
+    .expect("optional timer inlet has no default to mismatch")
+    .with_direct_injection();
     let fixed = PortSet::try_new(
         vec![bang],
         vec![primary_outlet(
@@ -86,87 +145,14 @@ pub(crate) fn timer_source() -> SpecSource<NoExternalEffect> {
     ]))
 }
 
-pub(crate) fn listener_source() -> SpecSource<ExternalEffect> {
-    let control = InletSpec::try_new(
-        authored_port_id("control"),
-        Flow::Stream(Shape::Object {
-            fields: FieldMap::try_new(vec![(
-                Name::from_static("op"),
-                Shape::Base(BaseShape::String),
-            )])
-            .expect("control pulse has one field"),
-            open: false,
-        }),
-        Arity::Many,
-        Presence::Optional,
-        true,
-        port_label("Control"),
-    )
-    .expect("optional listener inlet has no default to mismatch");
-
-    let fixed = PortSet::try_new(
-        vec![control],
-        vec![primary_outlet(
-            "line",
-            Flow::Stream(open_object_shape()),
-            "Line",
-        )],
-    )
-    .expect("listener has one inlet and one outlet");
-
-    let file_tail = Shape::Object {
-        fields: FieldMap::try_new(vec![
-            (Name::from_static("glob"), Shape::Base(BaseShape::String)),
-            (Name::from_static("poll"), Shape::Base(BaseShape::Int)),
-        ])
-        .expect("file tail fields are distinct"),
-        open: false,
-    };
-
-    published_external_source(
-        actor_label("Listener"),
-        Description::from_static(
-            "Follow new lines in files on this computer, and send them again from the start on request.",
-        ),
-        PortRule::new(fixed, Box::new([])),
-        RequireRules::external(RequireRule::new(Capability::FsRead, Condition::Always), []),
-        ExternalEffect::new(
-            Durability::Direct,
-            failed_stand_ins(EffectCtor::FileRead, []),
-        ),
-        create_config_schema([
-            capabilities_slot(
-                PolicyDemand::EveryDeclared,
-                "The grant for reading the origin files.",
-            ),
-            described(
-                (
-                    config_path("source"),
-                    mandatory_slot(
-                        Shape::Object {
-                            fields: FieldMap::try_new(vec![
-                                (Name::from_static("kind"), Shape::Base(BaseShape::String)),
-                                (Name::from_static("value"), file_tail),
-                            ])
-                            .expect("source fields are distinct"),
-                            open: false,
-                        },
-                        None,
-                    ),
-                ),
-                "Source",
-                "The origin to listen to: kind file_tail, whose value names the files to follow (glob) and the milliseconds between reads (poll).",
-            ),
-        ]),
-    )
-    .with_view_config(view_defaults([
-        ("heading", Value::string("Incoming lines")),
-        ("side", Value::string("emitted")),
-    ]))
-}
-
 pub(crate) fn form_source() -> SpecSource<NoExternalEffect> {
+    use circular_protocol::port_type::{PortFlow, PortShape, encode_port_flow};
     let fields = config_path("fields");
+    let empty_record = encode_port_flow(&PortFlow::Stream(PortShape::Object {
+        fields: Vec::new(),
+        open: false,
+    }))
+    .expect("a closed record with no fields encodes");
     published_effect_free_source(
         actor_label("Form"),
         Description::from_static("A form you fill in and submit; its fields arrive as one event."),
@@ -183,9 +169,11 @@ pub(crate) fn form_source() -> SpecSource<NoExternalEffect> {
                 None,
             )
             .expect("mandatory form fields have no default to mismatch")
+            .starting_at(empty_record)
+            .expect("a closed record stream is a canonical type expression")
             .with_text(
                 "Fields",
-                "The fields a person fills in, each with its type; a committed form carries exactly these fields.",
+                "The type of the submitted value. Open records accept extra fields.",
             ),
         )]),
     )

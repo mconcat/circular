@@ -156,6 +156,15 @@ mod tests {
     }
 
     #[test]
+    fn every_kind_survives_the_round_trip() {
+        for value in sample_values() {
+            let round = lower(&lift(&value)).expect("reachable types can be lowered");
+            assert_eq!(round, value, "{value:?}");
+            assert_eq!(round.kind(), value.kind());
+        }
+    }
+
+    #[test]
     fn lifting_never_fails() {
         for value in sample_values() {
             let _: cel::Value = lift(&value);

@@ -1,0 +1,62 @@
+.float-observation.run {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  padding: 0;
+  background: color-mix(in srgb, var(--paper2) 94%, transparent);
+  pointer-events: auto;
+  font: 400 var(--fs-read)/16px var(--sans);
+  color: var(--ink2);
+  white-space: nowrap;
+}
+.float-observation.run .l {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+  width: max-content;
+  padding: 2px 6px 2px 5px;
+  background: color-mix(in srgb, var(--paper2) 94%, transparent);
+  border-left: 3px solid rgb(from var(--ink) r g b / .14);
+  box-shadow: 0 1px 0 rgb(from var(--ink) r g b / .08);
+}
+.float-observation.run .l b { font-weight: 600; color: var(--ink); }
+.float-observation.run .l .hp-op b { color: inherit; }
+.float-observation.run .l .st { color: var(--ink); font-weight: 600; font-variant-numeric: tabular-nums; }
+.float-observation.run .l .hands { display: inline-flex; gap: 5px; align-items: center; margin-left: 4px; }
+.float-observation.run .l.r { border-left-color: var(--ink); }
+.float-observation.run .l.x { color: var(--kt-block); border-left-color: var(--k-block); }
+
+.float-touch-hands, .float-touch-hands .hp-op[hidden] { display: none; }
+html.hp-coarse .float-touch-hands:not([hidden]) {
+  display: flex;
+  gap: 5px;
+  align-items: center;
+  position: absolute;
+  right: calc(9px + env(safe-area-inset-right, 0px));
+  bottom: calc(9px + max(env(safe-area-inset-bottom, 0px), var(--vv-bottom, 0px)));
+  z-index: 2147482001;
+  padding: 2px 6px;
+  background: color-mix(in srgb, var(--paper2) 94%, transparent);
+  box-shadow: 0 1px 0 rgb(from var(--ink) r g b / .08);
+  pointer-events: auto;
+}
+
+/* A hand: ink rim and label; a held one fills from its left in ink, its label in the paper's ink over the fill. */
+.hp-op {
+  --op-ink: var(--ink); --op-fill: var(--ink); --op-on: var(--paper2);
+  position: relative; min-width: 0; display: inline-flex; gap: 6px; align-items: center; margin: 0; padding: 1px 7px;
+  border: 1.5px solid var(--op-ink); border-radius: 2px; background: transparent; color: var(--op-ink);
+  cursor: pointer; overflow: hidden; touch-action: none; font: inherit; text-align: left; white-space: nowrap; vertical-align: middle;
+}
+.hp-op:focus-visible { outline: 2px solid var(--op-ink); outline-offset: 1px; }
+html.hp-coarse .hp-op { overflow: visible; }
+html.hp-coarse .hp-op::after { content: ""; position: absolute; inset: -12px -3px; }
+.hp-op b { font: 600 var(--fs-read)/16px var(--sans); }
+.hp-op .sw { position: absolute; left: 0; top: 0; bottom: 0; width: 0; overflow: hidden; background: var(--op-fill); transition: width .16s ease-out; pointer-events: none; }
+.hp-op .swi { position: absolute; left: 0; top: 0; bottom: 0; width: var(--opw, 100%); box-sizing: border-box; display: flex; gap: 6px; align-items: center; padding: 1px 7px; color: var(--op-on); }
+.hp-op.hold .sw { width: 100%; transition: width .7s linear; }
+.hp-op.done .sw { width: 100%; transition: none; }
+/* A pressed hand (one that can be undone by another): a 1px rim, no fill until the pointer is over it. */
+.hp-op.tap { border-width: 1px; }
+.hp-op.tap:hover { background: var(--op-fill); color: var(--op-on); }
+@media (prefers-reduced-motion: reduce) { .hp-op .sw, .hp-op.hold .sw { transition: none; } }

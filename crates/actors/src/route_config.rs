@@ -65,18 +65,6 @@ impl RouteCases {
 
         cases.sort_by(|left, right| left.name.as_bytes().cmp(right.name.as_bytes()));
 
-        for (index, case) in cases.iter().enumerate() {
-            if let Some(earlier) = cases[..index]
-                .iter()
-                .find(|earlier| earlier.match_key == case.match_key)
-            {
-                return Err(RouteCasesError::DuplicateMatchKey {
-                    first: earlier.name.clone(),
-                    second: case.name.clone(),
-                });
-            }
-        }
-
         Ok(Self { cases })
     }
 
@@ -120,7 +108,6 @@ pub enum RouteCasesError {
         at: usize,
     },
     PortName { case: String, source: PortIdError },
-    DuplicateMatchKey { first: String, second: String },
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -199,15 +186,11 @@ impl core::fmt::Display for RouteConfigError {
                 }
                 RouteCasesError::CaseKeyByte { case, at } => write!(
                     f,
-                    "config.cases.{case} has an invalid case-name byte at {at}"
+                    "config.cases.{case} contains an invalid byte at offset {at}"
                 ),
                 RouteCasesError::PortName { case, source } => write!(
                     f,
                     "config.cases.{case} cannot form an outlet name: {source}"
-                ),
-                RouteCasesError::DuplicateMatchKey { first, second } => write!(
-                    f,
-                    "config.cases.{first} and config.cases.{second} select the same value"
                 ),
             },
         }
@@ -308,15 +291,6 @@ mod tests {
             RouteConfig::from_value(&bad_path).unwrap_err(),
             E::At(PayloadPathError::NotAnArray { .. })
         ));
-
-        let dupe = route_config(
-            Value::array([]),
-            &[("one", Value::int(1)), ("two", Value::int(1))],
-        );
-        assert!(matches!(
-            RouteConfig::from_value(&dupe).unwrap_err(),
-            E::Cases(RouteCasesError::DuplicateMatchKey { .. })
-        ));
     }
 
     #[test]
@@ -365,18 +339,22 @@ mod tests {
 
     #[test]
     fn two_cases_claiming_the_same_value_reject_the_whole_config() {
-        let error = RouteCases::try_new([
-            ("first", object(&[("a", Value::int(1))])),
-            ("second", object(&[("a", Value::int(1))])),
-        ])
-        .expect_err("two values equal under structural equality are a duplicate declaration");
-
+        let config = route_config(
+            Value::array([]),
+            &[
+                ("first", object(&[("a", Value::int(1))])),
+                ("second", object(&[("a", Value::int(1))])),
+            ],
+        );
         assert_eq!(
-            error,
-            RouteCasesError::DuplicateMatchKey {
-                first: "first".to_owned(),
-                second: "second".to_owned(),
-            }
+            crate::admit_registered_create(crate::ActorType::Route, &config).unwrap_err(),
+            crate::RegisteredCreateAdmissionError::Config(
+                crate::CreateInputAdmissionError::DuplicateObjectValue {
+                    path: crate::ConfigPath::root().join_key("cases"),
+                    first: "first".to_owned(),
+                    second: "second".to_owned(),
+                }
+            )
         );
     }
 
@@ -389,12 +367,15 @@ mod tests {
         .expect("a different element order is a different value");
         assert_eq!(reversed.cases().len(), 2);
 
-        let duplicate = RouteCases::try_new([
-            ("one", object(&[("a", Value::int(1)), ("b", Value::int(2))])),
-            ("two", object(&[("b", Value::int(2)), ("a", Value::int(1))])),
-        ]);
+        let duplicate = route_config(
+            Value::array([]),
+            &[
+                ("one", object(&[("a", Value::int(1)), ("b", Value::int(2))])),
+                ("two", object(&[("b", Value::int(2)), ("a", Value::int(1))])),
+            ],
+        );
         assert!(
-            duplicate.is_err(),
+            crate::admit_registered_create(crate::ActorType::Route, &duplicate).is_err(),
             "objects built in a different order are the same value, so this is a duplicate"
         );
     }

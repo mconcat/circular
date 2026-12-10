@@ -1,9 +1,8 @@
 
-use crate::actor_support::error_payload;
 use crate::config::{ConfigRejection, NonZeroInterval, Slot};
 use crate::{
-    ActorType, BaseShape, ERROR_PORT_NAME, FieldMap, GroundShape, Name, ProductPayload,
-    ProductValue, Shape, TIMER_PORT_NAME,
+    ActorType, BaseShape, FieldMap, GroundShape, Name, ProductPayload, ProductValue, Shape,
+    TIMER_PORT_NAME,
 };
 #[cfg(test)]
 use circular_core::Tick;
@@ -11,7 +10,8 @@ use circular_core::{NonZeroMillis, PortId};
 use circular_runtime::{
     ActorContext, ActorEffect, ActorEffects, ActorInput, ActorRestoreError, ActorState, ActorTypes,
     ConfigChangeOutcome, EditableActor, Effect, EffectOutcome, EmittingActor, EmittingActorFactory,
-    FoldedConfig, OutcomePayload, ReasonDecl, ScheduleCorrelation, ScheduleSpec, Suppression,
+    FoldedConfig, OutcomePayload, ProcessingCause, ReasonDecl, ScheduleCorrelation, ScheduleSpec,
+    Suppression,
 };
 use std::error::Error;
 use std::fmt;
@@ -57,7 +57,9 @@ pub enum TimerFactoryError {
 impl fmt::Display for TimerFactoryError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::InvalidConfig => formatter.write_str("timer config was folded for another actor"),
+            Self::InvalidConfig => {
+                formatter.write_str("config belongs to a different actor type (expected timer)")
+            }
             Self::Config(rejection) => rejection.fmt(formatter),
         }
     }
@@ -82,6 +84,7 @@ pub struct TimerActor<V, I> {
     every: NonZeroMillis,
     generation: u64,
     sequence: u64,
+    closing: bool,
     marker: PhantomData<fn() -> (V, I)>,
 }
 
@@ -97,6 +100,9 @@ impl<V, I> TimerActor<V, I> {
     }
 
     fn schedule(&self) -> ActorEffects<ProductPayload> {
+        if self.closing {
+            return ActorEffects::empty();
+        }
         ActorEffects::external(Effect::schedule(ScheduleSpec::new(
             self.every,
             ScheduleCorrelation::new(self.generation),
@@ -139,11 +145,14 @@ where
         ConfigChangeOutcome::ReplaceIncarnation
     }
 
-    fn checkpoint(&self) -> Option<ActorState<Self::StateVersion>> {
+    fn try_checkpoint(
+        &self,
+    ) -> Result<Option<ActorState<Self::StateVersion>>, circular_runtime::ActorCheckpointError>
+    {
         let mut bytes = Vec::with_capacity(16);
         bytes.extend_from_slice(&self.generation.to_be_bytes());
         bytes.extend_from_slice(&self.sequence.to_be_bytes());
-        Some(ActorState::new(V::from(TIMER_STATE_SCHEMA), bytes))
+        Ok(Some(ActorState::new(V::from(TIMER_STATE_SCHEMA), bytes)))
     }
 
     fn restore(
@@ -170,6 +179,19 @@ where
     T: ActorTypes<Payload = ProductPayload>,
     T::StateVersion: From<u16> + PartialEq,
 {
+    fn on_lifecycle(
+        &mut self,
+        life: circular_runtime::ActorLifecycle,
+        _: &ActorContext<'_, T::Stream, T::Grants>,
+    ) -> ActorEffects<ProductPayload> {
+        self.closing = life != circular_runtime::ActorLifecycle::Opened;
+        if self.closing {
+            self.arm_new_generation()
+        } else {
+            ActorEffects::empty()
+        }
+    }
+
     fn on_event(
         &mut self,
         input: &ActorInput<T::Event>,
@@ -179,15 +201,15 @@ where
             return self.arm_new_generation();
         }
         if input.inlet() != &port(TIMER_PORT_NAME) {
-            return ActorEffects::emit(
-                port(ERROR_PORT_NAME),
-                error_payload("timer received an unknown inlet"),
+            return ActorEffects::reject(
+                input.payload::<T>().clone(),
+                ProcessingCause::InputOutOfDomain,
             );
         }
         let ProductValue::UInt(correlation) = input.payload::<T>().value() else {
-            return ActorEffects::emit(
-                port(ERROR_PORT_NAME),
-                error_payload("timer correlation payload is not UInt"),
+            return ActorEffects::reject(
+                input.payload::<T>().clone(),
+                ProcessingCause::InputOutOfDomain,
             );
         };
         if *correlation != self.generation {
@@ -203,17 +225,11 @@ where
     ) -> ActorEffects<ProductPayload> {
         match outcome.result() {
             Ok(OutcomePayload::ScheduleArmed(_)) => ActorEffects::empty(),
-            Ok(other) => ActorEffects::emit(
-                port(ERROR_PORT_NAME),
-                error_payload(format!(
-                    "timer received an unexpected outcome: {}",
-                    other.kind_tag()
-                )),
+            Ok(_) => ActorEffects::reject(
+                crate::actor_support::outcome_subject(),
+                ProcessingCause::InputOutOfDomain,
             ),
-            Err(failure) => ActorEffects::emit(
-                port(ERROR_PORT_NAME),
-                error_payload(format!("timer scheduling failed: {}", failure.kind_tag())),
-            ),
+            Err(_) => ActorEffects::empty(),
         }
     }
 }
@@ -248,6 +264,7 @@ where
             every,
             generation: 0,
             sequence: 0,
+            closing: false,
             marker: PhantomData,
         })
     }
@@ -398,10 +415,10 @@ mod tests {
                 .expect("distinct config keys")
             )),
             Err(TimerFactoryError::Config(
-                crate::config::ConfigRejection::Unknown(circular_core::UnknownField {
-                    at: circular_core::FieldPath::root(),
+                crate::config::ConfigRejection::Unknown {
                     key: "extra".to_owned(),
-                })
+                    registered: vec!["every".into()]
+                }
             ))
         );
         assert!(create(&every(ProductValue::Int(100))).is_ok());
@@ -457,12 +474,19 @@ mod tests {
         drive(|context| {
             let mut actor = actor();
             event(&mut actor, context, "bang", ProductValue::Null);
-            let effects = event(&mut actor, context, TIMER_PORT_NAME, ProductValue::UInt(0));
-            assert!(matches!(
-                effects.as_slice(),
-                [ActorEffect::Suppress { reason }] if reason.name() == STALE_TIMER_FIRE
-            ));
+            let closing = circular_runtime::ActorLifecycle::Closing;
+            EmittingActor::<TestTypes, ProductPayload>::on_lifecycle(&mut actor, closing, context);
+            for correlation in [0, 1] {
+                let fire = ProductValue::UInt(correlation);
+                let effects = event(&mut actor, context, TIMER_PORT_NAME, fire);
+                assert!(matches!(
+                    effects.as_slice(),
+                    [ActorEffect::Suppress { reason }] if reason.name() == STALE_TIMER_FIRE
+                ));
+            }
             assert_eq!(actor.sequence(), 0);
+            let bang = event(&mut actor, context, "bang", ProductValue::Null);
+            assert!(bang.as_slice().is_empty());
         });
     }
 
@@ -583,33 +607,6 @@ mod tests {
     }
 
     #[test]
-    fn schedule_receipt_is_silent_and_failure_emits_error() {
-        drive(|context| {
-            let mut actor = actor();
-            let armed =
-                <TimerActor<u16, u64> as EmittingActor<TestTypes, ProductPayload>>::on_outcome(
-                    &mut actor,
-                    &EffectOutcome::new(
-                        1,
-                        Ok(OutcomePayload::ScheduleArmed(ScheduleCorrelation::new(1))),
-                    ),
-                    context,
-                );
-            assert!(armed.is_empty());
-            let failed =
-                <TimerActor<u16, u64> as EmittingActor<TestTypes, ProductPayload>>::on_outcome(
-                    &mut actor,
-                    &EffectOutcome::new(2, Err(EffectFailure::EndpointGone)),
-                    context,
-                );
-            assert!(matches!(
-                failed.as_slice(),
-                [ActorEffect::Emit { port, .. }] if port.as_str() == ERROR_PORT_NAME
-            ));
-        });
-    }
-
-    #[test]
     fn checkpoint_round_trips_generation_and_sequence_without_a_schedule() {
         drive(|context| {
             let mut original = actor();
@@ -620,7 +617,10 @@ mod tests {
                 TIMER_PORT_NAME,
                 ProductValue::UInt(1),
             );
-            let checkpoint = original.checkpoint().expect("timer carries state");
+            let checkpoint = original
+                .try_checkpoint()
+                .unwrap()
+                .expect("timer carries state");
 
             let mut restored = actor();
             restored
@@ -645,7 +645,11 @@ mod tests {
             let mut actor = actor();
             event(&mut actor, context, "bang", ProductValue::Null);
             event(&mut actor, context, "_timer", ProductValue::UInt(1));
-            let (schema, bytes) = actor.checkpoint().expect("checkpoint").into_parts();
+            let (schema, bytes) = actor
+                .try_checkpoint()
+                .unwrap()
+                .expect("checkpoint")
+                .into_parts();
             assert_eq!(schema, 1);
             assert_eq!(
                 bytes.as_ref(),
@@ -687,45 +691,41 @@ mod tests {
     }
 
     #[test]
-    fn invalid_input_and_failed_schedule_keep_state_and_exact_error_copy() {
+    fn invalid_input_and_schedule_outcomes_keep_state_without_emitting() {
         drive(|context| {
             let mut actor = actor();
             event(&mut actor, context, "bang", ProductValue::Null);
-            for (inlet, value, message) in [
-                (
-                    "unknown",
-                    ProductValue::Null,
-                    "timer received an unknown inlet",
-                ),
-                (
-                    "_timer",
-                    ProductValue::Int(1),
-                    "timer correlation payload is not UInt",
-                ),
+            for (inlet, value) in [
+                ("unknown", ProductValue::Null),
+                ("_timer", ProductValue::Int(1)),
             ] {
-                let effects = event(&mut actor, context, inlet, value);
-                let [ActorEffect::Emit { port, payload, .. }] = effects.as_slice() else {
-                    panic!("one error emission");
-                };
-                assert_eq!(port.as_str(), "_error");
-                assert_eq!(payload.value(), &ProductValue::String(message.to_owned()));
+                let effects = event(&mut actor, context, inlet, value.clone());
+                assert!(
+                    matches!(effects.as_slice(), [ActorEffect::Reject { subject, cause: ProcessingCause::InputOutOfDomain }] if subject.value() == &value)
+                );
                 assert_eq!((actor.generation(), actor.sequence()), (1, 0));
             }
-            let failed =
-                <TimerActor<u16, u64> as EmittingActor<TestTypes, ProductPayload>>::on_outcome(
-                    &mut actor,
-                    &EffectOutcome::new(1, Err(EffectFailure::EndpointGone)),
-                    context,
-                );
-            let [ActorEffect::Emit { port, payload, .. }] = failed.as_slice() else {
-                panic!("one error emission");
-            };
-            assert_eq!(port.as_str(), "_error");
-            assert_eq!(
-                payload.value(),
-                &ProductValue::String("timer scheduling failed: endpoint_gone".to_owned())
-            );
-            assert_eq!((actor.generation(), actor.sequence()), (1, 0));
+            for result in [
+                Ok(OutcomePayload::ScheduleArmed(ScheduleCorrelation::new(1))),
+                Err(EffectFailure::EndpointGone),
+                Ok(OutcomePayload::WrittenLength(0)),
+            ] {
+                let unexpected = matches!(&result, Ok(OutcomePayload::WrittenLength(_)));
+                let effects =
+                    <TimerActor<u16, u64> as EmittingActor<TestTypes, ProductPayload>>::on_outcome(
+                        &mut actor,
+                        &EffectOutcome::new(1, result),
+                        context,
+                    );
+                if unexpected {
+                    assert!(
+                        matches!(effects.as_slice(), [ActorEffect::Reject { subject, cause: ProcessingCause::InputOutOfDomain }] if subject.value() == &ProductValue::Null)
+                    );
+                } else {
+                    assert!(effects.is_empty());
+                }
+                assert_eq!((actor.generation(), actor.sequence()), (1, 0));
+            }
         });
     }
 }

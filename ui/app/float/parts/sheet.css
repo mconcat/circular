@@ -1,0 +1,100 @@
+.float-sheets { position: absolute; inset: 0; pointer-events: none; }
+.float-sheet {
+  position: absolute; left: 0; top: 0; pointer-events: auto; touch-action: pan-y;
+  min-width: 236px; max-width: 330px; padding: 0 0 3px;
+  background: var(--panel); border: 1px solid var(--ink); box-shadow: var(--shadow);
+  font: 400 var(--fs-read)/var(--lh-read) var(--sans); color: var(--ink);
+}
+.float-sheet[hidden] { display: none; }
+.float-sheet .hd { display: flex; gap: 8px; align-items: baseline; padding: 5px 8px 4px; border-bottom: 1px solid var(--line); white-space: nowrap; }
+.float-sheet .hd b { font-weight: 600; }
+.float-sheet .hd span { color: var(--ink2); font-variant-numeric: tabular-nums; }
+.float-sheet.hum .hd { background: var(--k-hum); color: var(--hum-ink); border-bottom-color: var(--k-hum); }
+.float-sheet.hum .hd span { color: var(--hum-ink); font-weight: 600; }
+.float-sheet .t { margin: 0; padding: 5px 8px 2px; font-weight: 600; }
+.float-sheet .r { display: grid; grid-template-columns: auto 1fr; column-gap: 8px; padding: 3px 8px; align-items: baseline; }
+.float-sheet .r .k { color: var(--ink2); white-space: nowrap; }
+.float-sheet .r .v { min-width: 0; overflow-wrap: anywhere; white-space: pre-line; }
+.float-sheet .r.single-line .v { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.float-sheet .r .m { font: 400 var(--fs-term)/16px var(--mono); }
+/* A value is shown as it is: no ligature joins its letters (the value face's rule, faces/value.css 22). */
+.float-sheet .r .m { font-variant-ligatures: none; font-feature-settings: "liga" 0, "calt" 0; }
+.float-sheet .r .v { user-select: text; -webkit-user-select: text; }
+.float-sheet .r.x .v { color: var(--kt-block); }
+/* The refused row takes no press: the press that takes it away goes to the sheet under it (parts/sheet.mjs `mark`). */
+.float-sheet .r.refused { pointer-events: none; }
+.float-sheet .allow-edits { display: flex; align-items: center; gap: 6px; margin: 3px 8px; padding: 0; border: 0;
+  background: none; color: inherit; font: inherit; text-align: left; cursor: pointer; }
+.float-sheet .allow-edits::before { content: ""; flex: none; box-sizing: border-box; width: 11px; height: 11px; border: 1px solid var(--kt-hum); }
+.float-sheet .allow-edits[aria-checked="true"]::before { background: var(--kt-hum); }
+.float-sheet .allow-edits:focus-visible { outline: 1.5px solid var(--ink); outline-offset: 1px; }
+.float-sheet .bt { display: flex; gap: 6px; align-items: center; flex-wrap: wrap; padding: 6px 8px 2px; border-top: 1px solid var(--line); margin-top: 3px; }
+.float-sheet .bt .hp-op.hum { --op-ink: var(--hum-ink); --op-fill: var(--hum-ink); --op-on: var(--k-hum); background: var(--k-hum); border-color: var(--hum-ink); }
+.float-sheet.asks .ask .bt { border-top: 0; margin-top: 0; }
+.float-sheet .aw > .bt { position: sticky; bottom: -3px; background: var(--panel); container-type: scroll-state; }
+.float-sheet.asks .ask + * { border-top: 1px solid var(--line); margin-top: 3px; }
+/* More than one approval: hands held at the sheet's foot stand over their block's rows, so while they are held there
+   the rule one approval keeps over its hands stands in the row just over them, on the panel's face as every rule in
+   the sheet stands. In their place at the block's end they have none (the rule after the block follows them). */
+@container scroll-state(stuck: bottom) {
+  .float-sheet.asks .aw > .bt::before { content: ""; position: absolute; inset: -1px 0 auto; border-top: 1px solid var(--line); background: var(--panel); }
+}
+.float-sheet .r.c .v { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 3; overflow: hidden; }
+.float-sheet .more { display: block; width: max-content; margin: 3px 8px; padding: 0; border: 0; border-bottom: 1px solid var(--ink3); border-radius: 0;
+  background: none; font: inherit; color: var(--ink2); text-align: left; cursor: pointer; }
+.float-sheet .more[hidden] { display: none; }
+.float-sheet .more:hover { color: var(--ink); border-bottom-color: var(--ink); }
+.float-sheet .more:focus-visible { outline: 1.5px solid var(--ink); outline-offset: 1px; }
+
+.float-sheet.keys { box-sizing: border-box; width: 292px; min-width: 0; max-width: calc(100% - 16px);
+  max-height: calc(100% - 16px); overflow-y: auto; }
+.float-sheet:is(.keys, .settings) .hd { align-items: center; }
+.float-sheet:is(.keys, .settings) .hd button { margin-left: auto; padding: 0 4px; border: 0; background: none; color: var(--ink2); font: inherit; cursor: pointer; }
+.float-sheet.keys dl, .float-sheet.keys dd { margin: 0; }
+.float-sheet.keys [data-shortcut] { display: grid; grid-template-columns: 74px 1fr; gap: 10px; align-items: baseline; padding: 2px 8px; }
+.float-sheet.keys dd { grid-column: 1; grid-row: 1; }
+.float-sheet.keys dt { grid-column: 2; grid-row: 1; }
+.float-sheet.keys kbd { font: 400 var(--fs-term)/var(--lh-read) var(--mono); color: var(--ink); background: var(--line); padding: 0 3px; }
+.float-sheet.keys p { margin: 4px 0 0; padding: 4px 8px 2px; border-top: 1px solid var(--line); color: var(--ink3); }
+
+.float-sheet.settings {
+  left: 50%; top: 50%; transform: translate(-50%, -50%); box-sizing: border-box;
+  width: min(600px, calc(100% - 16px)); min-width: 0; max-width: none; max-height: calc(100% - 16px); overflow: auto;
+}
+.float-sheet.settings .candidate {
+  grid-template-columns: fit-content(22%) minmax(0, 1fr) auto; padding: 5px 8px; border-bottom: 1px solid var(--line);
+}
+.float-sheet.settings .candidate:last-child { border-bottom: 0; }
+.float-sheet.settings :is(.candidate b, .path, .status, .said) { overflow-wrap: anywhere; }
+.float-sheet.settings .path { color: var(--ink2); }
+/* One search path entry per piece: the line breaks after a ':' (the <wbr>). An entry that alone is wider than the
+   column breaks after a '/' (its <wbr>s); the .path rule's overflow-wrap breaks inside a name only when the name
+   between two '/' alone is wider than the column — never past the sheet's edge. */
+.float-sheet.settings .path-part { display: inline-block; max-width: 100%; }
+.float-sheet.settings .said { margin: 0; padding: 2px 8px; color: var(--kt-block); white-space: pre-line; }
+.float-sheet.settings .candidate .fact { grid-column: 1 / -1; grid-template-columns: 112px minmax(0, 1fr); padding: 0; }
+.float-sheet.settings .candidate .said { grid-column: 1 / -1; padding: 0; }
+.float-sheet.settings :is(.candidate, .bt) button {
+  border: 1px solid var(--line); background: var(--panel); color: var(--ink); font: inherit; cursor: pointer;
+}
+.float-sheet.settings button:disabled { color: var(--ink3); cursor: default; }
+
+.float-sheet .window-editor { border-top: 1px solid var(--line); }
+.float-sheet .edit-tools, .float-sheet .edit-body { display: flex; flex-wrap: wrap; gap: 4px; padding: 4px 7px; }
+.float-sheet .edit-body:empty, .float-sheet .edit-error:empty { display: none; }
+.window-editor button, .window-editor select { border: 1px solid var(--line); border-radius: 0; padding: 2px 6px; background: var(--panel); color: var(--ink); font: inherit; }
+.window-editor button { cursor: pointer; }
+.window-editor button:is([aria-expanded="true"], [aria-pressed="true"]) { color: var(--panel); background: var(--ink); border-color: var(--ink); }
+.window-editor button:focus-visible, .window-editor select:focus-visible { outline: 2px solid var(--ink); outline-offset: 1px; }
+.window-editor button:disabled { opacity: .6; cursor: default; }
+.window-editor select { width: 100%; }
+.window-editor .float-form { position: relative; max-width: 100%; min-width: min(280px, 100%); box-shadow: none; }
+
+.window-editor .float-form > .fm-tab { width: 3px; background: color-mix(in srgb, var(--ink) 14%, transparent); }
+.window-editor .float-form > .fm-tab line { display: none; }
+.window-editor .float-form .fm-pl b { color: var(--ink); font-weight: 600; }
+.window-editor .float-form :is(.fm-tx, .fm-in).st { color: var(--ink); font-weight: 500; }
+.window-editor .edit-error { margin: 0; padding: 3px 8px; color: var(--kt-block); overflow-wrap: anywhere; }
+
+.float-sheet .child-jump{display:block;width:100%;padding:4px 0;text-align:left;font:inherit;color:var(--ink);border:0;background:transparent;cursor:pointer}
+.float-sheet .child-jump:hover,.float-sheet .child-jump:focus-visible{text-decoration:underline}

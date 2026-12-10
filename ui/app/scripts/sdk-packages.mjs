@@ -1,5 +1,6 @@
 import fs from 'node:fs/promises';
 import path from 'node:path';
+import { pathToFileURL } from 'node:url';
 import assert from 'node:assert/strict';
 
 export const appRoot = path.resolve(import.meta.dirname, '..');
@@ -17,12 +18,16 @@ async function files(root, relative = '') {
   }))).flat().sort();
 }
 
-export async function verifyPackages(destination = path.join(appRoot, 'node_modules/@circular')) {
+export async function verifyPackages(destination = path.join(appRoot, 'node_modules/@circular'), canvas = path.join(appRoot, 'float.html')) {
+  const html = await fs.readFile(canvas, 'utf8');
+  const { imports } = JSON.parse(html.match(/<script type="importmap">([^<]+)<\/script>/)[1]);
   let count = 0;
   for (const name of packages) {
     const source = path.join(sdkRoot, name), target = path.join(destination, name);
     assert(!(await fs.lstat(target)).isSymbolicLink(), `${name} must be copied`);
     const manifest = JSON.parse(await fs.readFile(path.join(source, 'package.json'), 'utf8'));
+    assert.equal(imports[manifest.name], `./node_modules/${path.posix.join(manifest.name, manifest.exports['.'].import)}`,
+      `the canvas resolves the public entry for ${manifest.name}`);
     const expected = ['README.md', 'package.json', ...(await Promise.all(manifest.files.map(async dir =>
       (await files(path.join(source, dir))).map(f => `${dir}/${f}`)))).flat()].sort();
     assert.deepEqual(await files(target), expected, `${name}: package file list`);
@@ -38,11 +43,15 @@ export const appPackages = app => path.join(app, 'Contents/Resources/app/node_mo
 export async function verifyApp(app) {
   const scopes = (await fs.readdir(appPackages(app))).sort();
   assert.deepEqual(scopes, packages, 'the bundle carries exactly the public SDK packages');
-  const count = await verifyPackages(appPackages(app));
+  const count = await verifyPackages(appPackages(app), path.join(app, 'Contents/Resources/app/float.html'));
   const packaged = path.relative(app, appPackages(app));
   const strays = (await fs.readdir(app, { recursive: true })).filter(file => !file.startsWith(`${packaged}/`) &&
     (/(^|\/)client\/src\/internal\/|(^|\/)cli\/common\.mjs$/.test(file) ||
      /(^|\/)circular(-daemon)?$/.test(file)));
   assert.deepEqual(strays, [], 'no SDK internal copy, CLI constant file or daemon/CLI executable outside the packages');
   return count;
+}
+
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+  console.log(`Verified ${await verifyPackages()} SDK package files and the canvas import map`);
 }

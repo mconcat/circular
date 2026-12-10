@@ -3,6 +3,7 @@ use std::path::{Path, PathBuf};
 
 pub const STATE_JOURNAL_FILE_NAME: &str = "journal.sqlite3";
 pub const ARRIVAL_JOURNAL_NAMESPACE: &str = "runtime-arrivals";
+/// Retained only to refuse earlier states containing any row in the retired namespace.
 pub const AUTHORING_JOURNAL_NAMESPACE: &str = "authoring";
 pub const RUN_HISTORY_JOURNAL_NAMESPACE: &str = "run-history";
 
@@ -10,6 +11,8 @@ pub const RUN_HISTORY_JOURNAL_NAMESPACE: &str = "run-history";
 pub fn state_journal_path(directory: &Path) -> PathBuf {
     directory.join(STATE_JOURNAL_FILE_NAME)
 }
+
+pub const PIPELINES_DIRECTORY: &str = "pipelines";
 
 pub fn state_journal_file_bytes(path: &Path) -> Result<u64, String> {
     let rendered = path.as_os_str().to_string_lossy();

@@ -39,7 +39,7 @@ impl fmt::Display for CanonicalScalarError {
 
 impl Error for CanonicalScalarError {}
 
-const MAX_VALUE_DEPTH: usize = 64;
+const MAX_CONFIG_TREE_DEPTH: usize = 64;
 
 #[derive(Debug)]
 pub enum ConfigConditionError {
@@ -143,12 +143,41 @@ pub fn fold_config(
     actor_type: ActorType,
     config: &Config,
 ) -> Result<FoldedConfig, ConfigConditionError> {
-    decode_at(
+    fold_config_with_values(actor_type, config, &std::collections::BTreeMap::new())
+}
+
+/// Declaration and retained reference values have one folding path.
+pub(crate) fn fold_config_with_values(
+    actor_type: ActorType,
+    config: &Config,
+    held: &std::collections::BTreeMap<circular_core::FieldPath, Value>,
+) -> Result<FoldedConfig, ConfigConditionError> {
+    fn put(value: Option<Value>, path: &[String], replacement: &Value) -> Value {
+        let Some((key, rest)) = path.split_first() else {
+            return replacement.clone();
+        };
+        let mut fields = match value {
+            Some(Value::Object(fields)) => fields.into_map(),
+            None => std::collections::BTreeMap::new(),
+            Some(other) => return other,
+        };
+        let child = fields.remove(key);
+        fields.insert(key.clone(), put(child, rest, replacement));
+        Value::Object(fields.into())
+    }
+    let mut value = decode_at(
         actor_type,
         &ConfigPath::root(),
         ConfigAt::Root(config.record()),
-    )
-    .map(|value| FoldedConfig::minted(actor_type, value))
+    )?;
+    for (path, replacement) in held {
+        value = put(
+            (!config.record().entries().is_empty() || value != Value::Null).then_some(value),
+            path.segments(),
+            replacement,
+        );
+    }
+    Ok(FoldedConfig::minted(actor_type, value))
 }
 
 #[derive(Debug)]
@@ -251,10 +280,10 @@ fn decode_value_at(at: &ConfigPath, value: ConfigAt<'_>) -> Result<Value, Config
                 depth,
                 child_visit,
             } => {
-                if child_visit && depth > MAX_VALUE_DEPTH {
+                if child_visit && depth > MAX_CONFIG_TREE_DEPTH {
                     return Err(ConfigValueError::ValueDepthExceeded {
                         at,
-                        limit: MAX_VALUE_DEPTH,
+                        limit: MAX_CONFIG_TREE_DEPTH,
                     });
                 }
 
@@ -437,16 +466,16 @@ mod tests {
             }
             config(vec![("deep", nested)])
         };
-        fold_config(ActorType::Agent, &nested_config(MAX_VALUE_DEPTH - 1))
+        fold_config(ActorType::Agent, &nested_config(MAX_CONFIG_TREE_DEPTH - 1))
             .expect("a leaf exactly at the depth limit folds");
-        let error = fold_config(ActorType::Agent, &nested_config(MAX_VALUE_DEPTH))
+        let error = fold_config(ActorType::Agent, &nested_config(MAX_CONFIG_TREE_DEPTH))
             .expect_err("a leaf one step below the depth limit is rejected");
 
         assert!(matches!(
             error,
             ConfigConditionError::ValueDepthExceeded {
                 actor_type: ActorType::Agent,
-                limit: MAX_VALUE_DEPTH,
+                limit: MAX_CONFIG_TREE_DEPTH,
                 ..
             }
         ));
@@ -483,7 +512,7 @@ mod tests {
                 .contains("UnknownTag")
         );
         let mut nested = canonical(&Value::Null);
-        for _ in 0..=MAX_VALUE_DEPTH {
+        for _ in 0..=MAX_CONFIG_TREE_DEPTH {
             nested = ConfigValue::List(vec![nested].into_boxed_slice());
         }
         let deep = config(vec![("deep", nested)]);
@@ -505,8 +534,7 @@ mod folded_root_tests {
     }
 
     fn folded_config(config: &Config) -> circular_runtime::FoldedConfig {
-        fold_config(ActorType::Counter, config)
-            .expect("the test config fits the canonical encoding")
+        fold_config(ActorType::Tap, config).expect("the test config fits the canonical encoding")
     }
 
     #[test]
@@ -541,25 +569,22 @@ pub(crate) fn factory_rejection_reason(
     circular_actors::config::config_rejection(actor, "config", Some(folded.value()), error)
 }
 
-pub(crate) fn admit_activation_config(
-    actor: &circular_plan::NamedActorId,
-    declaration: &circular_plan::ActorDecl,
+pub(crate) fn admit_folded_config(
+    actor: impl fmt::Display,
+    folded: &FoldedConfig,
     inlets: &circular_actors::ResolvedInletShapes,
 ) -> Result<(), crate::authoring_assembly::rejection::FoldRejection> {
-    let actor_type = *declaration.domain().actor_type();
-    let Ok(folded) = fold_config(actor_type, declaration.domain().config()) else {
-        return Ok(());
-    };
-    circular_actors::judge_activation_config(actor_type, &folded, inlets).map_err(|error| {
+    let actor_type = folded.actor_type();
+    circular_actors::judge_activation_config(actor_type, folded, inlets).map_err(|error| {
         crate::authoring_assembly::rejection::FoldRejection::Registry(Box::new(
             crate::actor_registry::PlanRegistryError::ConfigFold {
                 actor_type,
-                detail: factory_rejection_reason(actor, &folded, &error),
-                admission: error.detail().slot().map(|slot| {
-                    Box::new(circular_actors::CreateInputAdmissionError::outside_space(
-                        ConfigPath::root().join_key(slot),
-                    ))
-                }),
+                detail: factory_rejection_reason(actor, folded, &error),
+                admission: None,
+                slot: error
+                    .detail()
+                    .slot()
+                    .map(|slot| ConfigPath::root().join_key(slot)),
             },
         ))
     })

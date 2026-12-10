@@ -1,7 +1,8 @@
 import type { CircularUInt } from "./value.js";
+import type { FrameOrigin } from "./tables.generated.js";
 /**
- * `Subscribe { target, args, lens? }`. `lens` is the correlation key of the replay lens the
- * subscription reads through; absent, the subscription is live.
+ * Encodes `Subscribe { target, args, lens? }`. To read through a replay lens, pass its correlation
+ * key as `lens`. Omit `lens` for a live subscription.
  */
 export declare function subscribeValue(request: {
   readonly target: string;
@@ -11,16 +12,19 @@ export declare function subscribeValue(request: {
 export declare function creditValue(request: { readonly frames: bigint | number }): unknown;
 export declare const UNSUBSCRIBE_BODY: null;
 export declare function subscriptionFrameFromValue(value: unknown): {
-  readonly arm: "Lossless" | "Conflated";
-  readonly origin: "Retained" | "Live";
+  readonly arm: "Lossless" | "Conflated" | "Signal";
+  readonly origin: (typeof FrameOrigin)[number]["name"];
   readonly payload: unknown;
   readonly folded?: bigint;
   readonly slot?: unknown;
 } | {
   readonly arm: "Credit";
-  readonly origin: "Retained" | "Live";
+  readonly origin: (typeof FrameOrigin)[number]["name"];
   readonly payload: unknown;
-  /** Items not yet published after this frame in the same world snapshot; not credit balance. */
+  /**
+   * The number of items in the same world snapshot that remain unpublished after this frame. Credit
+   * is counted separately.
+   */
   readonly pending_after: CircularUInt;
 } | {
   readonly arm: "RetentionComplete";

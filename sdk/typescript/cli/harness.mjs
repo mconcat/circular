@@ -1,71 +1,133 @@
 import path from 'node:path';
-import { EXIT, UsageError, failure, parseFlags, requireState, writeJson } from './common.mjs';
+import { EXIT, UsageError, failure, refusalLine, parseFlags, requireState, writeJson } from './common.mjs';
 import { query, withSession } from './session.mjs';
+import { applyBinding, bindingAnswerLost, bindingResultText, formatBindingTable, parseSettings } from './binding.mjs';
 
 export const usage = `usage: circular harness list --state <dir> [--json]
-       circular harness bind <name> --program <absolute-path> --state <dir> [--json]
+       circular harness path --state <dir> [--json]
+       circular harness bind <name> --program <absolute-path> [--setting <key>=<value> …] --state <dir> [--json]
        circular harness unbind <name> --state <dir> [--json]
 
-list    reports agent.harnesses: for each binding name, the program the standing pipeline
-        holds (program) and the program saved in <state>/config.toml (saved); either can
-        be none. It also reports agent.harness-candidates: for each harness the daemon has
-        an adapter for, the first of that adapter's install locations where the daemon
-        found a program it would accept (found), or none. Use a reported binding name
-        verbatim in agent({ harness: ... }).
-bind    sends one SetAgentHarness command. The daemon checks the name and the absolute
-        program path, writes that name's entry in <state>/config.toml [agent] harnesses,
-        and hands the binding to the standing pipeline. Nothing is written to the journal.
-        The name and the path are yours to supply; neither is guessed and neither is
-        substituted with the reference test executor.
+list    shows each harness's name, program, binding status and login in a table.
+        Programs found on this machine are marked as not bound until you bind them.
+        The daemon runs each harness's declared sign-in check under the same restrictions as a
+        turn. The check may write to the harness's own files in its login home.
+        --json returns the full binding and discovery answers, including saved settings
+        and each login row.
+        Use a reported name verbatim in agent({ harness: ... }).
+path    reads the login shell PATH and saves it for future harness children.
+bind    sends one SetAgentHarness command. The daemon checks the name and absolute program path,
+        saves the entry under [agent] harnesses in <state>/config.toml, and sends it to each
+        root to apply. An accepted command confirms the saved setting. The daemon writes no
+        journal entry.
+        Supply both the name and the path. The daemon does not infer either value or substitute
+        the reference test executor.
+        Without --setting, saved settings are kept. With --setting, only the given values are saved.
 unbind  sends the same command with no program: the daemon removes that name's entry.
 
-When the command's answer does not arrive, bind and unbind read agent.harnesses: a saved
-program that shows the request exits 0; otherwise the command exits 4, and the same
-command can be called again. Both are idempotent.
-
-A harness is a pipeline binding. The agent CLI that circular chat opens for you is a
-different thing and is selected with chat's own flags.
+If no reply arrives, the command checks daemon.harnesses. It exits 0 if the saved program and
+settings match and the daemon has not marked that executable unsupported, or if the name is absent after unbind.
+An unsupported executable exits 1. An unconfirmed change exits 4. You can repeat either command.
 `;
 
 const ROLES = [1n, 4n];
-/** The session's codes for a request that may have reached the daemon and was not answered. */
-const UNANSWERED = new Set(['SESSION_CLOSED', 'REQUEST_TIMED_OUT', 'TRANSPORT_FAILED']);
 
-export async function listBindings(state) {
-  const { agentHarnesses, agentHarnessesPageFromValue } = await import('@circular/client');
-  return withSession(state, async session => agentHarnessesPageFromValue(await query(session, agentHarnesses.name))
-    .items.map(({ name, program, saved }) => ({ name, program, saved })));
+export const LOGIN_BUDGET_MS = 5000;
+export const LOGIN_REQUEST_WAIT_MS = LOGIN_BUDGET_MS + 5000;
+/** The harness queries' login-check argument. */
+export async function loginRead() {
+  const { CircularUInt } = await import('@circular/protocol');
+  return { login: { budget_ms: new CircularUInt(BigInt(LOGIN_BUDGET_MS)) } };
+}
+
+async function savedHarnesses(state, { login = false } = {}) {
+  const { daemonHarnesses, daemonHarnessesPageFromValue } = await import('@circular/client');
+  const args = login ? await loginRead() : null;
+  return withSession(state, async session => daemonHarnessesPageFromValue(await query(session, daemonHarnesses.name, args)),
+    { target: { kind: 'Daemon' }, ...(login ? { requestTimeoutMs: LOGIN_REQUEST_WAIT_MS } : {}) });
+}
+
+export async function listBindings(state, options) {
+  return (await savedHarnesses(state, options)).items;
 }
 
 export async function listCandidates(state) {
   const { agentHarnessCandidates, agentHarnessCandidatesPageFromValue } = await import('@circular/client');
-  return withSession(state, async session => agentHarnessCandidatesPageFromValue(await query(session, agentHarnessCandidates.name))
-    .items.map(({ name, found }) => ({ name, found })));
+  const args = await loginRead();
+  return withSession(state, async session => agentHarnessCandidatesPageFromValue(await query(session, agentHarnessCandidates.name, args))
+    .items, { target: { kind: 'Daemon' }, requestTimeoutMs: LOGIN_REQUEST_WAIT_MS });
 }
 
-export async function setBinding(state, name, program) {
-  const { setAgentHarness } = await import('@circular/client');
+export async function setBinding(state, name, program, settings) {
+  const { setAgentHarness, daemonHarnesses, daemonHarnessesPageFromValue } = await import('@circular/client');
   return withSession(state, async session => {
-    try { return await setAgentHarness(session, { name, program }); }
-    catch (error) {
-      if (!UNANSWERED.has(error?.code)) throw error;
-      throw Object.assign(new Error(`SetAgentHarness was sent but its answer did not arrive (${error.message}). `
-        + 'Whether the daemon saved it is not known; it was not refused.'), { answerLost: true, cause: error });
+    const binding = program === null ? undefined
+      : daemonHarnessesPageFromValue(await query(session, daemonHarnesses.name)).items.find(row => row.name === name);
+    const pool = binding?.saved_pool;
+    settings ??= binding?.saved_settings ?? {};
+    try {
+      const answer = await setAgentHarness(session, { name, program, ...(program === null ? {} : { settings }), ...(pool ? { pool } : {}) });
+      return { answer, settings };
     }
-  }, { roles: ROLES });
+    catch (error) {
+      throw bindingAnswerLost('SetAgentHarness', error, settings);
+    }
+  }, { roles: ROLES, target: { kind: 'Daemon' } });
 }
 
-const shown = value => value ?? 'none';
+/** The daemon's login rows, one per account: the status, and the reason when it is unknown. */
+const loginText = rows => rows.map(({ account, status, reason }) =>
+  `${account === null ? '' : `${account} `}${status}${status === 'unknown' ? ` (${reason})` : ''}`).join(', ') || '—';
+
+function versionSummary(version) {
+  if (!version) return null;
+  if (version.status === 'unsupported') {
+    const detail = version.installed && version.minimum
+      ? `Unsupported v${version.installed} (requires v${version.minimum}+)`
+      : 'Unsupported version';
+    return version.update ? `${detail}; update: ${version.update}` : detail;
+  }
+  if (version.status === 'unknown') {
+    const detail = 'Installed version unknown' + (version.minimum ? ` (requires v${version.minimum}+)` : '');
+    return version.update ? `${detail}; update: ${version.update}` : detail;
+  }
+  return version.installed ? `v${version.installed}` : null;
+}
+
+export function harnessTable(bindings, candidates) {
+  const rows = new Map(candidates.map(({ name, found, login, version }) => {
+    const note = versionSummary(version);
+    const status = !found ? 'Not bound; not found on this machine'
+      : version?.status === 'unsupported' ? `Not bound; ${note}`
+      : note ? `Not bound; found on this machine (${note})`
+      : 'Not bound; found on this machine';
+    return [name, [name, found ?? '—', status, loginText(login)]];
+  }));
+  for (const { name, saved, saved_login, version } of bindings) {
+    const note = versionSummary(version);
+    const status = version?.status === 'unsupported' ? `Saved; ${note}`
+      : note ? `Saved (${note}; check each pipeline for status)`
+      : 'Saved (check each pipeline for status)';
+    rows.set(name, [name, saved, status, loginText(saved_login)]);
+  }
+  if (!rows.size) return 'No harnesses are available for this state directory.\n';
+  const sorted = [...rows].sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0);
+  return formatBindingTable(['Name', 'Program', 'Status', 'Login'], sorted.map(([, row]) => row));
+}
 
 export async function main(argv, io = process) {
-  let options, verb;
+  let options, verb, settings;
   try {
-    options = parseFlags(argv, { values: { '--state': 'state', '--program': 'program' }, flags: { '--json': 'json' } });
+    const parsed = parseSettings(argv), remaining = parsed.remaining;
+    settings = parsed.settings;
+    options = parseFlags(remaining, { values: { '--state': 'state', '--program': 'program' }, flags: { '--json': 'json' } });
     if (options.help) { io.stdout.write(usage); return EXIT.OK; }
     verb = options.positional[0];
-    if (!['list', 'bind', 'unbind'].includes(verb)) throw new UsageError('one of list|bind|unbind is required');
-    if (verb === 'list') {
-      if (options.positional.length !== 1) throw new UsageError('list takes no positional argument');
+    if (!['list', 'path', 'bind', 'unbind'].includes(verb)) throw new UsageError('choose list, path, bind or unbind');
+    if (verb !== 'bind' && Object.keys(settings).length) throw new UsageError('--setting is only accepted by bind');
+    if (verb === 'list' || verb === 'path') {
+      if (options.positional.length !== 1) throw new UsageError(`${verb} takes no positional arguments`);
+      if (verb === 'path' && options.program !== undefined) throw new UsageError('path takes no --program');
     } else {
       if (options.positional.length !== 2) throw new UsageError(`${verb} takes exactly one name`);
       if (verb === 'bind' && (!options.program || !path.isAbsolute(options.program))) throw new UsageError('--program requires an absolute path');
@@ -78,47 +140,40 @@ export async function main(argv, io = process) {
   try {
     const state = requireState(options);
     if (verb === 'list') {
-      const bindings = await listBindings(state);
+      const { items: bindings, anchor: { harness_path } } = await savedHarnesses(state, { login: true });
       const candidates = await listCandidates(state);
-      if (options.json) writeJson(io, { state, bindings, candidates });
-      else {
-        io.stdout.write(bindings.length === 0 ? 'no harness is bound in this state\n'
-          : bindings.map(b => `${b.name}\tprogram ${shown(b.program)}\tsaved ${shown(b.saved)}\n`).join(''));
-        io.stdout.write(candidates.map(c => `${c.name}\tfound ${shown(c.found)}\n`).join(''));
-      }
+      if (options.json) writeJson(io, { state, bindings, candidates, harness_path });
+      else io.stdout.write(`Harness PATH: ${harness_path === null ? 'not set' : JSON.stringify(harness_path)}\n` + harnessTable(bindings, candidates));
+      return EXIT.OK;
+    }
+    if (verb === 'path') {
+      const { setAgentHarness } = await import('@circular/client');
+      const answer = await withSession(state, session => setAgentHarness(session, { harnessPath: { budgetMs: LOGIN_BUDGET_MS } }),
+        { roles: ROLES, target: { kind: 'Daemon' }, requestTimeoutMs: LOGIN_REQUEST_WAIT_MS });
+      if (answer[0] !== 1n) throw refusalLine('SetAgentHarness', answer[1], 'LedgerTransition');
+      const { changed } = answer[1];
+      if (options.json) writeJson(io, { state, changed });
+      else io.stdout.write(changed ? 'Saved the harness PATH.\n' : 'The saved harness PATH is unchanged.\n');
       return EXIT.OK;
     }
     const name = options.positional[1], program = verb === 'bind' ? options.program : null;
-    const done = verb === 'bind'
-      ? { json: { state, bound: name, program }, text: `bound ${name} to ${program}` }
-      : { json: { state, unbound: name }, text: `unbound ${name}` };
-    let answer;
-    try {
-      answer = await setBinding(state, name, program);
-    } catch (error) {
-      if (!error?.answerLost) throw error;
-      const bindings = await listBindings(state).catch(() => null);
-      const saved = bindings?.find(binding => binding.name === name)?.saved ?? null;
-      if (bindings === null || saved !== program) {
-        io.stderr.write(`circular harness: ${error.message} agent.harnesses ${bindings === null ? 'could not be read'
-          : `does not show ${verb === 'bind' ? `${name} saved as ${program}` : `${name} removed`} yet`}; `
-          + `check with: circular harness list --state ${state}. Calling the same ${verb} again is safe: ${verb} is idempotent.\n`);
-        return EXIT.WAIT;
+    return await applyBinding({
+      kind: 'harness', command: 'SetAgentHarness', queryName: 'daemon.harnesses', state, name, program, io,
+      set: () => setBinding(state, name, program, Object.keys(settings).length ? settings : undefined),
+      readSaved: async () => {
+        const row = (await listBindings(state)).find(binding => binding.name === name);
+        return row && { program: row.saved, settings: row.saved_settings, version: row.version };
+      },
+    }, ({ receipt, settings, binding }) => {
+      if (program !== null && binding?.version?.status === 'unsupported') {
+        throw new Error(`${name}: ${versionSummary(binding.version)}`);
       }
-      if (options.json) writeJson(io, { ...done.json, confirmedBy: 'agent.harnesses' });
-      else io.stdout.write(`${done.text} (the answer was lost; agent.harnesses shows it saved)\n`);
-      return EXIT.OK;
-    }
-    if (answer[0] !== 1n) {
-      const { code, message, hint } = answer[1];
-      io.stderr.write(`circular harness: SetAgentHarness refused (${code}): ${message}${hint ? ` (${hint})` : ''}\n`);
-      return EXIT.FAILED;
-    }
-    if (options.json) writeJson(io, done.json);
-    else io.stdout.write(`${done.text}\n`);
-    return EXIT.OK;
+      const done = program === null ? { state, unbound: name } : { state, bound: name, program, settings };
+      if (options.json) writeJson(io, { ...done, ...receipt });
+      else io.stdout.write(`${bindingResultText('harness', name, program, receipt)}\n`);
+    });
   } catch (error) {
     if (error instanceof UsageError) { io.stderr.write(`circular harness: ${error.message}\n${usage}`); return EXIT.USAGE; }
-    return failure(io, 'circular harness', error);
+    return failure(io, 'circular harness', error, { ...options, argv });
   }
 }

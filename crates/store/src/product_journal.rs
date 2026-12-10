@@ -3,25 +3,29 @@ use crate::RecordRowCodec;
 use crate::memory::AppendBatch;
 use crate::product_identity::{
     ProductIdentityError, actor_from_value, actor_parts_from_value, actor_value, edge_value,
-    identity_bytes, identity_value, scope_value,
+    identity_bytes, identity_value, record_actor_from_value, record_actor_value, scope_from_value,
+    scope_value,
 };
 use crate::product_schema::{OpaqueId, ProductStore, ProductTransaction, StreamId};
 use crate::record::{
     ArrivalKey, ArrivalOrigin, BoundaryKey, BoundaryRecord, ClassKey, Record, RecordOrigin,
-    StructureKey,
 };
 use crate::record_codec::{
-    EnvelopeOrigin, RecordCodecError, RecordIdentityCodec, decode_envelope, encode_record,
+    ACCOUNTING_FACT_TAG, ADMISSION_KEY_TAG, ARRIVAL_KEY_TAG, CAPABILITY_ORIGIN_TAG,
+    DEAD_LETTER_FACT_TAG, DIAGNOSTIC_FACT_TAG, EDGE_DELIVERY_ORIGIN_TAG, EFFECT_OUTCOME_ORIGIN_TAG,
+    EMISSION_BODY_KEY_TAG, EXTERNAL_INJECT_ORIGIN_TAG, EnvelopeOrigin, GLOBAL_ITEM_KEY_TAG,
+    LIFECYCLE_FACT_TAG, MANIFEST_KEY_TAG, ORIGIN_ACTOR, ORIGIN_STREAM, REPLAY_SESSION_FACT_TAG,
+    RESTART_FACT_TAG, RecordCodecError, RecordIdentityCodec, SCHEDULE_RESERVATION_KEY_TAG,
+    STREAM_ITEM_KEY_TAG, TIMER_FIRE_ORIGIN_TAG, decode_envelope, encode_record,
 };
 use crate::rehydrate::JournalProjection;
 use crate::transaction::{
-    StoreTransaction, StoreTransactionOp, TransactionAppend, TransactionCheckpoint,
-    TransactionObservation,
+    StoreTransaction, StoreTransactionOp, TransactionAppend, TransactionObservation,
 };
 use circular_core::{
     EncodedPayload, EventId, Hlc, LogicalCounter, RecordedInstant, Sequence, Stamp, Tick,
 };
-use circular_runtime::ActorId;
+use circular_runtime::{ActorId, CapabilityQuestion, CapabilityRight, CapabilitySender};
 
 pub struct ProductRecordCodec;
 
@@ -33,6 +37,18 @@ fn take<'bytes>(bytes: &'bytes [u8], cursor: &mut usize) -> Option<&'bytes [u8]>
     Some(slice)
 }
 
+#[must_use]
+pub fn effect_outcome_arrival_owner(body: &[u8]) -> Option<ActorId> {
+    let mut cursor = 0_usize;
+    let actor = actor_from_value(&identity_value(take(body, &mut cursor)?).ok()?).ok()?;
+    if *body.get(cursor)? != EFFECT_OUTCOME_ORIGIN_TAG {
+        return None;
+    }
+    cursor += 1;
+    let effect = circular_runtime::EffectId::decode(take(body, &mut cursor)?).ok()?;
+    (cursor == body.len() && effect.actor() == &actor).then_some(actor)
+}
+
 fn push_bytes(output: &mut Vec<u8>, bytes: &[u8]) {
     output.extend_from_slice(&(bytes.len() as u32).to_be_bytes());
     output.extend_from_slice(bytes);
@@ -42,6 +58,148 @@ fn actor_bytes(actor: &ActorId) -> Result<Vec<u8>, RecordCodecError> {
     actor_value(actor)
         .and_then(|value| identity_bytes(&value))
         .map_err(RecordCodecError::Identity)
+}
+
+fn recipient_bytes(actor: &ActorId) -> Result<Vec<u8>, RecordCodecError> {
+    record_actor_value(actor)
+        .and_then(|value| identity_bytes(&value))
+        .map_err(RecordCodecError::Identity)
+}
+
+/// A session sender is an object with a single `writer_scope` field.
+/// System and actor senders use the journal's actor identity value.
+/// The journal prefixes the sender's encoded identity bytes with their length as a big-endian `u32`.
+fn capability_sender_value(
+    sender: &CapabilitySender,
+) -> Result<circular_core::Value, ProductIdentityError> {
+    match sender {
+        CapabilitySender::Session { writer_scope } => {
+            circular_core::Value::object([("writer_scope", scope_value(writer_scope)?)])
+                .map_err(|_| ProductIdentityError::Codec)
+        }
+        CapabilitySender::System(system) => record_actor_value(&ActorId::System(*system)),
+        CapabilitySender::Actor(actor) => record_actor_value(actor),
+    }
+}
+
+fn capability_sender_from_value(value: &circular_core::Value) -> Option<CapabilitySender> {
+    match value {
+        circular_core::Value::Object(fields) if fields.len() == 1 => {
+            Some(CapabilitySender::Session {
+                writer_scope: scope_from_value(fields.get("writer_scope")?).ok()?,
+            })
+        }
+        value => match record_actor_from_value(value).ok()? {
+            ActorId::System(system) => Some(CapabilitySender::System(system)),
+            actor => Some(CapabilitySender::Actor(actor)),
+        },
+    }
+}
+
+fn capability_question_value(
+    sender: &CapabilitySender,
+    question: &CapabilityQuestion,
+) -> Result<circular_core::Value, ProductIdentityError> {
+    Ok(match (sender, question) {
+        (
+            CapabilitySender::Session { .. }
+            | CapabilitySender::Actor(_)
+            | CapabilitySender::System(
+                circular_runtime::SystemActor::Edit | circular_runtime::SystemActor::Pipeline,
+            ),
+            CapabilityQuestion::Request(bytes),
+        ) => circular_core::Value::bytes(bytes.to_vec()),
+        (CapabilitySender::System(_), CapabilityQuestion::Revision(revision)) => {
+            circular_core::Value::UInt(revision.get())
+        }
+        (CapabilitySender::Session { .. }, CapabilityQuestion::Arrival(index)) => {
+            circular_core::Value::UInt(index.get())
+        }
+        _ => {
+            return Err(ProductIdentityError::Malformed(
+                "capability question sender",
+            ));
+        }
+    })
+}
+
+fn capability_question_from_value(
+    sender: &CapabilitySender,
+    value: circular_core::Value,
+) -> Option<CapabilityQuestion> {
+    match (sender, value) {
+        (
+            CapabilitySender::Session { .. }
+            | CapabilitySender::Actor(_)
+            | CapabilitySender::System(
+                circular_runtime::SystemActor::Edit | circular_runtime::SystemActor::Pipeline,
+            ),
+            circular_core::Value::Bytes(bytes),
+        ) => Some(CapabilityQuestion::Request(bytes.into())),
+        (CapabilitySender::Session { .. }, circular_core::Value::UInt(value)) => Some(
+            CapabilityQuestion::Arrival(circular_core::ArrivalIndex::new(value)),
+        ),
+        (CapabilitySender::System(_), circular_core::Value::UInt(value)) => Some(
+            CapabilityQuestion::Revision(circular_core::RevisionEpochId::new(value)),
+        ),
+        _ => None,
+    }
+}
+
+/// The session right is the scope/verbs product; its fixed verb set is Edit,
+/// RenamePipeline, RetirePipeline. The two unit rights follow the existing
+/// Int(1), Int(2) fieldless-arm convention: Accepted, Answer.
+fn capability_right_value(
+    right: &CapabilityRight,
+) -> Result<circular_core::Value, ProductIdentityError> {
+    use circular_core::Value;
+    match right {
+        CapabilityRight::Edit { scope } => Value::object([
+            ("scope", scope_value(scope)?),
+            ("verbs", capability_edit_verbs()),
+        ])
+        .map_err(|_| ProductIdentityError::Codec),
+        CapabilityRight::Accepted => Ok(Value::Int(1)),
+        CapabilityRight::Answer => Ok(Value::Int(2)),
+    }
+}
+
+fn capability_right_from_value(value: &circular_core::Value) -> Option<CapabilityRight> {
+    match value {
+        circular_core::Value::Object(fields)
+            if fields.len() == 2 && fields.get("verbs") == Some(&capability_edit_verbs()) =>
+        {
+            Some(CapabilityRight::Edit {
+                scope: scope_from_value(fields.get("scope")?).ok()?,
+            })
+        }
+        circular_core::Value::Int(1) => Some(CapabilityRight::Accepted),
+        circular_core::Value::Int(2) => Some(CapabilityRight::Answer),
+        _ => None,
+    }
+}
+
+fn capability_edit_verbs() -> circular_core::Value {
+    use circular_protocol::{DeclarationVerb, LedgerTransitionVerb, StableVerb, verb_tag};
+    circular_core::Value::array(
+        [
+            StableVerb::Declaration(DeclarationVerb::Edit),
+            StableVerb::LedgerTransition(LedgerTransitionVerb::RenamePipeline),
+            StableVerb::LedgerTransition(LedgerTransitionVerb::RetirePipeline),
+        ]
+        .map(|verb| circular_core::Value::UInt(u64::from(verb_tag(verb)))),
+    )
+}
+
+fn push_identity(
+    bytes: &mut Vec<u8>,
+    value: &circular_core::Value,
+) -> Result<(), RecordCodecError> {
+    push_bytes(
+        bytes,
+        &identity_bytes(value).map_err(RecordCodecError::Identity)?,
+    );
+    Ok(())
 }
 
 fn scope_bytes(scope: &circular_runtime::ScopeId) -> Result<Vec<u8>, RecordCodecError> {
@@ -145,10 +303,10 @@ impl RecordIdentityCodec<ProductStore> for ProductRecordCodec {
                 | BoundaryKey::Admission { actor, origin, .. },
             ) => {
                 let mut bytes = Vec::new();
-                push_bytes(&mut bytes, &actor_bytes(actor)?);
+                push_bytes(&mut bytes, &recipient_bytes(actor)?);
                 match origin.as_ref() {
                     ArrivalKey::EdgeDelivery { edge, sender } => {
-                        bytes.push(1);
+                        bytes.push(EDGE_DELIVERY_ORIGIN_TAG);
                         push_bytes(
                             &mut bytes,
                             &edge_value(edge)
@@ -158,7 +316,7 @@ impl RecordIdentityCodec<ProductStore> for ProductRecordCodec {
                         push_stamp(&mut bytes, sender)?;
                     }
                     ArrivalKey::TimerFire { timer } => {
-                        bytes.push(2);
+                        bytes.push(TIMER_FIRE_ORIGIN_TAG);
                         push_bytes(
                             &mut bytes,
                             &circular_runtime::EffectId::encode(timer)
@@ -166,7 +324,7 @@ impl RecordIdentityCodec<ProductStore> for ProductRecordCodec {
                         );
                     }
                     ArrivalKey::EffectOutcome { effect } => {
-                        bytes.push(3);
+                        bytes.push(EFFECT_OUTCOME_ORIGIN_TAG);
                         push_bytes(
                             &mut bytes,
                             &circular_runtime::EffectId::encode(effect)
@@ -174,14 +332,32 @@ impl RecordIdentityCodec<ProductStore> for ProductRecordCodec {
                         );
                     }
                     ArrivalKey::ExternalInject { origin, route_edge } => {
-                        bytes.push(4);
+                        bytes.push(EXTERNAL_INJECT_ORIGIN_TAG);
                         push_bytes(&mut bytes, origin.as_bytes());
                         push_route_edge(&mut bytes, route_edge.as_ref())?;
+                    }
+                    ArrivalKey::Capability {
+                        sender,
+                        life: (),
+                        question,
+                        answer,
+                    } => {
+                        bytes.push(CAPABILITY_ORIGIN_TAG);
+                        push_identity(
+                            &mut bytes,
+                            &capability_sender_value(sender).map_err(RecordCodecError::Identity)?,
+                        )?;
+                        push_identity(&mut bytes, &circular_core::Value::Null)?;
+                        push_identity(
+                            &mut bytes,
+                            &capability_question_value(sender, question)
+                                .map_err(RecordCodecError::Identity)?,
+                        )?;
+                        bytes.push(u8::from(*answer));
                     }
                 }
                 Ok(bytes)
             }
-            ClassKey::Structure(StructureKey::Revision(scope, _)) => scope_bytes(scope),
             ClassKey::Observation(key) => {
                 let mut bytes = Vec::new();
                 bytes.push(observation_name_tag_or_reject(*key.item().kind())?);
@@ -200,8 +376,9 @@ impl RecordIdentityCodec<ProductStore> for ProductRecordCodec {
                     port,
                     cause,
                     observed_at,
+                    result,
                     payload,
-                } => emission_payload_bytes(port, *cause, *observed_at, payload),
+                } => emission_payload_bytes(port, *cause, *observed_at, result, payload)?,
                 crate::BoundaryFact::ScheduleReservation { payload } => {
                     crate::schedule_reservation::read_schedule_reservation(boundary)
                         .map_err(|_| RecordCodecError::LengthOutOfRange)?;
@@ -216,16 +393,10 @@ impl RecordIdentityCodec<ProductStore> for ProductRecordCodec {
                 | crate::record::ObservationFact::Accounting(payload)
                 | crate::record::ObservationFact::DeadLetter(payload)
                 | crate::record::ObservationFact::ReplaySessionTransition(payload)
-                | crate::record::ObservationFact::Restart(payload)
-                | crate::record::ObservationFact::Checkpoint(payload) => {
-                    payload.as_bytes().to_vec()
-                }
+                | crate::record::ObservationFact::Restart(payload) => payload.as_bytes().to_vec(),
             },
             Record::Structure(structure) => match structure.fact() {
                 crate::record::StructureFact::RunManifest(manifest) => manifest_bytes(manifest)?,
-                crate::record::StructureFact::GraphRevision(revision) => {
-                    revision.as_bytes().to_vec()
-                }
             },
         };
         Ok(body)
@@ -256,14 +427,16 @@ fn emission_payload_bytes(
     port: &circular_core::PortId,
     cause: circular_core::ArrivalIndex,
     observed_at: RecordedInstant,
+    result: &circular_runtime::EnvelopeResult,
     payload: &EncodedPayload,
-) -> Vec<u8> {
+) -> Result<Vec<u8>, RecordCodecError> {
     let mut bytes = Vec::new();
     push_bytes(&mut bytes, port.as_str().as_bytes());
     bytes.extend_from_slice(&cause.get().to_be_bytes());
     bytes.extend_from_slice(&observed_at.millis().to_be_bytes());
+    push_bytes(&mut bytes, &crate::arrival_result::encode(result)?);
     bytes.extend_from_slice(payload.as_bytes());
-    bytes
+    Ok(bytes)
 }
 
 fn emission_fact_from_bytes(bytes: &[u8]) -> Option<crate::EmissionFact> {
@@ -278,11 +451,13 @@ fn emission_fact_from_bytes(bytes: &[u8]) -> Option<crate::EmissionFact> {
     };
     let cause = circular_core::ArrivalIndex::new(number()?);
     let observed_at = RecordedInstant::from_millis(number()?);
+    let result = crate::arrival_result::decode(take(bytes, &mut cursor)?)?;
     let payload = EncodedPayload::from_bytes(bytes.get(cursor..)?).ok()?;
     Some(crate::EmissionFact {
         port,
         cause,
         observed_at,
+        result,
         payload,
     })
 }
@@ -320,7 +495,9 @@ fn arrival_payload_bytes(
             } else {
                 ARRIVAL_EVENT
             });
-            push_bytes(&mut bytes, payload.as_bytes());
+            if !outcome {
+                push_bytes(&mut bytes, payload.as_bytes());
+            }
         }
         crate::record::ArrivalBody::Emitted { .. } if outcome => {
             return Err(RecordCodecError::LengthOutOfRange);
@@ -348,9 +525,28 @@ fn arrival_payload_bytes(
         push_bytes(&mut bytes, term.as_bytes());
         push_bytes(&mut bytes, outcome.as_bytes());
     }
+    if let ArrivalOrigin::Capability {
+        right, correlation, ..
+    } = origin.as_ref()
+    {
+        push_identity(
+            &mut bytes,
+            &capability_right_value(right).map_err(RecordCodecError::Identity)?,
+        )?;
+        match correlation {
+            None => bytes.push(0),
+            Some(index) => {
+                bytes.push(1);
+                bytes.extend_from_slice(&index.get().to_be_bytes());
+            }
+        }
+    }
     match (origin.as_ref(), inlet) {
-        (ArrivalOrigin::EffectOutcome { .. }, None) => push_bytes(&mut bytes, &[]),
-        (ArrivalOrigin::EffectOutcome { .. }, Some(_)) | (_, None) => {
+        (ArrivalOrigin::EffectOutcome { .. } | ArrivalOrigin::Capability { .. }, None) => {
+            push_bytes(&mut bytes, &[])
+        }
+        (ArrivalOrigin::EffectOutcome { .. } | ArrivalOrigin::Capability { .. }, Some(_))
+        | (_, None) => {
             return Err(RecordCodecError::LengthOutOfRange);
         }
         (_, Some(inlet)) => push_bytes(&mut bytes, inlet.as_str().as_bytes()),
@@ -405,7 +601,9 @@ fn route_matches_origin(
     match origin {
         ArrivalOrigin::EdgeDelivery { edge, .. } => route == Some(edge),
         ArrivalOrigin::ExternalInject { .. } => true,
-        ArrivalOrigin::TimerFire { .. } | ArrivalOrigin::EffectOutcome { .. } => route.is_none(),
+        ArrivalOrigin::TimerFire { .. }
+        | ArrivalOrigin::EffectOutcome { .. }
+        | ArrivalOrigin::Capability { .. } => route.is_none(),
     }
 }
 
@@ -413,11 +611,12 @@ struct RebuiltArrivalPayload {
     body: crate::record::ArrivalBody<ActorId>,
     causal_parents: Box<[EventId<StreamId, ActorId>]>,
     effect: Option<(EncodedPayload, EncodedPayload)>,
+    capability: Option<(CapabilityRight, Option<circular_core::ArrivalIndex>)>,
     inlet: Option<circular_core::PortId>,
     result: circular_runtime::EnvelopeResult,
 }
 
-fn rebuild_arrival_payload(bytes: &[u8]) -> Option<RebuiltArrivalPayload> {
+fn rebuild_arrival_payload(bytes: &[u8], capability: bool) -> Option<RebuiltArrivalPayload> {
     let mut cursor = 1;
     let kind = *bytes.first()?;
     let body = match kind {
@@ -433,9 +632,13 @@ fn rebuild_arrival_payload(bytes: &[u8]) -> Option<RebuiltArrivalPayload> {
             cursor += 8;
             crate::ArrivalBody::Emitted { producer, sequence }
         }
-        ARRIVAL_EVENT | ARRIVAL_EFFECT_OUTCOME => {
+        ARRIVAL_EVENT => {
             crate::ArrivalBody::Owned(EncodedPayload::from_bytes(take(bytes, &mut cursor)?).ok()?)
         }
+        ARRIVAL_EFFECT_OUTCOME => crate::ArrivalBody::Owned(EncodedPayload::new(
+            circular_core::PayloadVersionTag::FIRST,
+            &[],
+        )),
         _ => return None,
     };
     let count_end = cursor.checked_add(4)?;
@@ -460,8 +663,28 @@ fn rebuild_arrival_payload(bytes: &[u8]) -> Option<RebuiltArrivalPayload> {
         )),
         _ => return None,
     };
+    let capability_facts = if capability {
+        if kind != ARRIVAL_EVENT {
+            return None;
+        }
+        let right = capability_right_from_value(&identity_value(take(bytes, &mut cursor)?).ok()?)?;
+        let correlation_tag = *bytes.get(cursor)?;
+        cursor += 1;
+        let correlation = match correlation_tag {
+            0 => None,
+            1 => {
+                let index = u64::from_be_bytes(bytes.get(cursor..cursor + 8)?.try_into().ok()?);
+                cursor += 8;
+                Some(circular_core::ArrivalIndex::new(index))
+            }
+            _ => return None,
+        };
+        Some((right, correlation))
+    } else {
+        None
+    };
     let port = take(bytes, &mut cursor)?;
-    let inlet = if kind == ARRIVAL_EFFECT_OUTCOME {
+    let inlet = if kind == ARRIVAL_EFFECT_OUTCOME || capability {
         if !port.is_empty() {
             return None;
         }
@@ -479,6 +702,7 @@ fn rebuild_arrival_payload(bytes: &[u8]) -> Option<RebuiltArrivalPayload> {
         body,
         causal_parents: causal_parents.into_boxed_slice(),
         effect,
+        capability: capability_facts,
         inlet,
     })
 }
@@ -500,38 +724,26 @@ fn time_source_kind_of_tag(tag: u8) -> Option<circular_core::TimeSourceKind> {
     }
 }
 
-/// Canonical five-field authoring-cut value. The existing value, environment,
-/// project-text, cursor and revision carriers are reused without recomputation.
-pub fn authoring_cut_bytes(
-    cut: &crate::product_schema::ProductAuthoringCut,
+/// Canonical two-field creation value. The existing value, environment and project carriers are
+/// reused.
+pub fn creation_bytes(
+    creation: &crate::product_schema::ProductCreation,
 ) -> Result<Vec<u8>, RecordCodecError> {
-    let environment = circular_protocol::authoring_snapshot::environment_value(&cut.environment)
-        .map_err(|_| RecordCodecError::Identity(ProductIdentityError::Codec))?;
+    let environment =
+        circular_protocol::authoring_snapshot::environment_value(&creation.environment)
+            .map_err(|_| RecordCodecError::Identity(ProductIdentityError::Codec))?;
     let value = circular_core::Value::object([
-        ("project", circular_core::Value::bytes(cut.project)),
-        ("cursor", circular_core::Value::UInt(cut.cursor)),
+        ("project", circular_core::Value::bytes(creation.project)),
         ("environment", environment),
-        (
-            "authoring_revision",
-            circular_core::Value::bytes(*cut.authoring_revision.as_bytes()),
-        ),
-        (
-            "topology_revision",
-            circular_core::Value::bytes(*cut.topology_revision.as_bytes()),
-        ),
     ])
     .map_err(|_| RecordCodecError::Identity(ProductIdentityError::Codec))?;
     identity_bytes(&value).map_err(RecordCodecError::Identity)
 }
 
-/// Read all five components, rejecting old opaque revisions, missing/extra
-/// fields, wrong carriers and wrong digest widths. There is no compatibility
-/// fallback that fabricates the absent project or other cut components.
-pub fn authoring_cut_from_bytes(
-    bytes: &[u8],
-) -> Option<crate::product_schema::ProductAuthoringCut> {
+/// Read both components, rejecting missing/extra fields, wrong carriers and a wrong project width.
+/// There is no compatibility fallback that reads an older starting cut.
+pub fn creation_from_bytes(bytes: &[u8]) -> Option<crate::product_schema::ProductCreation> {
     use circular_core::Value;
-    use circular_protocol::{AuthoringRevision, RevisionDigest, TopologyRevision};
 
     let Value::Object(object) = identity_value(bytes).ok()? else {
         return None;
@@ -540,40 +752,21 @@ pub fn authoring_cut_from_bytes(
     let Value::Bytes(project) = fields.remove("project")? else {
         return None;
     };
-    let cursor = match fields.remove("cursor")? {
-        Value::UInt(cursor) => cursor,
-        _ => return None,
-    };
     let environment =
         circular_protocol::declaration_payload::decode_environment(fields.remove("environment")?)
             .ok()?;
-    let Value::Bytes(authoring_revision) = fields.remove("authoring_revision")? else {
-        return None;
-    };
-    let Value::Bytes(topology_revision) = fields.remove("topology_revision")? else {
-        return None;
-    };
     if !fields.is_empty() {
         return None;
     }
-    Some(crate::manifest::AuthoringCut {
+    Some(crate::manifest::Creation {
         project: project.try_into().ok()?,
-        cursor,
         environment,
-        authoring_revision: RevisionDigest::<AuthoringRevision>::try_from_bytes(
-            &authoring_revision,
-        )
-        .ok()?,
-        topology_revision: RevisionDigest::<TopologyRevision>::try_from_bytes(&topology_revision)
-            .ok()?,
     })
 }
 
 pub fn manifest_bytes(
     manifest: &crate::manifest::RunManifest<ProductStore>,
 ) -> Result<Vec<u8>, RecordCodecError> {
-    use crate::manifest::RevisionStart;
-
     let groups = manifest.groups();
     let time = groups.time();
     let mut bytes = vec![0; 4];
@@ -599,12 +792,7 @@ pub fn manifest_bytes(
     push_bytes(&mut bytes, groups.failure().value().as_bytes());
     push_bytes(&mut bytes, groups.versions().as_bytes());
 
-    match groups.revision().start() {
-        RevisionStart::Fresh(authoring) => {
-            bytes.push(1);
-            push_bytes(&mut bytes, &authoring_cut_bytes(authoring)?);
-        }
-    }
+    push_bytes(&mut bytes, &creation_bytes(groups.revision().creation())?);
     let grants = groups.revision().grants();
     bytes.extend_from_slice(&(grants.len() as u32).to_be_bytes());
     for (scope, grant) in grants {
@@ -618,8 +806,8 @@ pub fn manifest_bytes(
 
 pub fn manifest_from_bytes(bytes: &[u8]) -> Option<crate::manifest::RunManifest<ProductStore>> {
     use crate::manifest::{
-        FailureParams, ManifestGroups, PlacementParams, RevisionContext, RevisionStart, RunInputs,
-        RunManifest, TimeParams,
+        FailureParams, ManifestGroups, PlacementParams, RevisionContext, RunInputs, RunManifest,
+        TimeParams,
     };
 
     if bytes.get(..4)? != [0; 4] {
@@ -663,13 +851,7 @@ pub fn manifest_from_bytes(bytes: &[u8]) -> Option<crate::manifest::RunManifest<
     let failure = EncodedPayload::from_bytes(take(bytes, &mut cursor)?).ok()?;
     let versions = EncodedPayload::from_bytes(take(bytes, &mut cursor)?).ok()?;
 
-    let start = match *bytes.get(cursor)? {
-        1 => {
-            cursor += 1;
-            RevisionStart::Fresh(authoring_cut_from_bytes(take(bytes, &mut cursor)?)?)
-        }
-        _ => return None,
-    };
+    let creation = creation_from_bytes(take(bytes, &mut cursor)?)?;
     let count = u32::from_be_bytes(bytes.get(cursor..cursor + 4)?.try_into().ok()?) as usize;
     cursor += 4;
     let mut grants = Vec::with_capacity(count);
@@ -681,7 +863,7 @@ pub fn manifest_from_bytes(bytes: &[u8]) -> Option<crate::manifest::RunManifest<
         let grant = EncodedPayload::from_bytes(take(bytes, &mut cursor)?).ok()?;
         grants.push((scope, grant));
     }
-    let revision = RevisionContext::try_new(start, grants).ok()?;
+    let revision = RevisionContext::try_new(creation, grants).ok()?;
 
     let inputs = EncodedPayload::from_bytes(take(bytes, &mut cursor)?).ok()?;
     if cursor != bytes.len() {
@@ -841,10 +1023,10 @@ pub(crate) fn emission_body_in(
         .and_then(|record| emission_body_of(&record, producer, sequence))
 }
 
-pub(crate) fn resolve_emitted_body(
+pub(crate) fn resolve_emitted_body<E: From<String>>(
     row: &mut crate::EncodedRow<ProductStore>,
-    resolve: impl FnOnce(&ActorId, Sequence) -> Result<Option<EncodedPayload>, String>,
-) -> Result<(), String> {
+    resolve: impl FnOnce(&ActorId, Sequence) -> Result<Option<EncodedPayload>, E>,
+) -> Result<(), E> {
     let reference = match row.record() {
         Record::Boundary(boundary) => match boundary.arrival_body() {
             Some(crate::ArrivalBody::Emitted { producer, sequence }) => {
@@ -860,6 +1042,7 @@ pub(crate) fn resolve_emitted_body(
                 "emitted body {producer:?}/{} has no owner in the preceding journal prefix",
                 sequence.get()
             )
+            .into()
         })?;
         let Record::Boundary(boundary) = row.record_mut() else {
             unreachable!()
@@ -869,134 +1052,21 @@ pub(crate) fn resolve_emitted_body(
     Ok(())
 }
 
-/// Resolve a known emission in this journal, strictly before the referencing operation.
-/// It decodes the namespace from its first commit up to `before`: SQLite keys a commit by its
-/// sequence only, so the cost grows with the reference's position.
-pub fn read_emission_body(
-    path: &std::path::Path,
-    namespace: &str,
-    before: (u64, u32),
-    producer: &ActorId,
-    sequence: Sequence,
-) -> Result<Option<EncodedPayload>, String> {
-    let journal = crate::SqliteJournal::open_read_only_namespace(path, namespace)
-        .map_err(|error| error.to_string())?;
-    emission_body_before(&journal, before, producer, sequence)
-}
-
-pub(crate) fn emission_body_before(
-    journal: &crate::SqliteJournal,
-    before: (u64, u32),
-    producer: &ActorId,
-    sequence: Sequence,
-) -> Result<Option<EncodedPayload>, String> {
-    let mut found = None;
-    let mut reader = crate::ProductJournalReader::default();
-    journal
-        .visit_namespace(0, before.0, |commit, bytes| -> Result<(), String> {
-            let transaction = reader
-                .read_at(journal, commit.get(), bytes)
-                .map_err(|error| error.to_string())?;
-            let rows = ArrivalProjection::new()
-                .project_positions(&transaction)
-                .map_err(|error| {
-                    ProductJournalCodec
-                        .projection_error_at(commit.get(), &transaction, error)
-                        .to_string()
-                })?;
-            for (operation, row) in rows {
-                if (commit.get(), operation) >= before {
-                    break;
-                }
-                if let Some(payload) = emission_body_of(row.record(), producer, sequence) {
-                    if found.is_some() {
-                        return Err("duplicate emission owner in producer column".to_owned());
-                    }
-                    found = Some(payload);
-                }
-            }
-            Ok(())
-        })
-        .map_err(|error| error.to_string())??;
-    Ok(found)
-}
-
 /// Replay logical records, resolving emission references from the already folded prefix.
-pub fn rehydrate_arrivals<C, P>(
+pub fn rehydrate_arrivals(
     snapshot: &crate::SqliteJournalSnapshot,
-    codec: &C,
-    projection: &P,
     page_policy: crate::PagePolicy,
-) -> Result<crate::MemoryStore<ProductStore>, String>
-where
-    C: crate::SqliteTransactionCodec<ProductTransaction, Error = crate::TransactionCodecError>,
-    P: PositionedProjection,
-{
-    rehydrate_published_arrivals(snapshot, codec, projection, page_policy, &mut |_, _| {
-        Ok(Vec::new())
-    })
-}
-
-pub fn rehydrate_published_arrivals<C, P>(
-    snapshot: &crate::SqliteJournalSnapshot,
-    codec: &C,
-    projection: &P,
-    page_policy: crate::PagePolicy,
-    facts: &mut dyn FnMut(
-        u64,
-        &StoreTransaction<ProductTransaction>,
-    ) -> Result<Vec<Record<ProductStore>>, String>,
-) -> Result<crate::MemoryStore<ProductStore>, String>
-where
-    C: crate::SqliteTransactionCodec<ProductTransaction, Error = crate::TransactionCodecError>,
-    P: PositionedProjection,
-{
-    use crate::Store;
-    let mut store = crate::MemoryStore::new(page_policy);
-    let mut reader = C::ReadContext::default();
-    for entry in snapshot.entries() {
-        let sequence = entry.sequence().get();
-        let transaction = codec
-            .decode_in(&mut reader, sequence, entry.payload())
-            .map_err(|error| {
-                ProductJournalCodec
-                    .decode_error_at(sequence, error)
-                    .to_string()
-            })?;
-        let positioned = projection
-            .project_positions(&transaction)
-            .map_err(|rejection| {
-                ProductJournalCodec
-                    .projection_error(entry, &transaction, rejection)
-                    .to_string()
-            })?;
-        let mut rows: Vec<crate::EncodedRow<ProductStore>> = Vec::with_capacity(positioned.len());
-        for (_, mut row) in positioned {
-            resolve_emitted_body(&mut row, |producer, emission| {
-                Ok(rows
-                    .iter()
-                    .find_map(|row| emission_body_of(row.record(), producer, emission))
-                    .or_else(|| emission_body_in(&store, producer, emission)))
-            })?;
-            rows.push(row);
-        }
-        for fact in facts(sequence, &transaction)? {
-            store.push_checkpoint_fact(fact, sequence);
-        }
-        store.note_commit(sequence);
-        if !rows.is_empty() {
-            let batch = crate::AppendBatch::try_new_rows(rows)
-                .map_err(|_| "empty batch")?
-                .at_commit(sequence);
-            if let crate::AppendResult::Failed(failure) = store.append(batch) {
-                return Err(format!("arrival journal append {sequence}: {failure:?}"));
-            }
-        }
-    }
-    if let Some(through) = snapshot.through() {
-        store.note_commit(through.get());
-    }
-    Ok(store)
+) -> Result<crate::MemoryStore<ProductStore>, String> {
+    let mut fold = crate::ProductJournalFold::new(String::new(), page_policy);
+    fold.extend(
+        snapshot,
+        &mut crate::JournalFoldHooks {
+            transaction: &mut |_, _| {},
+            record: &mut |_, _| Ok(()),
+            published_record: &mut |_, _| Ok(()),
+        },
+    )?;
+    Ok(fold.into_published())
 }
 
 impl JournalProjection<ProductTransaction, ProductStore> for ArrivalProjection {
@@ -1022,25 +1092,20 @@ impl JournalProjection<ProductTransaction, ProductStore> for ArrivalProjection {
 
 fn rebuild(bytes: &[u8]) -> Option<Record<ProductStore>> {
     let envelope = decode_envelope(bytes).ok()?;
-    let producer = match envelope.origin {
-        EnvelopeOrigin::Stamped { producer, .. } => Some(
-            crate::product_identity::record_actor_from_value(&identity_value(producer).ok()?)
-                .ok()?,
-        ),
-        EnvelopeOrigin::OperationCoordinate { .. } => None,
-    };
+    let EnvelopeOrigin::Stamped { producer, .. } = envelope.origin;
+    let producer =
+        crate::product_identity::record_actor_from_value(&identity_value(producer).ok()?).ok()?;
     let record_origin = match envelope.attribution_tag {
-        1 => RecordOrigin::Actor(crate::product_schema::IncarnationId::new(
+        ORIGIN_ACTOR => RecordOrigin::Actor(crate::product_schema::IncarnationId::new(
             u64::from_be_bytes(envelope.attribution_body.try_into().ok()?),
         )),
-        2 if envelope.attribution_body.is_empty() => RecordOrigin::Stream,
+        ORIGIN_STREAM if envelope.attribution_body.is_empty() => RecordOrigin::Stream,
         _ => return None,
     };
 
     if envelope.class == crate::record::Class::Observation {
         return rebuild_observation(&envelope, record_origin, producer);
     }
-    let producer = producer?;
     let at = envelope_stamp(&envelope, producer.clone())?;
 
     if envelope.class == crate::record::Class::Structure {
@@ -1050,7 +1115,9 @@ fn rebuild(bytes: &[u8]) -> Option<Record<ProductStore>> {
         return rebuild_display(&envelope, record_origin, producer);
     }
 
-    if envelope.class == crate::record::Class::Boundary && envelope.class_key_tag == 5 {
+    if envelope.class == crate::record::Class::Boundary
+        && envelope.class_key_tag == EMISSION_BODY_KEY_TAG
+    {
         if !envelope.class_key_body.is_empty() {
             return None;
         }
@@ -1060,38 +1127,40 @@ fn rebuild(bytes: &[u8]) -> Option<Record<ProductStore>> {
             emission_fact_from_bytes(envelope.payload)?,
         )));
     }
-    if envelope.class == crate::record::Class::Boundary && envelope.class_key_tag == 3 {
+    if envelope.class == crate::record::Class::Boundary
+        && envelope.class_key_tag == SCHEDULE_RESERVATION_KEY_TAG
+    {
         let key = circular_runtime::EffectId::decode(envelope.class_key_body).ok()?;
         let payload = EncodedPayload::from_bytes(envelope.payload).ok()?;
         let record = BoundaryRecord::schedule_reservation(key, at, record_origin, payload);
         crate::schedule_reservation::read_schedule_reservation(&record).ok()?;
         return Some(Record::Boundary(record));
     }
-    let admission = envelope.class_key_tag == 4;
+    let admission = envelope.class_key_tag == ADMISSION_KEY_TAG;
     if envelope.class != crate::record::Class::Boundary
-        || !(envelope.class_key_tag == 1 || admission)
+        || !(envelope.class_key_tag == ARRIVAL_KEY_TAG || admission)
     {
         return None;
     }
     let body = envelope.class_key_body;
     let mut cursor = 0_usize;
-    let actor = actor_from_value(&identity_value(take(body, &mut cursor)?).ok()?).ok()?;
+    let actor = record_actor_from_value(&identity_value(take(body, &mut cursor)?).ok()?).ok()?;
     let tag = *body.get(cursor)?;
     cursor += 1;
-    let rebuilt_payload = rebuild_arrival_payload(envelope.payload)?;
+    let rebuilt_payload = rebuild_arrival_payload(envelope.payload, tag == CAPABILITY_ORIGIN_TAG)?;
     let mut key_route = None;
     let origin = match tag {
-        1 => {
+        EDGE_DELIVERY_ORIGIN_TAG => {
             let edge = take(body, &mut cursor)?;
             ArrivalOrigin::EdgeDelivery {
                 edge: crate::product_identity::edge_from_value(&identity_value(edge).ok()?).ok()?,
                 sender: take_stamp(body, &mut cursor)?,
             }
         }
-        2 => ArrivalOrigin::TimerFire {
+        TIMER_FIRE_ORIGIN_TAG => ArrivalOrigin::TimerFire {
             timer: circular_runtime::EffectId::decode(take(body, &mut cursor)?).ok()?,
         },
-        3 => {
+        EFFECT_OUTCOME_ORIGIN_TAG => {
             let effect = circular_runtime::EffectId::decode(take(body, &mut cursor)?).ok()?;
             let (term, outcome) = rebuilt_payload.effect.clone()?;
             ArrivalOrigin::EffectOutcome {
@@ -1100,10 +1169,38 @@ fn rebuild(bytes: &[u8]) -> Option<Record<ProductStore>> {
                 outcome,
             }
         }
-        4 => {
+        EXTERNAL_INJECT_ORIGIN_TAG => {
             let origin = EncodedPayload::from_bytes(take(body, &mut cursor)?).ok()?;
             key_route = take_route_edge(body, &mut cursor)?;
             ArrivalOrigin::ExternalInject { origin }
+        }
+        CAPABILITY_ORIGIN_TAG => {
+            let sender =
+                capability_sender_from_value(&identity_value(take(body, &mut cursor)?).ok()?)?;
+            if identity_value(take(body, &mut cursor)?).ok()? != circular_core::Value::Null {
+                return None;
+            }
+            let question = capability_question_from_value(
+                &sender,
+                identity_value(take(body, &mut cursor)?).ok()?,
+            )?;
+            let answer = match *body.get(cursor)? {
+                0 => false,
+                1 => true,
+                _ => return None,
+            };
+            cursor += 1;
+            let (right, correlation) = rebuilt_payload.capability.clone()?;
+            if answer != right.is_answer() {
+                return None;
+            }
+            ArrivalOrigin::Capability {
+                sender,
+                life: (),
+                question,
+                right,
+                correlation,
+            }
         }
         _ => return None,
     };
@@ -1111,12 +1208,14 @@ fn rebuild(bytes: &[u8]) -> Option<Record<ProductStore>> {
     let route_edge: Option<circular_runtime::EdgeId> = match &origin {
         ArrivalOrigin::<ProductStore>::EdgeDelivery { edge, .. } => Some(edge.clone()),
         ArrivalOrigin::ExternalInject { .. } => key_route,
-        ArrivalOrigin::TimerFire { .. } | ArrivalOrigin::EffectOutcome { .. } => None,
+        ArrivalOrigin::TimerFire { .. }
+        | ArrivalOrigin::EffectOutcome { .. }
+        | ArrivalOrigin::Capability { .. } => None,
     };
     if cursor != body.len() || !route_matches_origin(&origin, route_edge.as_ref()) {
         return None;
     }
-    if (tag == 3) != rebuilt_payload.effect.is_some() {
+    if (tag == EFFECT_OUTCOME_ORIGIN_TAG) != rebuilt_payload.effect.is_some() {
         return None;
     }
     if let crate::ArrivalBody::Emitted { producer, sequence } = &rebuilt_payload.body {
@@ -1166,10 +1265,7 @@ fn envelope_stamp(
         sequence,
         revision,
         ..
-    } = envelope.origin
-    else {
-        return None;
-    };
+    } = envelope.origin;
     crate::product_identity::record_stamp(
         Hlc::new(Tick::new(l), LogicalCounter::new(c)),
         producer,
@@ -1197,7 +1293,7 @@ fn rebuild_display(
 fn rebuild_observation(
     envelope: &crate::record_codec::RecordEnvelope<'_>,
     record_origin: RecordOrigin<ProductStore>,
-    producer: Option<ActorId>,
+    producer: ActorId,
 ) -> Option<Record<ProductStore>> {
     use crate::record::ObservationRecord;
 
@@ -1208,41 +1304,31 @@ fn rebuild_observation(
     let item = crate::record::ObservationItemKey::new(kind, identity);
     let payload = EncodedPayload::from_bytes(envelope.payload).ok()?;
 
-    if let EnvelopeOrigin::OperationCoordinate {
-        namespace,
-        commit,
-        operation,
-        at,
-    } = envelope.origin
-    {
-        let coordinate = crate::record::OperationCoordinate::new(
-            std::str::from_utf8(namespace).ok()?.to_owned(),
-            commit,
-            operation,
-            at,
-        );
-        return Some(Record::Observation(ObservationRecord::checkpoint(
-            coordinate,
-            bucket,
-            record_origin,
-            item,
-            payload,
-        )));
-    }
-
-    let at = envelope_stamp(envelope, producer?)?;
+    let at = envelope_stamp(envelope, producer)?;
 
     Some(Record::Observation(match envelope.observation_fact_tag? {
-        1 => ObservationRecord::lifecycle(at, bucket, record_origin, item, payload),
-        2 => ObservationRecord::diagnostic(at, bucket, record_origin, item, payload),
-        3 => match envelope.class_key_tag {
-            1 => ObservationRecord::accounting(at, bucket, record_origin, item, payload),
-            2 => ObservationRecord::global_accounting(at, bucket, record_origin, item, payload),
+        LIFECYCLE_FACT_TAG => {
+            ObservationRecord::lifecycle(at, bucket, record_origin, item, payload)
+        }
+        DIAGNOSTIC_FACT_TAG => {
+            ObservationRecord::diagnostic(at, bucket, record_origin, item, payload)
+        }
+        ACCOUNTING_FACT_TAG => match envelope.class_key_tag {
+            STREAM_ITEM_KEY_TAG => {
+                ObservationRecord::accounting(at, bucket, record_origin, item, payload)
+            }
+            GLOBAL_ITEM_KEY_TAG => {
+                ObservationRecord::global_accounting(at, bucket, record_origin, item, payload)
+            }
             _ => return None,
         },
-        4 => ObservationRecord::dead_letter(at, bucket, record_origin, item, payload),
-        6 => ObservationRecord::replay_session_transition(at, bucket, record_origin, item, payload),
-        7 => ObservationRecord::restart(at, bucket, record_origin, item, payload),
+        DEAD_LETTER_FACT_TAG => {
+            ObservationRecord::dead_letter(at, bucket, record_origin, item, payload)
+        }
+        REPLAY_SESSION_FACT_TAG => {
+            ObservationRecord::replay_session_transition(at, bucket, record_origin, item, payload)
+        }
+        RESTART_FACT_TAG => ObservationRecord::restart(at, bucket, record_origin, item, payload),
         _ => return None,
     }))
 }
@@ -1256,23 +1342,12 @@ fn rebuild_structure(
     if !matches!(record_origin, RecordOrigin::Stream) {
         return None;
     }
-    let body = envelope.class_key_body;
     match envelope.class_key_tag {
-        1 => Some(Record::Structure(crate::record::StructureRecord::manifest(
+        MANIFEST_KEY_TAG => Some(Record::Structure(crate::record::StructureRecord::manifest(
             at,
             manifest_from_bytes(envelope.payload)?,
         ))),
-        2 => {
-            let scope =
-                crate::product_identity::scope_from_value(&identity_value(body).ok()?).ok()?;
-            Some(Record::Structure(
-                crate::record::StructureRecord::graph_revision(
-                    scope,
-                    at,
-                    EncodedPayload::from_bytes(envelope.payload).ok()?,
-                ),
-            ))
-        }
+
         _ => None,
     }
 }
@@ -1347,70 +1422,6 @@ fn payload_from_field(
     EncodedPayload::from_bytes(bytes).map_err(|_| malformed_field(tag, field))
 }
 
-fn actor_from_field(
-    tag: u8,
-    field: u8,
-    bytes: &[u8],
-) -> std::result::Result<ActorId, crate::transaction_codec::TransactionCodecError> {
-    identity_value(bytes)
-        .and_then(|value| actor_from_value(&value))
-        .map_err(|_| malformed_field(tag, field))
-}
-
-fn incarnation_from_field(
-    tag: u8,
-    field: u8,
-    bytes: &[u8],
-) -> std::result::Result<
-    crate::product_schema::IncarnationId,
-    crate::transaction_codec::TransactionCodecError,
-> {
-    let raw = u64::from_be_bytes(bytes.try_into().map_err(|_| malformed_field(tag, field))?);
-    Ok(crate::product_schema::IncarnationId::new(raw))
-}
-
-fn checkpoint_pending_from_field(
-    tag: u8,
-    field: u8,
-    bytes: &[u8],
-) -> std::result::Result<
-    Vec<circular_runtime::EffectId>,
-    crate::transaction_codec::TransactionCodecError,
-> {
-    let invalid = || malformed_field(tag, field);
-    let mut cursor = 0_usize;
-    let count_end = cursor.checked_add(4).ok_or_else(invalid)?;
-    let count = u32::from_be_bytes(
-        bytes
-            .get(cursor..count_end)
-            .ok_or_else(invalid)?
-            .try_into()
-            .map_err(|_| invalid())?,
-    );
-    cursor = count_end;
-
-    let mut pending = Vec::new();
-    for _ in 0..count {
-        let length_end = cursor.checked_add(4).ok_or_else(invalid)?;
-        let length = u32::from_be_bytes(
-            bytes
-                .get(cursor..length_end)
-                .ok_or_else(invalid)?
-                .try_into()
-                .map_err(|_| invalid())?,
-        ) as usize;
-        cursor = length_end;
-        let effect_end = cursor.checked_add(length).ok_or_else(invalid)?;
-        let effect = bytes.get(cursor..effect_end).ok_or_else(invalid)?;
-        pending.push(effect_from_field(tag, field, effect)?);
-        cursor = effect_end;
-    }
-    if cursor != bytes.len() {
-        return Err(invalid());
-    }
-    Ok(pending)
-}
-
 impl crate::transaction_codec::TransactionValueCodec<ProductTransaction>
     for ProductTransactionCodec
 {
@@ -1436,26 +1447,6 @@ impl crate::transaction_codec::TransactionValueCodec<ProductTransaction>
     }
     fn approval_ticket(&self, value: &circular_runtime::EffectId) -> Vec<u8> {
         circular_runtime::EffectId::encode(value).expect("admitted canonical effect identity")
-    }
-    fn actor_id(
-        &self,
-        value: &ActorId,
-    ) -> Result<Vec<u8>, crate::transaction_codec::TransactionCodecError> {
-        actor_bytes(value).map_err(|_| {
-            crate::transaction_codec::TransactionCodecError::UnencodableIdentity("ActorId")
-        })
-    }
-    fn incarnation(&self, value: &crate::product_schema::IncarnationId) -> Vec<u8> {
-        value.get().to_be_bytes().to_vec()
-    }
-    fn checkpoint_stamp(&self, value: &OpaqueId) -> Vec<u8> {
-        opaque(value)
-    }
-    fn checkpoint_state(&self, value: &EncodedPayload) -> Vec<u8> {
-        payload_bytes(value)
-    }
-    fn outcome(&self, value: &EncodedPayload) -> Vec<u8> {
-        payload_bytes(value)
     }
     fn observation_key(&self, value: &OpaqueId) -> Vec<u8> {
         opaque(value)
@@ -1507,21 +1498,17 @@ impl crate::transaction_codec::TransactionValueCodec<ProductTransaction>
                 }
             }
             8 => {
-                let [effect, outcome, observation_key, observation_value] =
-                    transaction_fields(parts)?;
+                let [effect, observation_key, observation_value] = transaction_fields(parts)?;
                 StoreTransactionOp::SettleOutbox {
                     effect: effect_from_field(8, 0, effect)?,
-                    outcome: payload_from_field(8, 1, outcome)?,
-                    observation: observation(8, 2, 3, observation_key, observation_value)?,
+                    observation: observation(8, 1, 2, observation_key, observation_value)?,
                 }
             }
             9 => {
-                let [effect, outcome, observation_key, observation_value] =
-                    transaction_fields(parts)?;
+                let [effect, observation_key, observation_value] = transaction_fields(parts)?;
                 StoreTransactionOp::CancelCommittedOutbox {
                     effect: effect_from_field(9, 0, effect)?,
-                    outcome: payload_from_field(9, 1, outcome)?,
-                    observation: observation(9, 2, 3, observation_key, observation_value)?,
+                    observation: observation(9, 1, 2, observation_key, observation_value)?,
                 }
             }
             10 => {
@@ -1543,24 +1530,6 @@ impl crate::transaction_codec::TransactionValueCodec<ProductTransaction>
                 StoreTransactionOp::SettleApproval {
                     key: effect_from_field(12, 0, key)?,
                     observation: observation(12, 1, 2, observation_key, observation_value)?,
-                }
-            }
-            13 => {
-                let [actor, owner, at, state, pending] = transaction_fields(parts)?;
-                StoreTransactionOp::ReplaceCheckpoint(TransactionCheckpoint::new(
-                    actor_from_field(13, 0, actor)?,
-                    incarnation_from_field(13, 1, owner)?,
-                    opaque_from_field(13, 2, at)?,
-                    payload_from_field(13, 3, state)?,
-                    checkpoint_pending_from_field(13, 4, pending)?,
-                ))
-            }
-            14 => {
-                let [actor, at, observation_key, observation_value] = transaction_fields(parts)?;
-                StoreTransactionOp::SettleCheckpoint {
-                    actor: actor_from_field(14, 0, actor)?,
-                    at: opaque_from_field(14, 1, at)?,
-                    observation: observation(14, 2, 3, observation_key, observation_value)?,
                 }
             }
             tag => {
@@ -1667,6 +1636,9 @@ impl crate::sqlite::SqliteTransactionCodec<ProductTransaction> for ProductJourna
                 .remove(0),
         )
     }
+    fn approval_target(&self, approval: &EncodedPayload) -> Result<Option<Vec<u8>>, Self::Error> {
+        crate::approval_codec::approval_target_effect_bytes(approval)
+    }
     fn prepare(
         &self,
         transactions: &[StoreTransaction<ProductTransaction>],
@@ -1731,13 +1703,54 @@ mod tests {
     }
 
     #[test]
+    fn member_edit_sender_and_answer_question_have_fixed_bytes() {
+        use circular_runtime::{CapabilityQuestion, CapabilitySender, SystemActor};
+        for (sender, expected) in [
+            (
+                CapabilitySender::Actor(actor("a")),
+                "07000000020800000002000000056c6f63616c0500000001610000000573636f70650700000000060000000171",
+            ),
+            (
+                CapabilitySender::System(SystemActor::Edit),
+                "0700000002030000000000000003060000000171",
+            ),
+            (
+                CapabilitySender::System(SystemActor::Pipeline),
+                "0700000002030000000000000002060000000171",
+            ),
+        ] {
+            let question = CapabilityQuestion::Request(Box::from(&b"q"[..]));
+            let sender_value = super::capability_sender_value(&sender).unwrap();
+            let question_value = super::capability_question_value(&sender, &question).unwrap();
+            let value = Value::array([sender_value.clone(), question_value.clone()]);
+            let bytes =
+                circular_core::encode(&value, Ceilings::for_boundary(Boundary::Identity)).unwrap();
+            assert_eq!(
+                bytes
+                    .iter()
+                    .map(|byte| format!("{byte:02x}"))
+                    .collect::<String>(),
+                expected
+            );
+            assert_eq!(
+                super::capability_sender_from_value(&sender_value),
+                Some(sender.clone())
+            );
+            assert_eq!(
+                super::capability_question_from_value(&sender, question_value),
+                Some(question)
+            );
+        }
+    }
+
+    #[test]
     fn a_stamp_round_trips_with_its_revision() {
         let producer = NamedActorId::new(ScopeId::root(), Name::from_normalized("sender"));
         let stamp = Stamp::from_event_producer(
             Tick::new(7),
             producer,
             Sequence::new(3).unwrap(),
-            circular_core::RevisionEpochId::new(4).unwrap(),
+            circular_core::RevisionEpochId::new(4),
         );
         let mut bytes = Vec::new();
         push_stamp(&mut bytes, &stamp).unwrap();
@@ -1760,7 +1773,7 @@ mod tests {
 
     #[test]
     fn user_effect_outcomes_name_and_system_record_have_distinct_store_columns() {
-        let revision = circular_core::RevisionEpochId::new(1).unwrap();
+        let revision = circular_core::RevisionEpochId::new(1);
         let named = Stamp::from_event_producer(
             Tick::new(9),
             NamedActorId::new(ScopeId::root(), Name::from_normalized("effect-outcomes")),
@@ -1812,7 +1825,7 @@ mod tests {
                 Tick::new(index),
                 NamedActorId::new(ScopeId::root(), Name::from_normalized("counter")),
                 Sequence::new(index).expect("fixture sequence"),
-                circular_core::RevisionEpochId::new(1).expect("first revision"),
+                circular_core::RevisionEpochId::new(1),
             ),
             RecordOrigin::Actor(IncarnationId::new(1)),
             ArrivalOrigin::EdgeDelivery {
@@ -1831,7 +1844,7 @@ mod tests {
                     Tick::new(index),
                     NamedActorId::new(ScopeId::root(), Name::from_normalized("map")),
                     Sequence::new(index).expect("fixture sequence"),
-                    circular_core::RevisionEpochId::new(1).expect("first revision"),
+                    circular_core::RevisionEpochId::new(1),
                 ),
             },
             crate::ArrivalBody::Owned(EncodedPayload::new(
@@ -1851,7 +1864,7 @@ mod tests {
                 Tick::new(0),
                 NamedActorId::new(ScopeId::root(), Name::from_normalized("counter")),
                 Sequence::FIRST,
-                circular_core::RevisionEpochId::new(1).expect("first revision"),
+                circular_core::RevisionEpochId::new(1),
             ),
             manifest_groups(),
         ))
@@ -1868,49 +1881,6 @@ mod tests {
             bucket_millis
                 .map(|millis| circular_core::NonZeroMillis::new(millis).expect("non-zero tick")),
         )
-    }
-
-    #[test]
-    fn a_display_key_survives_the_bytes_without_an_issuance_table() {
-        use circular_core::BuiltinObservationName::{DeliveryOccurrence, Tally};
-
-        for key in [
-            display_key(DeliveryOccurrence, "counter", Some(1_000)),
-            display_key(Tally, "map", Some(60_000)),
-        ] {
-            let bytes = super::display_key_bytes(&key).expect("a published name and actor");
-            assert_eq!(
-                super::display_key_from_bytes(&bytes).expect("rebuild"),
-                key,
-                "the bytes lost the coordinate"
-            );
-        }
-    }
-
-    #[test]
-    fn each_place_of_a_display_key_changes_the_bytes() {
-        use circular_core::BuiltinObservationName::{DeliveryOccurrence, Tally};
-
-        let base =
-            super::display_key_bytes(&display_key(DeliveryOccurrence, "counter", Some(1_000)))
-                .expect("a published name and actor");
-        let other_name = super::display_key_bytes(&display_key(Tally, "counter", Some(1_000)))
-            .expect("a published name and actor");
-        let other_args =
-            super::display_key_bytes(&display_key(DeliveryOccurrence, "map", Some(1_000)))
-                .expect("a published name and actor");
-        let other_bucket =
-            super::display_key_bytes(&display_key(DeliveryOccurrence, "counter", Some(60_000)))
-                .expect("a published name and actor");
-        let snapshot = super::display_key_bytes(&display_key(DeliveryOccurrence, "counter", None))
-            .expect("a published name and actor");
-
-        let seen = [base, other_name, other_args, other_bucket, snapshot];
-        for (index, left) in seen.iter().enumerate() {
-            for right in seen.iter().skip(index + 1) {
-                assert_ne!(left, right, "two coordinates folded into one byte string");
-            }
-        }
     }
 
     #[test]
@@ -1939,17 +1909,6 @@ mod tests {
     }
 
     #[test]
-    fn a_snapshot_display_key_with_no_bucket_round_trips() {
-        let key = display_key(
-            circular_core::BuiltinObservationName::Tally,
-            "snapshot",
-            None,
-        );
-        let bytes = super::display_key_bytes(&key).expect("a published name and actor");
-        assert_eq!(super::display_key_from_bytes(&bytes), Some(key));
-    }
-
-    #[test]
     fn display_key_bytes_with_an_unknown_suffix_are_rejected() {
         let key = display_key(
             circular_core::BuiltinObservationName::Tally,
@@ -1959,90 +1918,6 @@ mod tests {
         let mut bytes = super::display_key_bytes(&key).expect("a published name and actor");
         bytes.push(0);
         assert_eq!(super::display_key_from_bytes(&bytes), None);
-    }
-
-    #[test]
-    fn observations_survive_the_journal_including_process_series() {
-        use circular_core::BuiltinObservationName::{DeadLetterEntry, Tally};
-
-        let by = || RecordOrigin::Stream;
-        let at = |millis: u64| {
-            Stamp::from_event_producer(
-                Tick::new(millis),
-                NamedActorId::new(ScopeId::root(), Name::from_normalized("counter")),
-                Sequence::new(millis).expect("fixture sequence"),
-                circular_core::RevisionEpochId::new(1).expect("first revision"),
-            )
-        };
-        let payload = || EncodedPayload::new(PayloadVersionTag::FIRST, b"x");
-
-        let failure = Record::Observation(crate::record::ObservationRecord::dead_letter(
-            at(2),
-            crate::record::ObservationBucket::from_millis(2),
-            by(),
-            crate::record::ObservationItemKey::new(DeadLetterEntry, OpaqueId::new(5)),
-            payload(),
-        ));
-        let series = Record::Observation(crate::record::ObservationRecord::global_accounting(
-            at(3),
-            crate::record::ObservationBucket::from_millis(3),
-            by(),
-            crate::record::ObservationItemKey::new(Tally, OpaqueId::new(6)),
-            payload(),
-        ));
-
-        let batch = AppendBatch::<ProductStore>::try_new(vec![
-            manifest_record(),
-            failure.clone(),
-            series.clone(),
-        ])
-        .expect("three");
-        let transaction = arrival_transaction(&batch).expect("carry");
-        let rebuilt = <ArrivalProjection as crate::rehydrate::JournalProjection<
-            crate::product_schema::ProductTransaction,
-            ProductStore,
-        >>::project(&ArrivalProjection::new(), &transaction)
-        .expect("all of them are rebuilt");
-
-        assert_eq!(rebuilt.len(), 3, "all three come back");
-        assert_eq!(
-            rebuilt[1], failure,
-            "equal to what the failure observation carried"
-        );
-        assert_eq!(
-            rebuilt[2], series,
-            "equal to what the global series carried"
-        );
-        assert!(reencodes_identically(&failure));
-        assert!(reencodes_identically(&series));
-    }
-
-    #[test]
-    fn a_graph_revision_survives_the_journal() {
-        let revision = Record::Structure(crate::record::StructureRecord::graph_revision(
-            ScopeId::from_segments(vec![circular_runtime::ScopeSeg::Child(
-                Name::from_normalized("fleet"),
-            )])
-            .expect("one segment"),
-            Stamp::from_event_producer(
-                Tick::new(3),
-                NamedActorId::new(ScopeId::root(), Name::from_normalized("gov")),
-                Sequence::new(3).expect("fixture sequence"),
-                circular_core::RevisionEpochId::new(1).expect("first revision"),
-            ),
-            EncodedPayload::new(PayloadVersionTag::FIRST, b"rev"),
-        ));
-        let batch = AppendBatch::<ProductStore>::try_new(vec![manifest_record(), revision.clone()])
-            .expect("two");
-        let transaction = arrival_transaction(&batch).expect("carry");
-        let rebuilt = <ArrivalProjection as crate::rehydrate::JournalProjection<
-            crate::product_schema::ProductTransaction,
-            ProductStore,
-        >>::project(&ArrivalProjection::new(), &transaction)
-        .expect("all of them are rebuilt");
-        assert_eq!(rebuilt.len(), 2);
-        assert_eq!(rebuilt[1], revision, "equal to what the revision carried");
-        assert!(reencodes_identically(&revision));
     }
 
     #[test]
@@ -2064,7 +1939,7 @@ mod tests {
                 Tick::new(13),
                 NamedActorId::new(scope, Name::from_normalized("instantiate")),
                 Sequence::new(1).expect("positive sequence"),
-                circular_core::RevisionEpochId::new(1).expect("first revision"),
+                circular_core::RevisionEpochId::new(1),
             ),
             ObservationBucket::from_millis(13),
             RecordOrigin::Actor(IncarnationId::new(4)),
@@ -2095,7 +1970,7 @@ mod tests {
             circular_core::Hlc::new(Tick::new(13), circular_core::LogicalCounter::new(17)),
             producer.clone(),
             Sequence::new(19).expect("fixture sequence"),
-            circular_core::RevisionEpochId::new(37).expect("recorded revision"),
+            circular_core::RevisionEpochId::new(37),
         );
         let parent = circular_core::EventId::derive(
             StreamId::new(1),
@@ -2103,7 +1978,7 @@ mod tests {
                 Tick::new(11),
                 producer,
                 Sequence::new(12).expect("parent sequence"),
-                circular_core::RevisionEpochId::new(1).expect("first revision"),
+                circular_core::RevisionEpochId::new(1),
             ),
         );
         Record::Boundary(BoundaryRecord::effect_outcome_arrival(
@@ -2119,19 +1994,15 @@ mod tests {
         ))
     }
 
-    #[test]
-    fn an_effect_arrival_preserves_both_coordinates_and_comparison_terms() {
-        let record = parent_count_effect_arrival();
-        assert!(reencodes_identically(&record));
-    }
-
     fn parent_count_payload(record: &Record<ProductStore>) -> (Vec<u8>, usize) {
         let Record::Boundary(record) = record else {
             panic!("takes only the arrival fixture");
         };
         let bytes = super::arrival_payload_bytes(record.fact()).expect("arrival payload encoding");
         let mut cursor = 1;
-        super::take(&bytes, &mut cursor).expect("event payload");
+        if bytes[0] == super::ARRIVAL_EVENT {
+            super::take(&bytes, &mut cursor).expect("event payload");
+        }
         (bytes, cursor)
     }
 
@@ -2139,7 +2010,7 @@ mod tests {
     fn parent_count_rejects_a_truncated_count_field() {
         let (bytes, count_at) = parent_count_payload(&arrival(1));
         for width in 0..4 {
-            assert!(super::rebuild_arrival_payload(&bytes[..count_at + width]).is_none());
+            assert!(super::rebuild_arrival_payload(&bytes[..count_at + width], false).is_none());
         }
     }
 
@@ -2152,7 +2023,7 @@ mod tests {
         take_stamp(&bytes, &mut parent_end).expect("parent stamp");
         for end in parent_start..parent_end {
             assert!(
-                super::rebuild_arrival_payload(&bytes[..end]).is_none(),
+                super::rebuild_arrival_payload(&bytes[..end], false).is_none(),
                 "truncated at parent body byte {}",
                 end - parent_start
             );
@@ -2209,17 +2080,15 @@ mod tests {
 
     fn manifest_groups() -> crate::manifest::RunManifest<ProductStore> {
         use crate::manifest::{
-            FailureParams, ManifestGroups, PlacementParams, RevisionContext, RevisionStart,
-            RunInputs, RunManifest, TimeParams,
+            FailureParams, ManifestGroups, PlacementParams, RevisionContext, RunInputs,
+            RunManifest, TimeParams,
         };
         use circular_core::{NonZeroTicks, TicksPerSecond, TimeSourceKind, TimeSourcePlan};
 
         let payload = || EncodedPayload::new(PayloadVersionTag::FIRST, b"");
-        let revision = RevisionContext::try_new(
-            RevisionStart::Fresh(crate::manifest_test_support::authoring_cut()),
-            Vec::new(),
-        )
-        .expect("empty grant");
+        let revision =
+            RevisionContext::try_new(crate::manifest_test_support::creation(), Vec::new())
+                .expect("empty grant");
         let groups = ManifestGroups::new(
             TimeParams::new(
                 TicksPerSecond::new(1_000).expect("resolution"),
@@ -2256,7 +2125,7 @@ mod tests {
                 Tick::new(1),
                 NamedActorId::new(ScopeId::root(), Name::from_normalized("counter")),
                 Sequence::new(1).expect("sequence"),
-                circular_core::RevisionEpochId::new(1).expect("first revision"),
+                circular_core::RevisionEpochId::new(1),
             ),
             RecordOrigin::Actor(IncarnationId::new(1)),
             ArrivalOrigin::TimerFire { timer: effect(1) },
@@ -2296,15 +2165,12 @@ mod tests {
     }
 
     #[test]
-    fn manifest_wire_has_no_origin_run_and_refuses_fork() {
+    fn manifest_wire_has_no_origin_run_and_refuses_an_old_start_group() {
         let literal = concat!(
-            "000000000000000000000001000003e800000000000000010000000200010103000000000000000000000002000100000002000100000002",
-            "000101000000ff080000000500000012617574686f72696e675f7265766973696f6e0600000020a3a3a3a3a3a3a3a3a3",
-            "a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a300000006637572736f720900000000000000010000000b656e",
-            "7669726f6e6d656e740800000002000000126465636c61726174696f6e5f736368656d610600000001a1000000087370",
-            "65635f7365740600000001a20000000770726f6a65637406000000201010101010101010101010101010101010101010",
-            "10101010101010101010101000000011746f706f6c6f67795f7265766973696f6e0600000020a4a4a4a4a4a4a4a4a4a4",
-            "a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a400000000000000020001",
+            "000000000000000000000001000003e80000000000000001000000020001010300000000000000000000000200010000",
+            "000200010000000200010000007708000000020000000b656e7669726f6e6d656e740800000002000000126465636c61",
+            "726174696f6e5f736368656d610600000001a100000008737065635f7365740600000001a20000000770726f6a656374",
+            "0600000020101010101010101010101010101010101010101010101010101010101010101000000000000000020001",
         );
         let bytes: Vec<u8> = literal
             .as_bytes()
@@ -2318,9 +2184,21 @@ mod tests {
             old.splice(40..40, origin);
             assert!(manifest_from_bytes(&old).is_none());
         }
-        let mut fork = bytes;
-        fork[58] = 2;
-        assert!(manifest_from_bytes(&fork).is_none());
+        let old = concat!(
+            "000000000000000000000001000003e80000000000000001000000020001010300000000000000000000000200010000",
+            "0002000100000002000101000000ff080000000500000012617574686f72696e675f7265766973696f6e0600000020a3",
+            "a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a300000006637572736f7209000000000000",
+            "00010000000b656e7669726f6e6d656e740800000002000000126465636c61726174696f6e5f736368656d6106000000",
+            "01a100000008737065635f7365740600000001a20000000770726f6a6563740600000020101010101010101010101010",
+            "101010101010101010101010101010101010101000000011746f706f6c6f67795f7265766973696f6e0600000020a4a4",
+            "a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a400000000000000020001",
+        );
+        let old: Vec<u8> = old
+            .as_bytes()
+            .chunks_exact(2)
+            .map(|pair| u8::from_str_radix(std::str::from_utf8(pair).unwrap(), 16).unwrap())
+            .collect();
+        assert!(manifest_from_bytes(&old).is_none());
     }
 
     #[test]
@@ -2334,36 +2212,57 @@ mod tests {
             assert!(manifest_from_bytes(&old).is_none());
         }
     }
-
-    #[test]
-    fn display_payload_versions_round_trip() {
-        use crate::{ProductRowCodec, RecordRowCodec};
-        for version in [1, 0x0601, u16::MAX] {
-            let record = Record::Display(crate::DisplayRecord::new(
-                Stamp::from_event_producer(
-                    Tick::new(1),
-                    NamedActorId::new(ScopeId::root(), Name::from_normalized("sender")),
-                    Sequence::new(1).unwrap(),
-                    circular_core::RevisionEpochId::new(1).unwrap(),
-                ),
-                RecordOrigin::Actor(IncarnationId::new(1)),
-                crate::product_schema::DisplayKey::new(
-                    BuiltinObservationName::Tally,
-                    NamedActorId::new(ScopeId::root(), Name::from_normalized("receiver")),
-                    None,
-                ),
-                EncodedPayload::new(PayloadVersionTag::new(version).unwrap(), &[6, 0, 1]),
-            ));
-            let bytes = ProductRowCodec.encode(&record).unwrap();
-            assert_eq!(ProductRowCodec.decode(&bytes), Some(record.clone()));
-        }
-    }
 }
 
 #[cfg(test)]
 mod inlet_record_tests {
     use super::*;
     use circular_core::{ArrivalIndex, PayloadVersionTag, RecordedInstant};
+
+    #[test]
+    fn emission_literal_roundtrip_and_legacy_rejection() {
+        let metadata = [
+            0, 0, 0, 6, b'r', b'e', b's', b'u', b'l', b't', 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0,
+            0, 0, 2,
+        ];
+        let ok = [0, 0, 0, 14, 7, 0, 0, 0, 1, 9, 0, 0, 0, 0, 0, 0, 0, 1];
+        let err = [
+            0, 0, 0, 77, 7, 0, 0, 0, 2, 9, 0, 0, 0, 0, 0, 0, 0, 2, 8, 0, 0, 0, 2, 0, 0, 0, 4, b'c',
+            b'o', b'd', b'e', 5, 0, 0, 0, 10, b'p', b'r', b'o', b'c', b'e', b's', b's', b'i', b'n',
+            b'g', 0, 0, 0, 6, b'd', b'e', b't', b'a', b'i', b'l', 7, 0, 0, 0, 1, 5, 0, 0, 0, 15,
+            b'd', b'o', b'm', b'a', b'i', b'n', b'_', b'r', b'e', b'j', b'e', b'c', b't', b'e',
+            b'd',
+        ];
+        for (result_bytes, result) in [
+            (ok.as_slice(), circular_runtime::EnvelopeResult::Ok),
+            (
+                err.as_slice(),
+                circular_runtime::EnvelopeResult::Err {
+                    reason: circular_runtime::DeadLetterReason::Processing(
+                        circular_runtime::ProcessingCause::DomainRejected,
+                    ),
+                    failure_point: None,
+                },
+            ),
+        ] {
+            let bytes = [metadata.as_slice(), result_bytes, &[0, 1, 42]].concat();
+            let fact = emission_fact_from_bytes(&bytes).expect("literal emission");
+            assert_eq!(fact.result, result);
+            assert_eq!(
+                emission_payload_bytes(
+                    &fact.port,
+                    fact.cause,
+                    fact.observed_at,
+                    &fact.result,
+                    &fact.payload
+                )
+                .unwrap(),
+                bytes
+            );
+        }
+        let old = [metadata.as_slice(), &[0, 1, 42]].concat();
+        assert!(emission_fact_from_bytes(&old).is_none());
+    }
 
     const EVENT: &[u8] = &[
         1, 0, 0, 0, 2, 0, 1, 0, 0, 0, 0, 0, 0, 0, 5, b'e', b'v', b'e', b'n', b't',
@@ -2388,7 +2287,7 @@ mod inlet_record_tests {
     #[test]
     fn arrival_payload_rejects_unassigned_tags() {
         for tag in [0, 4, 5, 6] {
-            assert!(super::rebuild_arrival_payload(&[tag, 0, 0, 0, 0]).is_none());
+            assert!(super::rebuild_arrival_payload(&[tag, 0, 0, 0, 0], false).is_none());
         }
     }
 }

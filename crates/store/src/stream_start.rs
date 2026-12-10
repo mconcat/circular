@@ -45,7 +45,7 @@ pub fn stream_start_record(
         at.producer(),
         circular_runtime::ActorId::System(circular_runtime::SystemActor::Pipeline)
     ) {
-        return Err("stream start is a System(Pipeline) record".into());
+        return Err("stream start records must have System(Pipeline) as their producer".into());
     }
     let identity = crate::OpaqueId::new(at.sequence().get());
     Ok(crate::Record::Observation(

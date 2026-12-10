@@ -1,5 +1,6 @@
 #[macro_export]
 macro_rules! impl_conversions {
+    // Capture pairs separated by commas, where each pair is separated by =>
     ($($target_type:ty => $value_variant:path),* $(,)?) => {
         $(
             impl FromValue for $target_type {

@@ -4,7 +4,7 @@ pub mod actor;
 pub mod byte_reader;
 mod closed_table;
 pub mod codec;
- pub mod compatibility;
+pub mod compatibility;
 pub mod event;
 pub mod fields;
 pub mod identity;
@@ -12,7 +12,7 @@ pub mod observation;
 pub mod ordering;
 pub mod spelling;
 pub mod time;
- pub mod value;
+pub mod value;
 
 pub use actor::{ActorType, AuthoredPortId, PortId, PortIdError};
 pub use byte_reader::{BigEndian, ByteReadError, ByteReader, Endian, LittleEndian};

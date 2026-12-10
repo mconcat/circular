@@ -15,13 +15,13 @@ export interface ConstructorBinding<Name extends ActorTypeName = ActorTypeName> 
   readonly constructorExport: ConstructorExportName;
 }
 
-/** Reports one successfully resolved constructor provenance binding. */
+/** A successfully resolved binding between an actor type and its exported constructor. */
 export interface ResolvedConstructorBinding<Name extends ActorTypeName = ActorTypeName> {
   readonly status: "resolved";
   readonly binding: ConstructorBinding<Name>;
 }
 
-/** Reports a binding failure without guessing by constructor text. */
+/** Reports a binding failure without inferring a match from the constructor name alone. */
 export interface RejectedConstructorBinding {
   readonly status: "rejected";
   readonly diagnostics: readonly ProviderBindingDiagnostic[];
@@ -54,7 +54,7 @@ export interface ProviderBindingRegistryInput {
   readonly bindings: readonly ConstructorBinding[];
 }
 
-/** Creates immutable catalog-type to SDK-constructor lookup. */
+/** Creates an immutable lookup from catalog types to SDK constructors. */
 export declare function createProviderBindingRegistry(
   input: ProviderBindingRegistryInput,
 ): ProviderBindingRegistry;

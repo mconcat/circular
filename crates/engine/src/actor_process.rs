@@ -1,44 +1,51 @@
 //! Executable authority is read from the declaration of the causal revision.
 //! The daemon allowlist can restrict this set; it cannot add actor authority.
-use circular_actors::ActorType;
+use crate::actor_capability::{RangeError, literal_range};
+use circular_actors::{ActorType, ConfigPath};
 #[cfg(test)]
 use circular_plan::ActorDecl;
-use circular_runtime::{FoldedConfig, ProcessTargets, ProgramName};
+use circular_protocol::declaration_payload::{ConfigReference, PlanActorKey};
+use circular_runtime::{ProcessTargets, ProgramName};
 
 #[cfg(test)]
 pub(crate) fn declared_targets(declaration: &ActorDecl) -> ProcessTargets {
-    if *declaration.domain().actor_type() != ActorType::ToolExecutor {
-        return ProcessTargets::default();
-    }
-    let Ok(config) = crate::fold_config(ActorType::ToolExecutor, declaration.domain().config())
-    else {
+    let actor_type = *declaration.domain().actor_type();
+    let Ok(config) = crate::fold_config(actor_type, declaration.domain().config()) else {
         return ProcessTargets::default();
     };
-    declared_targets_folded(&config)
+    declared_targets_folded(config.actor_type(), config.value(), &[])
+        .expect("folded literal programs")
 }
 
-pub(crate) fn declared_targets_folded(config: &FoldedConfig) -> ProcessTargets {
-    if config.actor_type() != ActorType::ToolExecutor {
-        return ProcessTargets::default();
+pub(crate) fn declared_targets_folded(
+    actor_type: ActorType,
+    config: &circular_core::Value,
+    references: &[ConfigReference<PlanActorKey>],
+) -> Result<ProcessTargets, RangeError> {
+    if actor_type != ActorType::ToolExecutor {
+        return Ok(ProcessTargets::default());
     }
-    let Some(tools) = config
-        .value()
+    literal_range(&ConfigPath::root().join_key("tools"), references)?;
+    let tools = config
         .as_object()
         .and_then(|root| root.get("tools"))
-        .and_then(|value| value.as_object())
-    else {
-        return ProcessTargets::default();
-    };
-    ProcessTargets::exact(tools.iter().filter_map(|(_, value)| {
-        let template = value.as_object()?;
-        if template.get("effect")?.as_str()? != "spawn" {
-            return None;
-        }
-        let program = template.get("program")?.as_str()?;
-        std::path::Path::new(program)
-            .is_absolute()
-            .then(|| ProgramName::from_normalized(program))
-    }))
+        .and_then(|value| value.as_object());
+    fn spawn(value: &circular_core::Value) -> Option<&circular_core::ObjectValue> {
+        value
+            .as_object()
+            .filter(|tool| tool.get("effect").and_then(|v| v.as_str()) == Some("spawn"))
+    }
+    Ok(ProcessTargets::exact(
+        tools
+            .into_iter()
+            .flat_map(|tools| tools.iter())
+            .filter_map(|(_, value)| {
+                let program = spawn(value)?.get("program")?.as_str()?;
+                std::path::Path::new(program)
+                    .is_absolute()
+                    .then(|| ProgramName::from_normalized(program))
+            }),
+    ))
 }
 
 #[cfg(test)]

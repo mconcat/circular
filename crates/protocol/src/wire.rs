@@ -54,9 +54,9 @@ pub const RESERVED_CAPABILITY_VERB_TAG_COUNT: u8 = 32;
 pub const RESERVED_CAPABILITY_VERB_TAG_END: u8 =
     RESERVED_CAPABILITY_VERB_TAG_FIRST + RESERVED_CAPABILITY_VERB_TAG_COUNT;
 
-pub const VERB_TAG_APPEND_FRONTIER: u8 = 87;
+pub const VERB_TAG_APPEND_FRONTIER: u8 = 96;
 
-pub const RETIRED_VERB_TAGS: [u8; 9] = [20, 35, 36, 37, 38, 39, 40, 81, 82];
+pub const RETIRED_VERB_TAGS: [u8; 13] = [4, 5, 6, 7, 20, 35, 36, 37, 38, 39, 40, 81, 82];
 
 pub const RETIRED_PARTITION_TAGS: [u8; 1] = [7];
 
@@ -72,7 +72,7 @@ const PARTITION_TAGS: [(Partition, u8); 9] = [
     (Partition::Lifecycle, 11),
 ];
 
-const VERB_TAGS: [(u8, StableVerb); 45] = [
+const VERB_TAGS: [(u8, StableVerb); crate::STABLE_VERB_COUNT] = [
     (1, StableVerb::SessionMechanics(SessionMechanicsVerb::Hello)),
     (
         2,
@@ -82,10 +82,6 @@ const VERB_TAGS: [(u8, StableVerb); 45] = [
         3,
         StableVerb::SessionMechanics(SessionMechanicsVerb::Goodbye),
     ),
-    (4, StableVerb::Declaration(DeclarationVerb::BeginEpoch)),
-    (5, StableVerb::Declaration(DeclarationVerb::ValidateEpoch)),
-    (6, StableVerb::Declaration(DeclarationVerb::CommitEpoch)),
-    (7, StableVerb::Declaration(DeclarationVerb::AbortEpoch)),
     (8, StableVerb::Declaration(DeclarationVerb::UpsertActor)),
     (9, StableVerb::Declaration(DeclarationVerb::RetireActor)),
     (10, StableVerb::Declaration(DeclarationVerb::UpsertEdge)),
@@ -165,6 +161,36 @@ const VERB_TAGS: [(u8, StableVerb); 45] = [
     (
         86,
         StableVerb::LedgerTransition(LedgerTransitionVerb::SetAgentHarness),
+    ),
+    (87, StableVerb::Declaration(DeclarationVerb::Edit)),
+    (
+        88,
+        StableVerb::LedgerTransition(LedgerTransitionVerb::CreatePipeline),
+    ),
+    (
+        89,
+        StableVerb::LedgerTransition(LedgerTransitionVerb::RenamePipeline),
+    ),
+    (
+        90,
+        StableVerb::LedgerTransition(LedgerTransitionVerb::RetirePipeline),
+    ),
+    (
+        91,
+        StableVerb::LedgerTransition(LedgerTransitionVerb::SetAgentTerminal),
+    ),
+    (92, StableVerb::EventInjection(EventInjectionVerb::TypeKeys)),
+    (
+        93,
+        StableVerb::EventInjection(EventInjectionVerb::TypeKeysAck),
+    ),
+    (
+        94,
+        StableVerb::EventInjection(EventInjectionVerb::ResizeTerminal),
+    ),
+    (
+        95,
+        StableVerb::EventInjection(EventInjectionVerb::ResizeTerminalAck),
     ),
 ];
 
@@ -497,7 +523,7 @@ impl fmt::Display for FrameRejection {
             ),
             Self::PayloadTooLong { available } => write!(
                 formatter,
-                "payload of {available} bytes exceeds the length field's value space"
+                "payload length {available} does not fit in the length field"
             ),
         }
     }
@@ -560,7 +586,7 @@ mod tests {
             .collect::<BTreeSet<_>>();
         assert_eq!(tags.len(), STABLE_VERB_COUNT, "no two verbs share a number");
         assert_eq!(tags.first(), Some(&1), "0 is no verb's tag");
-        assert_eq!(tags.last(), Some(&86));
+        assert_eq!(tags.last(), Some(&95));
 
         let verbs = VERB_TAGS
             .iter()
@@ -571,7 +597,7 @@ mod tests {
 
     #[test]
     fn retired_declaration_tags_are_unknown() {
-        for tag in [81, 82] {
+        for tag in [4, 5, 6, 7, 81, 82] {
             let header = [0, 1, 2, tag, 0, 0, 0, 7, 0, 0, 0, 1];
             assert_eq!(
                 decode_header(&header),
@@ -640,6 +666,14 @@ mod tests {
             assert_eq!(header.payload_length(), 0xff);
             assert_eq!(header.protocol_version(), INITIAL_PROTOCOL_VERSION);
         }
+    }
+
+    #[test]
+    fn the_encoder_has_no_freedom_left() {
+        let first = encode_header(1, StableVerb::Query(QueryVerb::Query), 9, 3);
+        let second = encode_header(1, StableVerb::Query(QueryVerb::Query), 9, 3);
+        assert_eq!(first, second);
+        assert_eq!(first, [0, 1, 3, 22, 0, 0, 0, 9, 0, 0, 0, 3]);
     }
 
     #[test]
@@ -712,6 +746,29 @@ mod tests {
     }
 
     #[test]
+    fn a_frame_round_trips_with_its_payload_left_opaque() {
+        for payload in [&b""[..], &b"x"[..], &vec![7_u8; 300][..]] {
+            let frame = encode_envelope_frame(
+                INITIAL_PROTOCOL_VERSION,
+                StableVerb::Query(QueryVerb::Query),
+                77,
+                payload,
+            )
+            .expect("within the length field");
+            assert_eq!(frame.len(), ENVELOPE_HEADER_BYTES + payload.len());
+
+            let decoded = decode_envelope_frame(&frame).expect("the encoder's output must decode");
+            assert_eq!(decoded.payload(), payload);
+            assert_eq!(decoded.header().correlation(), 77);
+            assert_eq!(
+                decoded.header().payload_length() as usize,
+                payload.len(),
+                "the payload length in the header must match the actual payload length"
+            );
+        }
+    }
+
+    #[test]
     fn a_declared_length_longer_than_the_frame_is_refused() {
         let mut frame = encode_envelope_frame(
             INITIAL_PROTOCOL_VERSION,
@@ -749,6 +806,25 @@ mod tests {
                 available: 4,
             })
         );
+    }
+
+    #[test]
+    fn no_truncation_of_a_frame_yields_a_complete_envelope() {
+        let frame = encode_envelope_frame(
+            INITIAL_PROTOCOL_VERSION,
+            StableVerb::Declaration(DeclarationVerb::RetireActor),
+            5,
+            b"payload-bytes",
+        )
+        .expect("within the length field");
+
+        for cut in 0..frame.len() {
+            assert!(
+                decode_envelope_frame(&frame[..cut]).is_err(),
+                "a frame truncated to {cut} bytes must not decode as a complete envelope"
+            );
+        }
+        assert!(decode_envelope_frame(&frame).is_ok());
     }
 
     #[test]

@@ -11,7 +11,7 @@ pub trait ManifestSchema: Clone + Debug + Eq + std::hash::Hash {
     type Failure: Clone + Debug + Eq;
     type Versions: Clone + Debug + Eq;
     type RevisionId: Clone + Debug + Eq;
-    type AuthoringCut: Clone + Debug + Eq;
+    type Creation: Clone + Debug + Eq;
     type ScopeId: Clone + Debug + Eq + std::hash::Hash;
     type GrantSet: Clone + Debug + Eq;
     type InputValue: Clone + Debug + Eq;
@@ -103,34 +103,27 @@ impl<T> FailureParams<T> {
     }
 }
 
-/// The five recorded components of a project authoring cut.
+/// The creation fact of this state directory's stream: the project it was created as and the
+/// initial authoring environment it was created with.
 ///
-/// Each component comes from its owner. No default, path-derived project, or
-/// revision recomputation is supplied by the store.
+/// Each component comes from its owner. No default or path-derived project is supplied by the
+/// store. The manifest is the System column's first record, so this is the one place the fact is
+/// recorded.
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub struct AuthoringCut<P, C, E, A, T> {
+pub struct Creation<P, E> {
     pub project: P,
-    pub cursor: C,
     pub environment: E,
-    pub authoring_revision: A,
-    pub topology_revision: T,
-}
-
-/// The initial authoring cut of this state directory’s stream.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub enum RevisionStart<S: ManifestSchema> {
-    Fresh(S::AuthoringCut),
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct RevisionContext<S: ManifestSchema> {
-    start: RevisionStart<S>,
+    creation: S::Creation,
     grants: Box<[(S::ScopeId, S::GrantSet)]>,
 }
 
 impl<S: ManifestSchema> RevisionContext<S> {
     pub fn try_new(
-        start: RevisionStart<S>,
+        creation: S::Creation,
         grants: Vec<(S::ScopeId, S::GrantSet)>,
     ) -> Result<Self, RevisionContextError> {
         for (index, (scope, _)) in grants.iter().enumerate() {
@@ -139,14 +132,14 @@ impl<S: ManifestSchema> RevisionContext<S> {
             }
         }
         Ok(Self {
-            start,
+            creation,
             grants: grants.into_boxed_slice(),
         })
     }
 
     #[must_use]
-    pub const fn start(&self) -> &RevisionStart<S> {
-        &self.start
+    pub const fn creation(&self) -> &S::Creation {
+        &self.creation
     }
 
     #[must_use]
@@ -157,7 +150,7 @@ impl<S: ManifestSchema> RevisionContext<S> {
 
 #[cfg(test)]
 mod revision_context_tests {
-    use super::{ManifestSchema, RevisionContext, RevisionContextError, RevisionStart};
+    use super::{ManifestSchema, RevisionContext, RevisionContextError};
 
     #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
     struct Id(u64);
@@ -186,7 +179,7 @@ mod revision_context_tests {
             Failure,
             Versions,
             RevisionId,
-            AuthoringCut,
+            Creation,
             ScopeId,
             GrantSet,
             InputValue,
@@ -197,10 +190,8 @@ mod revision_context_tests {
 
     #[test]
     fn a_duplicate_scope_is_refused_wherever_it_sits() {
-        let far_apart = RevisionContext::<TestSchema>::try_new(
-            RevisionStart::Fresh(1),
-            vec![(7, 70), (1, 10), (4, 40), (7, 71)],
-        );
+        let far_apart =
+            RevisionContext::<TestSchema>::try_new(1, vec![(7, 70), (1, 10), (4, 40), (7, 71)]);
         assert_eq!(far_apart, Err(RevisionContextError::DuplicateScope));
     }
 }

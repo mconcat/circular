@@ -117,7 +117,7 @@ where
             }
             Err(error) if *at_boundary && is_socket_timeout(&error) => {
                 if !idle() {
-                    return Err(SessionIoError::Io(error));
+                    return Err(SessionIoError::ReadDeadlineExpired);
                 }
             }
             Err(error) => return Err(SessionIoError::Io(error)),
@@ -132,14 +132,16 @@ pub enum SessionIoError {
     Frame(OwnerLocalFrameError),
     Io(io::Error),
     PeerClosed,
+    ReadDeadlineExpired,
 }
 
 impl fmt::Display for SessionIoError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Seam(error) => write!(formatter, "envelope/frame seam: {error}"),
+            Self::Seam(error) => write!(formatter, "envelope framing: {error}"),
             Self::Frame(error) => write!(formatter, "frame: {error:?}"),
             Self::Io(error) => write!(formatter, "I/O: {error}"),
+            Self::ReadDeadlineExpired => formatter.write_str("read_deadline_expired"),
             Self::PeerClosed => {
                 formatter.write_str("peer closed the stream before completing the envelope")
             }
@@ -260,7 +262,10 @@ mod tests {
             expiries: 1,
         };
         assert!(
-            matches!(read_envelope(&mut stream), Err(SessionIoError::Io(_))),
+            matches!(
+                read_envelope(&mut stream),
+                Err(SessionIoError::ReadDeadlineExpired)
+            ),
             "for the side that chose not to wait, the expiry must surface as an error"
         );
     }

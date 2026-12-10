@@ -1,5 +1,4 @@
-use circular_actors::{ProductActor, ProductPayload, ToolExecutorState};
-use circular_plan::ActorDecl;
+use circular_actors::{ProductActor, ProductPayload};
 use circular_runtime::{ActorTypes, Capability, EffectCtor};
 use std::collections::BTreeMap;
 
@@ -12,14 +11,11 @@ pub(crate) struct ApprovalDemand {
 struct Folded {
     root: Result<bool, String>,
     tools: Option<BTreeMap<String, Result<bool, String>>>,
+    /// Approval for each grant used by this declaration.
     capabilities: Vec<(Capability, Result<bool, String>)>,
 }
 
 impl ApprovalDemand {
-    pub(crate) fn fold(declaration: &ActorDecl) -> Self {
-        Self::from_config(crate::actor_capability::config(declaration).as_ref())
-    }
-
     pub(crate) fn from_config(config: Result<&circular_runtime::FoldedConfig, &String>) -> Self {
         Self {
             folded: config.map_err(Clone::clone).map(Self::fold_inner),
@@ -28,8 +24,15 @@ impl ApprovalDemand {
 
     fn fold_inner(folded: &circular_runtime::FoldedConfig) -> Folded {
         let root = folded.value().as_object();
+        let approval = |capability| {
+            (
+                capability,
+                circular_actors::capability_config::approval(folded.value(), capability)
+                    .map_err(|error| error.to_string()),
+            )
+        };
         Folded {
-            root: circular_actors::approval_config::required(
+            root: circular_actors::approval_config::agent_required(
                 root.and_then(|r| r.get(circular_actors::approval_config::APPROVAL_FIELD)),
             )
             .map_err(str::to_owned),
@@ -51,16 +54,16 @@ impl ApprovalDemand {
                         })
                         .collect()
                 }),
-            capabilities: circular_actors::capability_config::NAMES
-                .into_iter()
-                .map(|(capability, _, _)| {
-                    (
-                        capability,
-                        circular_actors::capability_config::approval(folded.value(), capability)
-                            .map_err(|error| error.to_string()),
-                    )
-                })
-                .collect(),
+            capabilities: if folded.actor_type() == circular_core::ActorType::File {
+                crate::actor_capability::required_rules(folded.actor_type(), folded.value())
+                    .map(|rule| approval(rule.capability()))
+                    .collect()
+            } else {
+                circular_actors::capability_config::NAMES
+                    .into_iter()
+                    .map(|(capability, _, _)| approval(capability))
+                    .collect()
+            },
         }
     }
 }
@@ -77,12 +80,24 @@ impl Folded {
 pub(crate) fn required<T>(
     demand: &ApprovalDemand,
     actor: &ProductActor<T>,
-    effect: EffectCtor,
+    effect: &circular_runtime::Effect,
 ) -> Result<bool, String>
 where
     T: ActorTypes<Payload = ProductPayload>,
     T::Grants: circular_runtime::InstanceAuthorityBearer,
 {
+    if matches!(
+        effect,
+        circular_runtime::Effect::HarnessOpen { .. } | circular_runtime::Effect::Edit { .. }
+    ) {
+        return Ok(false);
+    }
+    if let circular_runtime::Effect::HarnessSend { command, .. } = effect
+        && !command.permission_allow()
+    {
+        return Ok(false);
+    }
+    let effect = effect.constructor();
     if matches!(
         effect,
         EffectCtor::Schedule | EffectCtor::MutateInstance | EffectCtor::RequestApproval
@@ -91,13 +106,13 @@ where
     }
     let folded = demand.folded.as_ref().map_err(Clone::clone)?;
     let effect_required = if let ProductActor::ToolExecutor(actor) = actor {
-        let ToolExecutorState::Pending { call, .. } = actor.state() else {
-            return Err("tool effect has no selected call".into());
+        let Some(tool) = actor.issuing_tool() else {
+            return Err("no tool call was selected for this effect".into());
         };
         folded
             .tools
             .as_ref()
-            .and_then(|tools| tools.get(call.tool().as_str()))
+            .and_then(|tools| tools.get(tool.as_str()))
             .ok_or("selected tool is absent from the event revision")?
             .clone()?
     } else {

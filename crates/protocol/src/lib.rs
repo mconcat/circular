@@ -3,6 +3,8 @@
 pub mod actor_events;
 mod admission;
 pub mod agent_harness_payload;
+pub mod agent_terminal_payload;
+pub mod approval_effect;
 pub mod approval_payload;
 pub mod authored_value;
 pub mod authoring_snapshot;
@@ -13,7 +15,6 @@ pub mod declaration_payload;
 mod dispatch_handler;
 mod dispatcher;
 mod envelope;
-mod epoch_fsm;
 mod identity;
 pub mod injection_payload;
 mod kind;
@@ -43,7 +44,7 @@ pub use admission::{
     ServerSessionOf, SessionAdmission,
 };
 pub use authoring_snapshot::{CompactedDeclarationRejection, decode_compacted};
-pub use command_fsm::{InjectionLedger, InjectionLookup, InjectionTransitionError};
+pub use command_fsm::{InjectionLedger, InjectionLookup};
 pub use declaration_payload::{
     replace_authoring_environment_from_value, retire_actor_from_value,
     retire_annotation_from_value, retire_edge_from_value, retire_export_mount_from_value,
@@ -57,10 +58,6 @@ pub use dispatcher::{
     SemanticDispatcher, SubscriptionPort,
 };
 pub use envelope::{CorrelationId, Envelope, ProtocolEnvelope};
-pub use epoch_fsm::{
-    BeginEpochError, BeginEpochErrorCodecError, EpochBook, EpochContentError, EpochTransitionError,
-    OpenEpoch, decode_begin_epoch_rejection, encode_begin_epoch_rejection,
-};
 pub use identity::{
     AuthoringRevision, REVISION_DIGEST_BYTES, RevisionDigest, RevisionKind, RevisionWidthMismatch,
     SESSION_TOKEN_BITS, SESSION_TOKEN_BYTES, SessionToken, SessionTokenIssueError,
@@ -72,16 +69,15 @@ pub use kind::{
     QueryVerb, ReplayControlVerb, STABLE_VERB_COUNT, SessionMechanicsVerb, SubscriptionVerb,
 };
 pub use lifecycle_payload::{
-    LifecyclePayloadRejection, LifecycleRequest, LifecycleResult, WireLifecycleDomain,
-    decode_pause, decode_resume,
+    LifecyclePayloadRejection, LifecycleRequest, LifecycleResult, decode_pause, decode_resume,
 };
 pub use message::{
-    Anchor, CommandResult, CreditError, Cursor, DeclarationCommand, DeclarationDomain,
-    DeliveryDiscipline, FrameOrigin, Injection, LedgerDomain, LedgerTransition, Lifecycle,
-    LifecycleAccepted, LifecycleDomain, NoTerminationPayload, PageEnd, PageStep, PauseMode,
-    PositiveCredit, PositiveFrameCount, QueryPage, QueryRequest, QueryResult, Subscribe,
-    SubscriptionEndReason, SubscriptionEnded, SubscriptionFrame, SubscriptionTerminationDomain,
-    Target,
+    Anchor, CommandResult, CreditError, Cursor, DeclarationContentCommand,
+    DeclarationContentDomain, DeclarationDomain, DeliveryDiscipline, EditRequest, FrameOrigin,
+    Injection, LedgerDomain, LedgerTransition, Lifecycle, LifecycleAccepted, NoTerminationPayload,
+    PageEnd, PageStep, PauseMode, PositiveCredit, PositiveFrameCount, QueryPage, QueryRequest,
+    QueryResult, ResizeTerminal, Subscribe, SubscriptionEndReason, SubscriptionEnded,
+    SubscriptionFrame, SubscriptionTerminationDomain, Target, TypeKeys,
 };
 pub use payload::{
     EstablishedSessionOf, ExperimentalPayload, HelloOf, LifecycleAcceptedOf, QueryPageOf,
@@ -90,7 +86,8 @@ pub use payload::{
 pub use query_fsm::{QueryCursorError, QueryCursorFsm, QueryPhase};
 pub use session::{
     DuplicateFeature, EstablishedSession, EstablishedSessionValue, FeatureSet, Hello, HelloAck,
-    MissingReader, SessionRole, SessionRoles, SessionState, TransportTrust,
+    MissingReader, SessionRole, SessionRoles, SessionState, SessionTarget, TargetRequirement,
+    TransportTrust,
 };
 pub use session_fsm::{
     EstablishmentPolicy, EstablishmentRejection, IncompleteFeatureSet, KindRegistration,

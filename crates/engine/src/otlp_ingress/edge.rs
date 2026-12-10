@@ -121,6 +121,7 @@ impl Refusals {
 }
 
 pub struct OtlpEdge {
+    diagnostics: crate::diagnostics::Diagnostics,
     local_addr: SocketAddr,
     state: Arc<Mutex<OtlpStateStore>>,
     stop: Arc<AtomicBool>,
@@ -140,6 +141,7 @@ impl OtlpEdge {
         mut delivery: impl FnMut(OtlpSignal, &str, &[u8]) -> OtlpDelivery + Send + 'static,
         fallen: impl Fn(StartFailure) + Send + Sync + 'static,
     ) -> Result<Self, StartFailure> {
+        let diagnostics = state.diagnostics.clone();
         let at = |step, message: String| StartFailure::new(step, message);
         if !bind.ip().is_loopback() {
             return Err(at(
@@ -154,7 +156,7 @@ impl OtlpEdge {
                 let warning = state
                     .record_bind_failure()
                     .map_err(|message| at(source::CUSTODY_UNAVAILABLE, message))?;
-                publish_warning(warning);
+                publish_warning(warning, &diagnostics);
                 return Err(at(
                     source::BIND_REFUSED,
                     format!("cannot bind OTLP receiver at {bind}: {error}"),
@@ -177,6 +179,7 @@ impl OtlpEdge {
             state
                 .flush()
                 .map_err(|message| at(source::CUSTODY_UNAVAILABLE, message))?,
+            &diagnostics,
         );
 
         let state = Arc::new(Mutex::new(state));
@@ -194,6 +197,7 @@ impl OtlpEdge {
         let forward_wake = Arc::new(forward_wake);
         let receiver_queued = Arc::clone(&forward_wake);
         let health = Arc::new(EdgeHealth {
+            diagnostics: diagnostics.clone(),
             first: Mutex::new(None),
             fallen: Box::new(fallen),
         });
@@ -253,6 +257,7 @@ impl OtlpEdge {
         };
 
         Ok(Self {
+            diagnostics,
             local_addr,
             state,
             stop,
@@ -315,9 +320,13 @@ impl OtlpEdge {
         let forwarder = join_thread(self.forwarder.take(), "forwarder");
         if running {
             match self.state.lock().map(|mut state| state.flush()) {
-                Ok(Ok(warning)) => publish_warning(warning),
-                Ok(Err(error)) => eprintln!("circular-daemon: otlp: {error}"),
-                Err(_) => eprintln!("circular-daemon: otlp: OTLP edge state lock is poisoned"),
+                Ok(Ok(warning)) => publish_warning(warning, &self.diagnostics),
+                Ok(Err(error)) => self
+                    .diagnostics
+                    .send(format!("circular-daemon: otlp: {error}")),
+                Err(_) => self.diagnostics.send(format!(
+                    "circular-daemon: otlp: OTLP edge state lock is poisoned"
+                )),
             }
         }
         receiver.and(forwarder)
@@ -325,6 +334,7 @@ impl OtlpEdge {
 }
 
 struct EdgeHealth {
+    diagnostics: crate::diagnostics::Diagnostics,
     first: Mutex<Option<StartFailure>>,
     fallen: Box<dyn Fn(StartFailure) + Send + Sync>,
 }
@@ -345,9 +355,12 @@ fn audit_durable_queue(state: &OtlpStateStore) -> Result<(), String> {
                 item.id
             ));
         }
-        let scrubbed = PreLedgerScrubber
-            .scrub(body.clone())
-            .map_err(|_| format!("durable OTLP queue item {:?} is not scrub-safe", item.id))?;
+        let scrubbed = PreLedgerScrubber.scrub(body.clone()).map_err(|_| {
+            format!(
+                "durable OTLP queue item {:?} cannot be scrubbed safely",
+                item.id
+            )
+        })?;
         let (scrubbed, scrubbed_fields) = scrubbed.into_parts();
         if scrubbed_fields != 0 || scrubbed != body {
             return Err(format!(
@@ -497,7 +510,9 @@ fn receiver_loop(
                 }
             }
             Err(error) if accept_is_transient(&error) => {
-                eprintln!("circular-daemon: OTLP accept waits: {error}");
+                health
+                    .diagnostics
+                    .send(format!("circular-daemon: OTLP accept waits: {error}"));
                 wake.drain();
                 if stop.load(Ordering::SeqCst) || recorded_pause.load(Ordering::Acquire) {
                     continue;
@@ -698,7 +713,7 @@ fn serve_request(
                 stream,
                 413,
                 "Content Too Large",
-                "OTLP item cannot fit the forwarding cap",
+                "OTLP item exceeds the forwarding size limit",
                 false,
             );
             return Ok(Some(AfterResponse::Close));
@@ -731,12 +746,15 @@ fn serve_request(
         .lock()
         .map_err(|_| "OTLP edge state lock is poisoned".to_owned())?;
     if !state.can_enqueue(splits.len()) {
-        publish_warning(state.record_rejection(
-            Some(request.signal),
-            DropReason::QueueCapacity,
-            item_count,
-            false,
-        )?);
+        publish_warning(
+            state.record_rejection(
+                Some(request.signal),
+                DropReason::QueueCapacity,
+                item_count,
+                false,
+            )?,
+            &state.diagnostics.clone(),
+        );
         drop(state);
         refusals.push([OtlpRefusal::Request {
             signal: Some(request.signal),
@@ -765,6 +783,7 @@ fn serve_request(
                 .map_err(|_| "scrubbed OTLP size does not fit u64".to_owned())?,
             scrubbed_fields,
         )?,
+        &state.diagnostics.clone(),
     );
     drop(state);
     if custody {
@@ -825,7 +844,7 @@ fn forwarder_loop(
                     .map_err(|_| "OTLP edge state lock is poisoned".to_owned())
                     .and_then(|mut state| state.acknowledge_forward(id));
                 match result {
-                    Ok(warning) => publish_warning(warning),
+                    Ok(warning) => publish_warning(warning, &health.diagnostics),
                     Err(error) => {
                         set_unhealthy(health, source::FORWARDER_ACKNOWLEDGE_FAILED, error);
                         return;
@@ -1100,7 +1119,10 @@ fn record_rejection(
     let mut state = state
         .lock()
         .map_err(|_| "OTLP edge state lock is poisoned".to_owned())?;
-    publish_warning(state.record_rejection(signal, reason, dropped_items, terminal_drop)?);
+    publish_warning(
+        state.record_rejection(signal, reason, dropped_items, terminal_drop)?,
+        &state.diagnostics.clone(),
+    );
     Ok(())
 }
 
@@ -1140,7 +1162,7 @@ impl RequestRejection {
             reason: DropReason::Timeout,
             status: 408,
             status_text: "Request Timeout",
-            message: "request body did not arrive within the receiver deadline",
+            message: "the request body did not arrive before the receiver timed out",
             dropped_items: 1,
             terminal_drop: false,
         }
@@ -1197,7 +1219,7 @@ fn read_request(
                 return Ok(None);
             }
             return Err(RequestRejection::bad_request(
-                "request ended before headers",
+                "request ended before the headers were complete",
             ));
         }
         bytes.extend_from_slice(&buffer[..read]);
@@ -1329,7 +1351,7 @@ fn read_request(
         }
         if read == 0 {
             return Err(RequestRejection::bad_request(
-                "request ended before its declared body",
+                "request ended before all declared body bytes arrived",
             ));
         }
         bytes.extend_from_slice(&buffer[..read]);
@@ -1633,9 +1655,9 @@ fn encoded_len(value: &Value) -> Result<usize, String> {
         .map_err(|error| format!("cannot encode OTLP JSON: {error}"))
 }
 
-fn publish_warning(warning: Option<String>) {
+fn publish_warning(warning: Option<String>, diagnostics: &crate::diagnostics::Diagnostics) {
     if let Some(warning) = warning {
-        eprintln!("circular-daemon: otlp: {warning}");
+        diagnostics.send(format!("circular-daemon: otlp: {warning}"));
     }
 }
 

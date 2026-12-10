@@ -121,6 +121,41 @@ impl QueryPositions {
     pub(crate) fn since(&self, from: u64) -> impl Iterator<Item = usize> + '_ {
         self.coordinates_since(from).map(|(_, at)| at)
     }
+    pub(crate) fn last_before(&self, through: u64) -> Option<(u64, usize)> {
+        if let Some(tail) = self.tail.as_deref() {
+            let end = tail.partition_point(|(ordinal, _)| *ordinal < through);
+            if let Some(index) = end.checked_sub(1) {
+                return Some(tail[index]);
+            }
+        }
+        let mut node = self.full.as_deref()?;
+        let mut previous = None;
+        loop {
+            match node {
+                Segment::Branch { left, right, .. } => {
+                    node = if left.last() < through {
+                        previous = Some(left.as_ref());
+                        right
+                    } else {
+                        left
+                    };
+                }
+                Segment::Leaf(coordinates) => {
+                    let end = coordinates.partition_point(|(ordinal, _)| *ordinal < through);
+                    if let Some(index) = end.checked_sub(1) {
+                        return Some(coordinates[index]);
+                    }
+                    node = previous?;
+                    loop {
+                        match node {
+                            Segment::Branch { right, .. } => node = right,
+                            Segment::Leaf(coordinates) => return coordinates.last().copied(),
+                        }
+                    }
+                }
+            }
+        }
+    }
     pub(crate) fn coordinates_since(&self, from: u64) -> impl Iterator<Item = (u64, usize)> + '_ {
         let tail = self.tail.as_deref().unwrap_or(&[]);
         let start = tail.partition_point(|(ordinal, _)| *ordinal < from);

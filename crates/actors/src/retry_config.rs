@@ -11,7 +11,7 @@ pub fn schedule(value: &Value) -> Result<Box<[u64]>, &'static str> {
     NonZeroIntervalList
         .decode(value)
         .map(|waits| waits.iter().map(|wait| wait.non_zero().get()).collect())
-        .map_err(|_| "retry_delays must be an array of whole milliseconds, each at least 1")
+        .map_err(|_| "retry_delays must be an array of positive whole numbers in milliseconds")
 }
 
 pub fn declared(config: &Value) -> Result<Option<Box<[u64]>>, &'static str> {

@@ -9,10 +9,8 @@ export type ConstructorExportName = string & {
 };
 
 /**
- * Marks a generated registration aspect that v2 has not closed yet.
- *
- * This marker is intentionally not constructible by ordinary SDK consumers and must
- * never be widened to a free-form configuration object.
+ * Marks a part of a v2 registration that the generator does not fully describe. SDK callers cannot
+ * construct this marker. Do not widen its type to a free-form configuration object.
  */
 export interface UnresolvedGeneratedRegistration<
   Name extends string,
@@ -20,16 +18,16 @@ export interface UnresolvedGeneratedRegistration<
 > {
   /** Names the catalog entry whose generated registration remains incomplete. */
   readonly actorType: Name;
-  /** Names the incomplete generated section without inventing its eventual shape. */
+  /** Identifies which section of the generated registration is incomplete. */
   readonly aspect: Aspect;
-  /** Prevents unresolved registrations from being fabricated as ordinary values. */
+  /** Prevents callers from constructing an unresolved registration as an ordinary value. */
   readonly [unresolvedGeneratedBrand]: true;
 }
 
 export { ACTOR_TYPE_NAMES } from "./model.generated.js";
 export type { ActorTypeName } from "./model.generated.js";
 
-/** Names the four scalar shapes admitted by the Circular value model. */
+/** Names the four scalar types used by `ScalarShape` in this package. */
 export type BaseType = "bool" | "number" | "string" | "null";
 
 /** Describes one named field in an object shape without relying on map order. */
@@ -66,9 +64,9 @@ export interface ScalarShape {
   readonly base: BaseType;
 }
 
-/** Describes the greatest shape used when a narrower value shape is unavailable. */
+/** Accepts any shape when no narrower shape is available. */
 export interface AnyShape {
-  /** Discriminates the greatest shape constructor. */
+  /** Identifies the shape that accepts any value. */
   readonly kind: "any";
 }
 

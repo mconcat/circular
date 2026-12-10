@@ -1,6 +1,6 @@
 
 use cel::common::ast::{EntryExpr, Expr, IdedExpr, LiteralValue};
-use circular_core::{BaseShape, FieldMap, Shape};
+use circular_core::{BaseShape, FieldMap, Shape, ValueKind};
 use std::collections::BTreeMap;
 
 pub type ShapeEnv = BTreeMap<String, Shape<String>>;
@@ -107,15 +107,9 @@ fn call_shape(call: &cel::common::ast::CallExpr, env: &ShapeEnv) -> Shape<String
             _ => Shape::Any,
         },
 
-        ("size", 1 | 2) => Shape::Base(BaseShape::Int),
-        ("startsWith" | "endsWith" | "contains", 2) => Shape::Base(BaseShape::Bool),
-        ("int", 1) => Shape::Base(BaseShape::Int),
-        ("uint", 1) => Shape::Base(BaseShape::UInt),
-        ("double", 1) => Shape::Base(BaseShape::Float),
-        ("string", 1) => Shape::Base(BaseShape::String),
-        ("bytes", 1) => Shape::Base(BaseShape::Bytes),
-
-        _ => Shape::Any,
+        (name, arity) => crate::surface::profile_call_shape(name, arity)
+            .map(Shape::Base)
+            .unwrap_or(Shape::Any),
     }
 }
 
@@ -151,6 +145,9 @@ pub fn kind_split(term: &IdedExpr, env: &ShapeEnv) -> Option<KindSplit> {
         && let Shape::Base(left) = shape_of(&call.args[0], env)
         && let Shape::Base(right) = shape_of(&call.args[1], env)
         && left != right
+        && !(crate::comparison::is_comparison(operator)
+            && ValueKind::from(left).is_numeric()
+            && ValueKind::from(right).is_numeric())
     {
         return Some(KindSplit {
             operator,
@@ -222,6 +219,31 @@ mod tests {
 
         assert_eq!(merge(int.clone(), int.clone()), int);
         assert_eq!(merge(int, float), Shape::Any);
+    }
+
+    #[test]
+    fn literals_are_faithful_and_numbers_are_split() {
+        assert_eq!(shape("1", &ShapeEnv::new()), Shape::Base(BaseShape::Int));
+        assert_eq!(
+            shape("1.0", &ShapeEnv::new()),
+            Shape::Base(BaseShape::Float)
+        );
+        assert_eq!(
+            shape("'x'", &ShapeEnv::new()),
+            Shape::Base(BaseShape::String)
+        );
+        assert_eq!(
+            shape("b'x'", &ShapeEnv::new()),
+            Shape::Base(BaseShape::Bytes)
+        );
+        assert_eq!(
+            shape("true", &ShapeEnv::new()),
+            Shape::Base(BaseShape::Bool)
+        );
+        assert_eq!(
+            shape("null", &ShapeEnv::new()),
+            Shape::Base(BaseShape::Null)
+        );
     }
 
     #[test]

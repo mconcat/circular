@@ -1,8 +1,10 @@
 import { reasonText } from './reasons.mjs';
 import { escape, kicker, formatReading, formatTime } from './view-registry.mjs';
-import { outletReading, primaryOutletReading } from './arrivals.mjs';
+import { outletReading, primaryOutletReading, primaryOutlet, faceOutletReading } from './arrivals.mjs';
 import { rowText } from './value-text.mjs';
 import { valueMarkup } from './view-output.mjs';
+import { valueFaceReading } from './view-value.mjs';
+import valueFace from '../float/faces/value.mjs';
 
 const declaredLine = (config, key) => config?.[key] == null
   ? { code: 'UNDECLARED', text: reasonText('UNDECLARED'), title: reasonText('UNDECLARED') }
@@ -26,6 +28,16 @@ export function peerInput(node, ctx) {
   } };
 }
 
+export function peerFaceData(node, ctx) {
+  const port = primaryOutlet(node);
+  const reading = port === undefined ? primaryOutletReading(node) ?? { code: node.portsUnavailableReason ?? 'UNDECLARED' }
+    : faceOutletReading(node, port, ctx.graph.edges);
+  const row = reading.latest, status = node.viewConfig?.fields?.status;
+  const previous = row && reading.previous;
+  return valueFaceReading(node, { side: 'out', row, previous, none: reading.code, roles: ['status'],
+    heads: row && status !== undefined ? { status: rowText(node, row, 'emitted', { value: status }) } : {} });
+}
+
 const unread = { message: { code: 'READ_UNAVAILABLE' }, outputs: [] };
 const readingAttributes = reading => reading.code
   ? ` data-reason="${escape(reading.code)}" title="${escape(reasonText(reading.code))}"`
@@ -46,7 +58,7 @@ export function updatePeerView(card, node) {
 export default {
   kind: 'peer',
   render: n => {
-    const name = declaredLine(n.config, 'name'), realm = declaredLine(n.config, 'realm');
+    const name = declaredLine(n.config?.endpoint, 'name'), realm = declaredLine(n.config?.endpoint, 'realm');
     const peer = n.peer ?? unread;
     return kicker(n.viewConfig?.heading) +
       `<div class="peer-content response-content" style="overflow-wrap:anywhere;pointer-events:auto"><strong${readingAttributes(name)} style="color:var(--ink)">${escape(name.text)}</strong>` +
@@ -56,20 +68,21 @@ export default {
   },
   glance: {
     cells: n => {
-      const name = declaredLine(n.config, 'name'), message = (n.peer ?? unread).message;
+      const name = declaredLine(n.config?.endpoint, 'name'), message = (n.peer ?? unread).message;
       const time = message.ms == null ? '' : `Recorded ${formatTime(message.ms)?.detail ?? message.ms}`;
       return { name: name.code ? { reason: name.code } : { reading: name.text },
         message: message.code ? { reason: message.code }
-          : message.status && !message.status.code ? { words: message.status.value.text, title: time }
-            : { words: message.value.text, code: message.value.code, title: time } };
+          : message.status && !message.status.code ? { words: message.status.value.text, whole: message.status.value.whole, code: message.status.value.code, title: time }
+            : { words: message.value.text, whole: message.value.whole, code: message.value.code, title: time } };
     },
     reduced: ['name', 'message'],
     names: ['name'],
   },
-  defaultFor: ['peer'],
-  reads: ['name', 'realm'],
+  defaultFor: [{ actorType: 'agent', config: [{ path: ['endpoint'], present: true }] }],
+  reads: ['endpoint'],
   size: { height: 248, min: 174 },
   input: peerInput,
   update: updatePeerView,
-  tick: 'replace',
+  painter: false,
+  floating: { input: null, face: valueFace, data: peerFaceData },
 };

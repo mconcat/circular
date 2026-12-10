@@ -1,21 +1,41 @@
+import { acceptedActor } from './edit.mjs';
 import { sameValue as same } from '@circular/protocol';
 import { actorCreateAdmission } from '@circular/client';
-import { key, addressPath } from './scene.mjs';
+import { key, addressPath, actorBoundaryPort } from './scene.mjs';
 import { LENS, ACTOR_KINDS, absolute, keysOf } from './verbs.mjs';
 
 const target = (kind, value) => ({ kind, value, id: key([kind, value]) });
 const actorKeys = at => ACTOR_KINDS.map(kind => target(kind, kind === 'presentation' ? { actor: at } : at));
-const named = command => keysOf(command).map(([kind, at]) => target(kind, at));
+const named = command => keysOf(command).map(([kind, at, value]) => ({ ...target(kind, at),
+  ...(kind === 'mount' ? { actors: Object.values(value?.roles ?? {}).filter(Boolean).map(binding => binding.actor) } : {}),
+  ...(command.kind === 'SetPresentation' ? { axes: Object.keys(command.presentation) } : {}) }));
 export function touchedKeys(commands) {
   const keys = new Map();
-  for (const k of commands.flatMap(named)) if (!keys.has(k.id)) keys.set(k.id, k);
+  for (const k of commands.flatMap(named)) {
+    const previous = keys.get(k.id);
+    keys.set(k.id, previous ? { ...k,
+      ...(k.actors ? { actors: [...previous.actors, ...k.actors] } : {}),
+      axes: previous.axes && k.axes ? [...new Set([...previous.axes, ...k.axes])] : undefined } : k);
+  }
   return [...keys.values()];
 }
 
 export const valueAt = (graph, k) => LENS[k.kind].view(graph.declared, k.value);
-export function undoEntry(graph, commands) {
-  const keys = touchedKeys(commands);
-  return { before: new Map(keys.map(k => [k.id, valueAt(graph, k)])), touchedKeys: keys };
+export function undoEntry(graph, commands, delta = []) {
+  const named = touchedKeys(commands), ids = new Set(named.map(k => k.id));
+  const keys = [...named, ...touchedKeys(delta).filter(k => !ids.has(k.id))];
+  return { before: new Map(keys.map(k => {
+    const value = valueAt(graph, k);
+    if (k.kind !== 'actor' || !value) return [k.id, value];
+    const registration = graph.catalog?.find(row => row.actor_type === value.actorType);
+    const ports = graph.observed?.actors.get(key(k.value))?.ports;
+    const inner = actorBoundaryPort(ports, registration);
+    if (!inner || (!registration && graph.declared.scopes.has(key([...k.value.scope, { name: k.value.local }])))) return [k.id, value];
+    const parent = k.value.scope.at(-1);
+    const container = parent && graph.observed.actors.get(key({ scope: k.value.scope.slice(0, -1), local: parent.name }))?.ports;
+    return [k.id, { ...value, boundary: { actor: k.value, ...inner,
+      outer: container?.[inner.side === 'in' ? 'out_ports' : 'in_ports'] ?? [] } }];
+  })), touchedKeys: keys };
 }
 
 const under = (scope, prefix) => scope.length >= prefix.length && key(scope.slice(0, prefix.length)) === key(prefix);
@@ -24,32 +44,23 @@ const segment = s => s.name ?? `${s.of}[${String(s.key)}]`;
 const where = k => k.kind === 'edge'
   ? `${addressPath(k.value.from.actor)}.${k.value.from.port} → ${addressPath(k.value.to.actor)}.${k.value.to.port}`
   : k.kind === 'scope' ? '/' + k.value.map(segment).join('/') : addressPath(k.kind === 'presentation' ? k.value.actor ?? k.value.annotation : k.value);
-const verbsOf = (k, value, flags) => LENS[k.kind].verbs(k.value, value, flags);
+const verbsOf = (k, value) => LENS[k.kind].verbs(k.value, value).map(command => k.axes
+  ? { ...command, presentation: Object.fromEntries(k.axes.map(axis => [axis, value?.[axis] ?? (axis === 'collapsed' ? false : null)])) } : command);
 
-const authored = (k, value) => k.kind === 'scope' && value !== undefined ? { ...value, boundary: { inlets: [], outlets: [] } } : value;
 const endpoint = (actor, port) => key([actor, port]);
-const bindings = value => [...(value?.boundary?.inlets ?? []).map(b => ({ ...b, side: 'out' })),
-  ...(value?.boundary?.outlets ?? []).map(b => ({ ...b, side: 'in' }))];
+const boundaries = entry => entry.touchedKeys.filter(k => k.kind === 'actor')
+  .flatMap(k => entry.before.get(k.id)?.boundary ?? []);
 
-/**
- * The ports the daemon's create admission answers now for each boundary actor `entry`
- * would stand again — `key(actor)` → `{in, out}`, the port ids on each side. A boundary actor is one
- * a binding of a scope the entry sets back names, so the daemon's own boundary says which actors
- * are asked, and no actor type is read here. The admission derives a boundary actor's port from its
- * address and its current retire generation (actor_catalog.rs), which the Undo epoch folds on. An
- * actor whose answer is refused or lost has no entry, and `restore` reports what names its port.
- */
+/** Resolve the next declared generation for the boundary actors this entry restores. */
 export async function boundaryPorts(session, graph, entry) {
   const ports = new Map();
-  for (const scope of entry.touchedKeys.filter(k => k.kind === 'scope')) {
-    for (const { inner } of bindings(entry.before.get(scope.id))) {
-      const actor = target('actor', inner.actor), declared = entry.before.get(actor.id);
-      if (declared === undefined || valueAt(graph, actor) !== undefined || ports.has(key(inner.actor))) continue;
-      let answer;
-      try { answer = await actorCreateAdmission(session, declared.actorType, declared.config, inner.actor); } catch { continue; }
-      const row = answer.status === 'accepted' ? answer.value.items[0] : undefined;
-      if (row) ports.set(key(inner.actor), { in: row.in_ports.map(p => p.id), out: row.out_ports.map(p => p.id) });
-    }
+  for (const { actor } of boundaries(entry)) {
+    const k = target('actor', actor), declared = entry.before.get(k.id);
+    if (valueAt(graph, k) !== undefined) continue;
+    let answer;
+    try { answer = await actorCreateAdmission(session, declared.actorType, declared.config, actor); } catch { continue; }
+    const row = answer.status === 'accepted' ? acceptedActor(answer.value.items[0]) : undefined;
+    if (row) ports.set(key(actor), { in: row.in_ports.map(p => p.id), out: row.out_ports.map(p => p.id) });
   }
   return ports;
 }
@@ -62,7 +73,7 @@ export async function boundaryPorts(session, graph, entry) {
  * retired actors and scopes (inner first), restored notes, flags and presentations, then wires and mounts.
  * `report` names every key that was not set back — the same form as a re-application report:
  * the key, its reason code and the intent left unspelled. `marks.edited` holds the
- * keys another author's accepted epoch named after the entry's edit, and `marks.dependents` the
+ * keys another author's accepted edit named after the entry's edit, and `marks.dependents` the
  * keys it declared something on (a wire to the actor, an actor in the scope). What they named
  * stays as that author left it, and nothing they built on is retired from under them, so no undo
  * erases an intervening edit. `ports` is `boundaryPorts`'s answer for the entry:
@@ -70,8 +81,14 @@ export async function boundaryPorts(session, graph, entry) {
  * daemon answers now, and one with no answer is reported gone.
  */
 export function restore(graph, entry, { edited = new Set(), dependents = new Set() } = {}, ports = new Map()) {
+  if (entry.unread) return { commands: [], report: [{ key: entry.touchedKeys.map(k => k.id), code: 'UNDO_COMMIT_UNREAD', intent: '' }] };
   const keys = entry.touchedKeys, index = new Map(keys.map(k => [k.id, k]));
-  const want = k => entry.before.get(k.id);
+  const want = k => {
+    const value = entry.before.get(k.id);
+    if (k.kind !== 'actor' || value === undefined) return value;
+    const { boundary, ...declaration } = value;
+    return declaration;
+  };
   const now = new Map(keys.map(k => [k.id, valueAt(graph, k)]));
   const held = new Set(keys.filter(k => edited.has(k.id)).map(k => k.id));
   const kept = k => (k.kind === 'actor'
@@ -123,7 +140,7 @@ export function restore(graph, entry, { edited = new Set(), dependents = new Set
     .sort((a, b) => depth(a) - depth(b) || (a.kind === 'actor' ? -1 : 1) - (b.kind === 'actor' ? -1 : 1));
   for (const k of structure) {
     if (pairs.has(k.id)) { moveBack(k, pairs.get(k.id)); continue; }
-    if (same(authored(k, now.get(k.id)), authored(k, want(k)))) continue;
+    if (same(now.get(k.id), want(k))) continue;
     if (held.has(k.id)) { skip(k, 'UNDO_KEY_EDITED'); continue; }
     if (k.kind === 'scope') {
       if (want(k) === undefined) {
@@ -135,7 +152,7 @@ export function restore(graph, entry, { edited = new Set(), dependents = new Set
         if (container?.name !== undefined && parent.length >= (graph.anchor?.scope ?? []).length
           && !actorStands({ scope: parent, local: container.name })) { skip(k, 'UNDO_TARGET_GONE'); continue; }
         if (now.get(k.id) === undefined) scopesAgain.push(k);
-        hold(upserts, k, undefined, authored(k, want(k)));
+        hold(upserts, k, undefined, want(k));
       }
       now.set(k.id, want(k));
       continue;
@@ -147,22 +164,23 @@ export function restore(graph, entry, { edited = new Set(), dependents = new Set
       continue;
     }
     const flags = index.get(target('flags', k.value).id);
-    const declared = flags && !held.has(flags.id) && want(flags) !== undefined ? want(flags)
-      : now.get(flags?.id) ?? LENS.flags.view(graph.declared, k.value);
-    hold(upserts, k, declared);
+    hold(upserts, k);
+    if (flags && now.get(k.id) === undefined) now.set(flags.id, { bypass: false, mute: false, pause: false });
     const presentation = index.get(target('presentation', { actor: k.value }).id);
     if (presentation && now.get(k.id) === undefined) now.set(presentation.id, null);
     if (now.get(k.id) === undefined) actorsAgain.add(k.id);
     now.set(k.id, want(k));
-    if (flags) now.set(flags.id, declared);
   }
 
   const renamed = new Map();
-  for (const k of scopesAgain) for (const b of bindings(want(k))) {
-    const answer = actorsAgain.has(target('actor', b.inner.actor).id) ? ports.get(key(b.inner.actor))?.[b.side] : undefined;
+  for (const b of boundaries(entry)) {
+    if (!actorsAgain.has(target('actor', b.actor).id)) continue;
+    const answer = ports.get(key(b.actor))?.[b.side];
     const fresh = answer?.length === 1 ? answer[0] : undefined;
-    renamed.set(endpoint(b.inner.actor, b.inner.port), fresh);
-    renamed.set(endpoint({ scope: k.value.slice(0, -1), local: k.value.at(-1).name }, b.outer), b.outer === b.inner.port ? fresh : undefined);
+    renamed.set(endpoint(b.actor, b.port.id), fresh);
+    const scope = scopesAgain.find(k => key(k.value) === key(b.actor.scope));
+    const outer = b.outer.find(port => port.label === b.port.label);
+    if (scope && outer) renamed.set(endpoint({ scope: scope.value.slice(0, -1), local: scope.value.at(-1).name }, outer.id), outer.id === b.port.id ? fresh : undefined);
   }
   const port = end => {
     const id = endpoint(end.actor, end.port);
@@ -225,6 +243,10 @@ export function restore(graph, entry, { edited = new Set(), dependents = new Set
 function standsOn(k) {
   if (k.kind === 'presentation' && k.value.annotation) return [target('annotation', k.value.annotation)];
   if (k.kind === 'edge') return [target('actor', k.value.from.actor), target('actor', k.value.to.actor)];
+  if (k.kind === 'mount') return k.actors.flatMap(actor => {
+    const role = target('actor', actor);
+    return [role, ...standsOn(role)];
+  });
   const scope = k.kind === 'scope' ? k.value.slice(0, -1) : k.kind === 'presentation' ? (k.value.actor ?? k.value.annotation).scope : ACTOR_KINDS.includes(k.kind) ? k.value.scope : [];
   return scope.flatMap((segment, i) => [target('scope', scope.slice(0, i + 1)),
     ...(segment.name === undefined ? [] : [target('actor', { scope: scope.slice(0, i), local: segment.name })])]);
@@ -232,19 +254,40 @@ function standsOn(k) {
 
 export function undoHistory() {
   const stacks = { undo: [], redo: [] }, watched = new Set();
-  const slot = entry => ({ entry, edited: new Set(), dependents: new Set() });
+  const mark = (s, { named, built }) => {
+    for (const k of s.entry.touchedKeys) {
+      if (named.has(k.id)) s.edited.add(k.id);
+      if (built.has(k.id)) s.dependents.add(k.id);
+    }
+  };
   return {
     top: from => stacks[from].at(-1),
     get size() { return { undo: stacks.undo.length, redo: stacks.redo.length }; },
-    watch(entry) { const s = slot(entry); watched.add(s); return s; },
+    watch(entry) {
+      let resolve;
+      const widened = new Promise(done => { resolve = done; });
+      const s = { entry, edited: new Set(), dependents: new Set(), widened,
+        pending: { named: new Set(), built: new Set(), resolve } };
+      watched.add(s);
+      return s;
+    },
     unwatch(s) { watched.delete(s); },
+    widen(s, entry) {
+      if (!s.pending) return;
+      s.entry = entry;
+      mark(s, s.pending);
+      const { resolve } = s.pending;
+      s.pending = undefined;
+      resolve();
+    },
     observed(keys) {
       const named = new Set(keys.map(k => k.id)), built = new Set(keys.flatMap(standsOn).map(k => k.id));
-      for (const s of [...stacks.undo, ...stacks.redo, ...watched])
-        for (const k of s.entry.touchedKeys) {
-          if (named.has(k.id)) s.edited.add(k.id);
-          if (built.has(k.id)) s.dependents.add(k.id);
-        }
+      for (const s of [...stacks.undo, ...stacks.redo, ...watched]) {
+        if (s.pending) {
+          for (const id of named) s.pending.named.add(id);
+          for (const id of built) s.pending.built.add(id);
+        } else mark(s, { named, built });
+      }
     },
     edited(s) { stacks.undo.push(s); stacks.redo.length = 0; },
     moved(from, s) { stacks[from].pop(); stacks[from === 'undo' ? 'redo' : 'undo'].push(s); },

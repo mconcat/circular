@@ -36,7 +36,6 @@ pub const RESERVATION: u8 = 2;
 pub const ADMISSION: u8 = 3;
 pub const EMISSION: u8 = 4;
 pub const MANIFEST: u8 = 1;
-pub const REVISION: u8 = 2;
 pub const DISPLAY_ITEM: u8 = 1;
 pub const LIFECYCLE: u8 = 1;
 pub const DIAGNOSTIC: u8 = 2;
@@ -44,14 +43,13 @@ pub const ACCOUNTING: u8 = 3;
 pub const DEAD_LETTER: u8 = 4;
 pub const REPLAY: u8 = 5;
 pub const RESTART: u8 = 6;
-pub const CHECKPOINT_FACT: u8 = 7;
 pub const OBS_STREAM: u8 = 1;
 pub const OBS_GLOBAL: u8 = 2;
-pub const OBS_CHECKPOINT: u8 = 3;
 pub const FROM_EDGE: u8 = 1;
 pub const FROM_TIMER: u8 = 2;
 pub const FROM_EFFECT: u8 = 3;
 pub const FROM_EXTERNAL: u8 = 4;
+pub const FROM_CAPABILITY: u8 = 5;
 pub const OWNED: u8 = 1;
 pub const EFFECT_BODY: u8 = 2;
 pub const EMITTED: u8 = 4;
@@ -72,9 +70,7 @@ pub const CANCEL_OUTBOX: u8 = 9;
 pub const OPEN_APPROVAL: u8 = 10;
 pub const APPROVE_APPROVAL: u8 = 11;
 pub const SETTLE_APPROVAL: u8 = 12;
-pub const REPLACE_CHECKPOINT: u8 = 13;
-pub const SETTLE_CHECKPOINT: u8 = 14;
-pub const OPERATIONS: [u8; 12] = [
+pub const OPERATIONS: [u8; 10] = [
     APPEND,
     APPEND_OBSERVATION,
     OPEN_OUTBOX,
@@ -85,8 +81,6 @@ pub const OPERATIONS: [u8; 12] = [
     OPEN_APPROVAL,
     APPROVE_APPROVAL,
     SETTLE_APPROVAL,
-    REPLACE_CHECKPOINT,
-    SETTLE_CHECKPOINT,
 ];
 pub const STAMP_TIE_ORDER: [u8; 4] = [STAMP_LOCAL, STAMP_PREVIOUS, STAMP_ABSOLUTE, STAMP_DELTA];
 pub const NUMBER_TIE_ORDER: [u8; 3] = [ABSOLUTE, INCREASE, DECREASE];

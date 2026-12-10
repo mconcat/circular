@@ -28,13 +28,14 @@ const bindings = createProviderBindingRegistry({ bindings: [{
   actorTypeId: 'tap', constructorExport: 'tap', importSpecifier: '@circular/core',
 }] });
 assert.equal(constructorSpelling(core.tap), 'tap');
-const options = { bindings, sdkVersion: '0.1.0-dev', specSet: new Uint8Array(32) };
+const event = [{ id: 'event', primary: true }];
+const options = { catalog: [{ actor_type: 'tap', in_ports: event, out_ports: event }], bindings, sdkVersion: '0.1.0-dev', specSet: new Uint8Array(32) };
 const key = local => ({ scope: [], local });
-const actor = local => ({ kind: 'UpsertActor', actor: { arm: 'epochLocal', value: key(local) },
-  declaration: { actorType: 'tap', config: null, flags: { bypass: false, mute: false, pause: false } } });
+const actor = local => ({ kind: 'UpsertActor', actor: { arm: 'absolute', value: key(local) },
+  declaration: { actorType: 'tap', config: null } });
 const edge = (from, to) => {
   const source = { actor: key(from), port: 'event' }, target = { actor: key(to), port: 'event' };
-  return { kind: 'UpsertEdge', edge: { arm: 'epochLocal', value: { from: source, to: target, ordinal: 0 } },
+  return { kind: 'UpsertEdge', edge: { arm: 'absolute', value: { from: source, to: target, ordinal: 0 } },
     declaration: { from: source, to: target, ordinal: 0, attrs: DEFAULT_EDGE_ATTRS } };
 };
 const context = (label, graph) => `${label}; seed=0x${seed.toString(16)}; graph=${JSON.stringify(graph)}`;

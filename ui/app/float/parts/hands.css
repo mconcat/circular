@@ -1,0 +1,123 @@
+.float-hands { position: absolute; inset: 0; pointer-events: none; }
+.float-hands .float-answer { position: absolute; left: 0; top: 0; pointer-events: auto; }
+.float-hands .float-answer.refused { padding: 2px 6px 2px 5px; color: var(--kt-block); background: color-mix(in srgb, var(--paper2) 94%, transparent);
+  border-left: 3px solid var(--k-block); box-shadow: 0 1px 0 rgb(from var(--ink) r g b / .08); }
+.float-answer .x { display: flex; gap: 8px; align-items: center; }
+.wpill { transform-origin: 0 0; position: absolute; left: 0; top: 0; z-index: 8000; min-width: 196px; max-width: 308px; box-sizing: border-box; border-radius: 13px; padding: 5px 12px 6px;
+  background: color-mix(in srgb, var(--panel) 96%, transparent); border: 1px solid color-mix(in srgb, var(--ink) 18%, transparent);
+  font: 400 10px/13px var(--mono); color: var(--ink); white-space: nowrap; pointer-events: auto; cursor: default; user-select: none; -webkit-user-select: none;
+  box-shadow: 0 4px 12px rgb(from var(--ink) r g b / .08); }
+.wpill .wp-a, .wpill .wp-b { overflow: hidden; text-overflow: ellipsis; }
+.wpill .wp-a { padding-right: 16px; }
+.wpill .wp-add { position: absolute; right: 9px; top: 4px; border: 0; padding: 1px 4px; font: 500 13px/13px var(--mono); color: var(--ink2); }
+.wpill .wp-add:hover { color: var(--ink); }
+.wpill .wp-c { display: flex; gap: 8px; align-items: center; margin-top: 2px; padding-top: 2px; border-top: 1px solid color-mix(in srgb, var(--ink) 10%, transparent); color: var(--ink2); font-size: 9.5px; }
+.wpill .wp-ctl { color: var(--ink2); border-bottom-color: color-mix(in srgb, var(--ink) 22%, transparent); }
+.wpill .wp-ctl:hover { color: var(--ink); }
+/* A step form (parts/hands.mjs `openStep`) stands over the pinned pills, which stand over the windows. */
+.float-hands > .float-form { z-index: 8001; }
+.wpill .wp-b { color: var(--ink2); }
+.wpill button { font: inherit; color: inherit; background: none; border: 0; border-bottom: 1px solid var(--ink3); border-radius: 0; padding: 0; margin: 0; cursor: pointer; }
+.wpill button:hover { border-bottom-color: var(--ink); }
+.wpill button:focus-visible { outline: 1.5px solid var(--ink); outline-offset: 1px; }
+.float-hands .ring { position: absolute; z-index: 2147483600; width: 180px; height: 180px; margin: -90px 0 0 -90px; pointer-events: auto;
+  animation: hands-ropen .12s ease-out; font: 400 var(--fs-read)/1 var(--sans); }
+.float-hands .ring:focus { outline: none; }
+@keyframes hands-ropen { from { transform: scale(.8); opacity: 0; } }
+.ring svg { display: block; overflow: visible; filter: drop-shadow(0 6px 10px var(--shadow-c)); }
+.ring path { fill: color-mix(in srgb, var(--panel) 96%, transparent); stroke: color-mix(in srgb, var(--ink) 28%, transparent); stroke-width: 1; cursor: pointer; transition: fill .09s; }
+.ring .hub { fill: color-mix(in srgb, var(--panel) 96%, transparent); }
+.ring path.on { fill: var(--ink); }
+.ring path.off { fill: color-mix(in srgb, var(--panel) 92%, var(--ink)); cursor: default; }
+.ring text { font: 400 var(--fs-read) var(--sans); fill: var(--ink); text-anchor: middle; dominant-baseline: middle; pointer-events: none; }
+.ring text.on { fill: var(--panel); font-weight: 600; }
+.ring text.off { fill: var(--ink3); }
+.ring text.k { font: 400 var(--fs-grain) var(--mono); fill: var(--ink2); }
+.ring input { position: absolute; left: 66px; top: 86px; width: 48px; height: 20px; box-sizing: border-box; border: 0; outline: 0; padding: 0;
+  background: transparent; text-align: center; font: 400 var(--fs-term)/20px var(--mono); color: var(--ink); caret-color: var(--ink); }
+.ring input::placeholder { color: var(--ink3); }
+@media (prefers-reduced-motion: reduce) {
+  .ring path { transition: none; }
+  .float-hands .ring { animation: none; }
+}
+
+/* Multi-selection action bar (`parts/hands.mjs`). */
+.float-selbar {
+  position: absolute;
+  left: 50%;
+  bottom: calc(18px + env(safe-area-inset-bottom, 0px));
+  transform: translateX(-50%);
+  z-index: 2147482000;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 10px;
+  border-radius: 6px;
+  background: color-mix(in srgb, var(--panel) 96%, transparent);
+  border: 1px solid color-mix(in srgb, var(--ink) 20%, transparent);
+  box-shadow: var(--shadow);
+  font: 12px/1.3 var(--sans);
+  color: var(--ink);
+  pointer-events: auto;
+}
+.float-selbar[hidden] { display: none; }
+.float-selbar .sel-count {
+  font: 600 11px/1.2 var(--mono);
+  padding-right: 4px;
+  color: var(--ink2);
+}
+.float-selbar button {
+  background: transparent;
+  border: 1px solid var(--line);
+  border-radius: 3px;
+  padding: 3px 8px;
+  color: var(--ink);
+  font: inherit;
+  cursor: pointer;
+}
+.float-selbar button:hover:not(:disabled), .float-selbar button:focus-visible {
+  border-color: var(--ink2);
+  background: var(--paper2);
+}
+.float-selbar button:disabled { color: var(--ink3); cursor: default; }
+
+/* Live upstream emission hint & clickable field chips inside wire map/filter step form. */
+.step-sample {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 6px 8px;
+  margin-bottom: 6px;
+  border-radius: 3px;
+  background: var(--paper2);
+  border: 1px solid var(--line);
+  font: 11px/1.35 var(--mono);
+}
+.step-sample .ss-head {
+  font-size: 10px;
+  color: var(--ink2);
+}
+.step-sample .ss-body {
+  margin: 0;
+  max-height: 44px;
+  overflow: hidden;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  color: var(--ink);
+  font: 10.5px/1.35 var(--mono);
+}
+.step-sample .ss-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+.step-sample .ss-chip {
+  background: var(--panel);
+  border: 1px solid var(--line);
+  border-radius: 2px;
+  padding: 1px 5px;
+  color: var(--ink);
+  font: 10px/1.3 var(--mono);
+  cursor: pointer;
+}
+.step-sample .ss-chip:hover { border-color: var(--ink2); }

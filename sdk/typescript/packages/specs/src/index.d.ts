@@ -18,6 +18,7 @@ export type {
 } from "./config.js";
 
 export type {
+  ActorInjectableInputName,
   ActorInputName,
   ActorInputs,
   ActorInputTable,
@@ -34,4 +35,4 @@ export type {
 } from "./provider.js";
 export { createProviderBindingRegistry } from "./provider.js";
 
-export type { PipelineActorConfig, ReplicatorConfig, JsonConfig, InputConfig, EmaConfig } from "./config.js";
+export type { PipelineActorConfig, ReplicatorConfig, InputConfig, TextConfig } from "./config.js";

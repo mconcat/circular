@@ -1,5 +1,5 @@
 use crate::config::{PayloadPath, payload_path_from_value};
-use crate::{GroundShape, ProductPayload, ProductValue, Shape};
+use crate::{BaseShape, FieldMap, GroundShape, ProductPayload, ProductValue, Shape};
 use circular_expr::Segment;
 
 pub const AT: &str = "at";
@@ -12,6 +12,28 @@ pub enum FlattenFailure {
     PathUnreplaceable,
 }
 
+fn open_object_shape() -> Shape {
+    Shape::Object {
+        fields: FieldMap::try_new(Vec::new()).expect("empty field map is unique"),
+        open: true,
+    }
+}
+
+pub(crate) fn ground_shape_of(value: &ProductValue) -> GroundShape {
+    let shape = match value {
+        ProductValue::Null => Shape::Base(BaseShape::Null),
+        ProductValue::Bool(_) => Shape::Base(BaseShape::Bool),
+        ProductValue::Int(_) => Shape::Base(BaseShape::Int),
+        ProductValue::UInt(_) => Shape::Base(BaseShape::UInt),
+        ProductValue::Float(_) => Shape::Base(BaseShape::Float),
+        ProductValue::String(_) => Shape::Base(BaseShape::String),
+        ProductValue::Bytes(_) => Shape::Base(BaseShape::Bytes),
+        ProductValue::Array(_) => Shape::Array(Box::new(Shape::Any)),
+        ProductValue::Object(_) => open_object_shape(),
+    };
+    GroundShape::try_new(shape).expect("runtime value shape is ground")
+}
+
 #[derive(Clone, Debug)]
 pub struct FlattenConfig {
     at: PayloadPath,
@@ -22,7 +44,9 @@ impl FlattenConfig {
             .as_object()
             .ok_or("flatten config must be an object")?;
         if object.len() != 1 {
-            return Err(format!("flatten requires only {AT}"));
+            return Err(format!(
+                "flatten config must contain exactly one field: {AT}"
+            ));
         }
         let at = payload_path_from_value(
             object
@@ -32,6 +56,29 @@ impl FlattenConfig {
         .map_err(|e| format!("flatten {AT}: {e}"))?;
         Ok(Self { at })
     }
+    #[must_use]
+    pub fn is_root(&self) -> bool {
+        self.at.segments().is_empty()
+    }
+    #[must_use]
+    pub fn shapes(&self) -> (Shape, Shape) {
+        if self.is_root() {
+            (Shape::Any, Shape::Any)
+        } else {
+            (Shape::Any, open_object_shape())
+        }
+    }
+    #[must_use]
+    pub fn output_shape(&self, input: &Shape) -> Shape {
+        if self.is_root() {
+            match input {
+                Shape::Array(item) => (**item).clone(),
+                _ => Shape::Any,
+            }
+        } else {
+            open_object_shape()
+        }
+    }
     pub fn expand(&self, input: &ProductPayload) -> Result<Vec<ProductPayload>, FlattenFailure> {
         if !self.at.segments().is_empty() && input.value().as_object().is_none() {
             return Err(FlattenFailure::ContextNotObject);
@@ -39,26 +86,16 @@ impl FlattenConfig {
         let values = crate::route_config::select(input.value(), &self.at)
             .and_then(ProductValue::as_array)
             .ok_or(FlattenFailure::PathNotArray)?;
-        if values.iter().any(|v| v.as_object().is_none()) {
-            return Err(FlattenFailure::ElementNotObject);
-        }
         values
             .iter()
             .map(|value| {
                 let output = replace(input.value(), self.at.segments(), value)?;
-                Ok(ProductPayload::new(
-                    GroundShape::try_new(Shape::Object {
-                        fields: crate::FieldMap::try_new(Vec::new()).unwrap(),
-                        open: true,
-                    })
-                    .unwrap(),
-                    output,
-                ))
+                Ok(ProductPayload::new(ground_shape_of(&output), output))
             })
             .collect()
     }
 }
-fn replace(
+pub(crate) fn replace(
     value: &ProductValue,
     path: &[Segment],
     item: &ProductValue,

@@ -12,7 +12,7 @@ enum Rows<S: StoreSchema> {
     Decoded(Box<[Record<S>]>),
     Encoded {
         rows: Box<[EncodedPayload]>,
-        revisions: Box<[u64]>,
+        revisions: Box<[RevisionEpochId]>,
     },
 }
 
@@ -38,13 +38,7 @@ impl<S: StoreSchema> Rows<S> {
         for row in rows {
             let (record, bytes) = row.into_parts();
             if let Some(codec) = codec.filter(|_| as_bytes) {
-                revisions.push(
-                    record
-                        .header()
-                        .position()
-                        .stamp()
-                        .map_or(0, |stamp| stamp.revision().get()),
-                );
+                revisions.push(record.header().at().revision());
                 match bytes {
                     Some(bytes) => encoded.push(bytes),
                     None => match codec.encode(&record) {
@@ -75,11 +69,7 @@ impl<S: StoreSchema> Rows<S> {
                     let bytes = codec.encode(&record)?;
                     (codec.decode(&bytes).as_ref() == Some(&record)).then_some(bytes)
                 }) {
-                    revisions[index] = record
-                        .header()
-                        .position()
-                        .stamp()
-                        .map_or(0, |stamp| stamp.revision().get());
+                    revisions[index] = record.header().at().revision();
                     rows[index] = bytes;
                 } else {
                     let mut decoded = (0..rows.len())
@@ -101,13 +91,8 @@ impl<S: StoreSchema> Rows<S> {
 
     fn revision(&self, index: usize) -> Option<RevisionEpochId> {
         match self {
-            Self::Decoded(rows) => rows
-                .get(index)?
-                .header()
-                .position()
-                .stamp()
-                .map(circular_core::Stamp::revision),
-            Self::Encoded { revisions, .. } => RevisionEpochId::new(*revisions.get(index)?),
+            Self::Decoded(rows) => Some(rows.get(index)?.header().at().revision()),
+            Self::Encoded { revisions, .. } => revisions.get(index).copied(),
         }
     }
 
@@ -141,6 +126,16 @@ impl<S: StoreSchema> Rows<S> {
                 self.decoded(index)
                     .expect("a sequence that read back when written also reads back when read"),
             ),
+        }
+    }
+
+    fn drop_prefix(&self, drop_count: usize) -> Self {
+        match self {
+            Self::Decoded(rows) => Self::Decoded(rows[drop_count..].to_vec().into_boxed_slice()),
+            Self::Encoded { rows, revisions } => Self::Encoded {
+                rows: rows[drop_count..].to_vec().into_boxed_slice(),
+                revisions: revisions[drop_count..].to_vec().into_boxed_slice(),
+            },
         }
     }
 }
@@ -215,6 +210,35 @@ impl<S: StoreSchema> Segment<S> {
             left,
             right,
         })
+    }
+    fn drop_prefix(node: &Arc<Self>, drop_count: usize) -> Option<Arc<Self>> {
+        if drop_count == 0 {
+            return Some(node.clone());
+        }
+        if drop_count >= node.len() {
+            return None;
+        }
+        match &**node {
+            Self::Leaf(rows, commits) => {
+                let kept_commits = if commits.is_empty() {
+                    Box::new([])
+                } else {
+                    commits[drop_count..].to_vec().into_boxed_slice()
+                };
+                Some(Arc::new(Self::Leaf(
+                    rows.drop_prefix(drop_count),
+                    kept_commits,
+                )))
+            }
+            Self::Branch { left, right, .. } => {
+                if drop_count < left.len() {
+                    let left = Self::drop_prefix(left, drop_count)?;
+                    Some(Self::append(left, right.clone()))
+                } else {
+                    Self::drop_prefix(right, drop_count - left.len())
+                }
+            }
+        }
     }
     fn append(left: Arc<Self>, right: Arc<Self>) -> Arc<Self> {
         if left.height() > right.height() + 1 {
@@ -372,12 +396,20 @@ impl<S: StoreSchema> RecordSegments<S> {
             None => next,
         });
     }
-    pub(crate) fn push_committed(&mut self, row: Record<S>, commit: u64) {
-        self.append_committed(vec![EncodedRow::new(row)], vec![commit]);
-    }
     pub fn replace(&mut self, index: usize, record: Record<S>) {
         assert!(index < self.len());
         Segment::replace(self.root.as_mut().expect("nonempty records"), index, record);
+    }
+
+    /// Drop the first `drop_count` rows, sharing untouched suffix segments.
+    #[must_use]
+    pub fn drop_prefix(&self, drop_count: usize) -> Self {
+        Self {
+            root: self
+                .root
+                .as_ref()
+                .and_then(|root| Segment::drop_prefix(root, drop_count)),
+        }
     }
 }
 #[derive(Debug)]

@@ -32,6 +32,7 @@ circular_core::closed_table! {
         Conflated = 2,
         Credit = 3,
         RetentionComplete = 4,
+        Signal = 5,
     }
 }
 
@@ -51,19 +52,15 @@ circular_core::closed_table! {
 
 pub type SubscriptionFrame = crate::message::SubscriptionFrame<Value, Value>;
 
+pub type SubscriptionEndReason = crate::message::SubscriptionEndReason<WireTerminationDomain>;
+
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub enum SubscriptionEndReason {
-    ByClient,
-    ConsumerBehind,
-    TargetGone,
-    Withdrawn,
-    SessionClosed,
-    ResetRequired { floor_or_cursor: Vec<u8> },
-    ScopeGone { cursor: Vec<u8> },
-    IncompatibleClient {
-        required_environment: AuthoringEnvironment,
-    },
-    Complete,
+pub struct WireTerminationDomain;
+
+impl crate::message::SubscriptionTerminationDomain for WireTerminationDomain {
+    type ResetFloorOrCursor = Vec<u8>;
+    type StructureCursor = Vec<u8>;
+    type AuthoringEnvironment = AuthoringEnvironment;
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -116,6 +113,7 @@ impl<S, P> crate::message::SubscriptionFrame<S, P> {
             Self::Conflated { .. } => SubscriptionFrameArm::Conflated,
             Self::Credit { .. } => SubscriptionFrameArm::Credit,
             Self::RetentionComplete { .. } => SubscriptionFrameArm::RetentionComplete,
+            Self::Signal { .. } => SubscriptionFrameArm::Signal,
         }
     }
 }
@@ -141,7 +139,7 @@ impl SubscriptionFrame {
                     ("delivered", Value::UInt(*delivered)),
                 ]),
             ),
-            Self::Lossless { origin, payload } => arm(
+            Self::Lossless { origin, payload } | Self::Signal { origin, payload } => arm(
                 self.arm().tag(),
                 body(vec![
                     ("origin", unit_arm(origin.tag())),
@@ -203,6 +201,12 @@ impl SubscriptionFrame {
                 let payload = take(&mut fields, "payload")?;
                 exhausted(fields)?;
                 Ok(Self::Lossless { origin, payload })
+            }
+            SubscriptionFrameArm::Signal => {
+                let origin = FrameOrigin::decode(take(&mut fields, "origin")?)?;
+                let payload = take(&mut fields, "payload")?;
+                exhausted(fields)?;
+                Ok(Self::Signal { origin, payload })
             }
             SubscriptionFrameArm::Credit => {
                 let origin = FrameOrigin::decode(take(&mut fields, "origin")?)?;
@@ -379,6 +383,27 @@ mod tests {
     }
 
     #[test]
+    fn signal_fragment_is_literal_arm_five_with_the_existing_payload_body() {
+        let literal = Value::Array(vec![
+            Value::Int(5),
+            Value::object([
+                ("origin", Value::Int(2)),
+                ("payload", Value::Bytes(vec![27, 91, 50, 74, 255])),
+            ])
+            .unwrap(),
+        ]);
+        let frame = SubscriptionFrame::Signal {
+            origin: FrameOrigin::Live,
+            payload: Value::Bytes(vec![27, 91, 50, 74, 255]),
+        };
+        assert_eq!(frame.to_value(), literal);
+        assert_eq!(
+            SubscriptionFrame::decode(&encode(&literal, CEILINGS).unwrap(), CEILINGS).unwrap(),
+            frame
+        );
+    }
+
+    #[test]
     fn a_subscribe_carries_a_flat_name_and_opaque_args() {
         let decoded = decode_subscribe(
             &body(vec![
@@ -402,6 +427,44 @@ mod tests {
     }
 
     #[test]
+    fn an_opening_cannot_choose_its_discipline_or_retention() {
+        for key in ["policy", "discipline", "retained", "max_hz"] {
+            assert_eq!(
+                decode_subscribe(
+                    &body(vec![
+                        ("args", Value::Null),
+                        (key, Value::Int(1)),
+                        ("target", Value::String("display".to_owned())),
+                    ]),
+                    CEILINGS
+                ),
+                Err(PayloadRejection::UnknownKey(key.to_owned())),
+                "the subscription envelope must reject {key}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_target_name_is_a_flat_string() {
+        assert_eq!(
+            decode_subscribe(
+                &body(vec![
+                    ("args", Value::Null),
+                    (
+                        "target",
+                        Value::Array(vec![
+                            Value::String("a".to_owned()),
+                            Value::String("b".to_owned())
+                        ])
+                    ),
+                ]),
+                CEILINGS
+            ),
+            Err(PayloadRejection::WrongCarrier { key: "target" })
+        );
+    }
+
+    #[test]
     fn absent_args_are_a_value_and_not_a_missing_key() {
         assert!(
             decode_subscribe(
@@ -420,6 +483,100 @@ mod tests {
             ),
             Err(PayloadRejection::MissingKey("args"))
         );
+    }
+
+    #[test]
+    fn a_credit_counts_frames_and_zero_is_not_one() {
+        assert_eq!(
+            decode_credit(&body(vec![("frames", Value::Int(4))]), CEILINGS),
+            Ok(Credit { frames: 4 })
+        );
+        assert_eq!(
+            decode_credit(&body(vec![("frames", Value::Int(0))]), CEILINGS),
+            Err(PayloadRejection::WrongCarrier { key: "frames" })
+        );
+        assert_eq!(
+            decode_credit(&body(vec![("frames", Value::Int(-1))]), CEILINGS),
+            Err(PayloadRejection::WrongCarrier { key: "frames" })
+        );
+        assert_eq!(
+            decode_credit(&body(vec![("bytes", Value::Int(4096))]), CEILINGS),
+            Err(PayloadRejection::MissingKey("frames"))
+        );
+    }
+
+    #[test]
+    fn a_conflated_frame_always_carries_its_fold_count() {
+        let unfolded = SubscriptionFrame::Conflated {
+            origin: FrameOrigin::Live,
+            slot: None,
+            folded: 0,
+            payload: Value::Int(7),
+        };
+        let bytes = unfolded.encode(CEILINGS).expect("encodes");
+        assert_eq!(
+            SubscriptionFrame::decode(&bytes, CEILINGS),
+            Ok(unfolded.clone())
+        );
+
+        let Value::Array(parts) = unfolded.to_value() else {
+            panic!("it is a sequence");
+        };
+        let Value::Object(fields) = &parts[1] else {
+            panic!("it is an object");
+        };
+        assert_eq!(
+            fields.clone().into_map().remove("folded"),
+            Some(Value::Int(0)),
+            "an unfolded frame must carry a fold count of zero"
+        );
+    }
+
+    #[test]
+    fn an_absent_slot_is_structural() {
+        let one_slot = SubscriptionFrame::Conflated {
+            origin: FrameOrigin::Live,
+            slot: None,
+            folded: 3,
+            payload: Value::Null,
+        };
+        let Value::Array(parts) = one_slot.to_value() else {
+            panic!("it is a sequence");
+        };
+        let Value::Object(fields) = &parts[1] else {
+            panic!("it is an object");
+        };
+        assert!(
+            !fields.clone().into_map().contains_key("slot"),
+            "an absent slot must be omitted"
+        );
+    }
+
+    #[test]
+    fn every_frame_says_whether_it_is_retained_or_live() {
+        for frame in [
+            SubscriptionFrame::Lossless {
+                origin: FrameOrigin::Retained,
+                payload: Value::Null,
+            },
+            SubscriptionFrame::Credit {
+                pending_after: 0,
+                origin: FrameOrigin::Retained,
+                payload: Value::Null,
+            },
+        ] {
+            let Value::Array(parts) = frame.to_value() else {
+                panic!("it is a sequence");
+            };
+            let Value::Object(fields) = &parts[1] else {
+                panic!("it is an object");
+            };
+            assert_eq!(
+                fields.clone().into_map().remove("origin"),
+                Some(Value::Int(1)),
+                "a retained frame must carry its origin marker"
+            );
+        }
     }
 
     #[test]

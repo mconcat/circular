@@ -6,7 +6,13 @@ import type { ActorTypeName, UnresolvedGeneratedRegistration } from "./model.js"
 export type UnresolvedActorConfig<Name extends ActorTypeName | keyof GeneratedActorConfigTable> =
   UnresolvedGeneratedRegistration<Name, "config-schema">;
 
+type WidenAgentHarness<Branch> = Branch extends { readonly harness: infer H }
+  ? Omit<Branch, "harness"> & { readonly harness: H | (string & {}) }
+  : Branch;
+
 type BeyondSchemaActorConfigs = {
+  /** Custom `<state>/harnesses/<name>.toml` declarations extend the built-in harness names at commit admission. */
+  readonly agent: WidenAgentHarness<GeneratedActorConfigTable["agent"]>;
   readonly tool_executor: Omit<GeneratedActorConfigTable["tool_executor"], "tools"> & {
     readonly tools: Readonly<Record<string, CircularRecord & Partial<Pick<
       NonNullable<NonNullable<GeneratedActorConfigTable["tool_executor"]["capabilities"]>["ProcessSpawn"]>, "approval">>>>;
@@ -25,8 +31,6 @@ export type PipelineActorConfig = ActorConfigTable["pipeline_actor"];
 /** Config projected from the pinned actor.create-inputs response. */
 export type ReplicatorConfig = ActorConfigTable["replicator"];
 /** Config projected from the pinned actor.create-inputs response. */
-export type JsonConfig = ActorConfigTable["json"];
-/** Config projected from the pinned actor.create-inputs response. */
 export type InputConfig = ActorConfigTable["input"];
 /** Config projected from the pinned actor.create-inputs response. */
-export type EmaConfig = ActorConfigTable["ema"];
+export type TextConfig = ActorConfigTable["text"];

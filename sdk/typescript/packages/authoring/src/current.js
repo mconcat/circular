@@ -5,10 +5,11 @@
  * module evaluation. These methods never perform RPC and never lazily hydrate a field.
  */
 
+import { guardHandle } from "@circular/core/internal";
 import { activeCurrentNamespace } from "./current-context.js";
 
 /** The single stable export of the `circular:current` virtual module. */
-export const current = Object.freeze({
+export const current = Object.freeze(guardHandle({
   actor(binding) {
     return activeCurrentNamespace().actor(binding);
   },
@@ -24,4 +25,4 @@ export const current = Object.freeze({
   annotation(id) {
     return activeCurrentNamespace().annotation(id);
   },
-});
+}, "circular:current"));

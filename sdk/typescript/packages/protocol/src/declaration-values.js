@@ -1,5 +1,5 @@
-import { flattenConfigIssue } from "./flatten-config.js";
-import { PreprocessKind } from "./internal/closed-tables.js";
+import { diagnosticValue } from "./internal/diagnostic-value.js";
+import { AnnotationKind, Axis, DEFAULT_WIRE_CAPACITY, PreprocessKind, Relation } from "./internal/closed-tables.js";
 
 import {
   canonicalValueSequence,
@@ -30,15 +30,15 @@ function fail(code, message) {
  * The value of a `CurrentAuthoringRevision`.
  *
  * `Absent` is a real answer rather than a missing one — a genesis canvas legitimately has no
- * prior revision, and `BeginEpoch { expected_revision: Absent }` is the ordinary first epoch. So it is an arm of the sum, not an omitted key.
+ * prior revision, and an `Edit` whose `expected_revision` is `Absent` expects exactly that. So it is an arm of the sum, not an omitted key.
  */
 export function currentAuthoringRevisionValue(revision) {
   if (revision === undefined) {
-    fail("REVISION_NOT_SUPPLIED", "pass null for the Absent arm; undefined is a missing field");
+    fail("REVISION_NOT_SUPPLIED", "use null for the Absent arm. An undefined revision counts as a missing field.");
   }
   if (revision === null) return BigInt(CURRENT_AUTHORING_REVISION_ARMS.Absent);
   if (!(revision instanceof Uint8Array)) {
-    fail("REVISION_NOT_BYTES", "an AuthoringRevision is a digest identity carried as Bytes");
+    fail("REVISION_NOT_BYTES", "an AuthoringRevision digest must be encoded as Bytes");
   }
   return [BigInt(CURRENT_AUTHORING_REVISION_ARMS.At), revision];
 }
@@ -51,7 +51,7 @@ export function currentAuthoringRevisionFromValue(value) {
     fail("REVISION_ARM_UNKNOWN", "a CurrentAuthoringRevision is the Absent tag or [At, revision]");
   }
   if (!(value[1] instanceof Uint8Array)) {
-    fail("REVISION_NOT_BYTES", "an AuthoringRevision is a digest identity carried as Bytes");
+    fail("REVISION_NOT_BYTES", "an AuthoringRevision digest must be encoded as Bytes");
   }
   return value[1];
 }
@@ -59,30 +59,25 @@ export function currentAuthoringRevisionFromValue(value) {
 /**
  * `AuthoringEnvironment { declaration_schema, spec_set }`.
  *
- * `versioning.md` section 1.6 fixes the two members and says why they are one value: the
- * conditions for interpreting and executing accepted state have to be atomic within
- * one authoring revision.
+ * The two members form one value so the conditions for interpreting and executing accepted
+ * state stay atomic within an authoring revision.
  *
- * **Both are Bytes.** They are opaque published identities, and neither is a name — nothing
- * about them is text, so nothing about them
- * belongs to a character grammar or a normalization form. This carried whatever the caller
- * supplied until 2026-08-18, which meant a String encoded cleanly and the daemon refused it
- * with `WrongCarrier { key: "declaration_schema" }`. Passing a value through is not the same as
- * carrying it: a carrier that does not say what kind it takes has not chosen one, it has left
- * the choice to whoever calls it, and then the wire's shape depends on the call site.
+ * **Both are Bytes.** They are opaque published identities, not names, so neither belongs to a
+ * character grammar or a normalization form. A String is refused rather than passed through so
+ * the wire carries Bytes regardless of the call site.
  */
 export function authoringEnvironmentValue(environment) {
   if (environment === null || typeof environment !== "object") {
-    fail("ENVIRONMENT_SHAPE", "an AuthoringEnvironment is an object of two axes");
+    fail("ENVIRONMENT_SHAPE", "AuthoringEnvironment must be an object with two fields");
   }
   const { declarationSchema, specSet } = environment;
   for (const [name, value] of [
     ["declarationSchema", declarationSchema],
     ["specSet", specSet],
   ]) {
-    if (value === undefined) fail("ENVIRONMENT_MEMBER_MISSING", `AuthoringEnvironment carries ${name}`);
+    if (value === undefined) fail("ENVIRONMENT_MEMBER_MISSING", `AuthoringEnvironment requires the field ${name}`);
     if (!(value instanceof Uint8Array)) {
-      fail("ENVIRONMENT_MEMBER_KIND", `AuthoringEnvironment's ${name} is an identity carried as Bytes, not text`);
+      fail("ENVIRONMENT_MEMBER_KIND", `AuthoringEnvironment requires Bytes for the ${name} identity. Text is invalid.`);
     }
   }
   return {
@@ -94,12 +89,12 @@ export function authoringEnvironmentValue(environment) {
 /** Reads an `AuthoringEnvironment` back into its two named axes. */
 export function authoringEnvironmentFromValue(value) {
   if (value === null || typeof value !== "object" || Array.isArray(value) || value instanceof Uint8Array) {
-    fail("ENVIRONMENT_SHAPE", "an AuthoringEnvironment is an object of two axes");
+    fail("ENVIRONMENT_SHAPE", "AuthoringEnvironment must be an object with two fields");
   }
   for (const name of ["declaration_schema", "spec_set"]) {
-    if (!(name in value)) fail("ENVIRONMENT_MEMBER_MISSING", `AuthoringEnvironment carries ${name}`);
+    if (!(name in value)) fail("ENVIRONMENT_MEMBER_MISSING", `AuthoringEnvironment requires the field ${name}`);
     if (!(value[name] instanceof Uint8Array)) {
-      fail("ENVIRONMENT_MEMBER_KIND", `AuthoringEnvironment's ${name} decodes from Bytes`);
+      fail("ENVIRONMENT_MEMBER_KIND", `the ${name} field in AuthoringEnvironment must decode from Bytes`);
     }
   }
   return {
@@ -108,19 +103,29 @@ export function authoringEnvironmentFromValue(value) {
   };
 }
 
+function invalidActorDeclaration() {
+  fail("ACTOR_DECLARATION_SHAPE", "actor declaration must be an object");
+}
+
+/** UpsertActor carries domain only; live switches are SetFlags commands. */
 export function actorDeclarationValue(declaration) {
   if (declaration === null || typeof declaration !== "object") {
-    fail("ACTOR_DECLARATION_SHAPE", "a ActorDecl is an object of domain and flags");
+    invalidActorDeclaration();
   }
-  const { actorType, config, flags } = declaration;
+  const { actorType, config, configRefs = [] } = declaration;
+  if ("flags" in declaration) fail("ACTOR_DECLARATION_SHAPE", "set flags with SetFlags");
   if (typeof actorType !== "string") fail("ACTOR_TYPE_NOT_STRING", "actor_type is carried as a String");
-  if (config === undefined) fail("CONFIG_MISSING", "a ActorDecl carries a config");
+  if (config === undefined) fail("CONFIG_MISSING", "ActorDecl requires config");
+  if (!Array.isArray(configRefs)) fail("ACTOR_DECLARATION_SHAPE", "configRefs is an array");
   return {
     domain: { config, actor_type: actorType },
-    flags: actorFlagsValue(flags),
+    ...(configRefs.length === 0 ? {} : { config_refs: configRefs.map(reference => ({
+      slot: referenceSlot(reference.slot), from: endpointValue(reference.from, "from"),
+    })) }),
   };
 }
 
+/** `ActorFlags { bypass, mute, pause }`, closed to exactly these three. */
 export function actorFlagsValue(flags) {
   if (flags === null || typeof flags !== "object") fail("FLAGS_SHAPE", "ActorFlags is an object");
   const value = {};
@@ -130,7 +135,7 @@ export function actorFlagsValue(flags) {
   }
   for (const name of Object.keys(flags)) {
     if (!["bypass", "mute", "pause"].includes(name)) {
-      fail("FLAG_UNKNOWN", `ActorFlags is closed and carries no ${name}`);
+      fail("FLAG_UNKNOWN", `ActorFlags has no field named ${name}`);
     }
   }
   return value;
@@ -139,22 +144,39 @@ export function actorFlagsValue(flags) {
 /** Reads a `ActorDecl` back into the flat shape `actorDeclarationValue` was given. */
 export function actorDeclarationFromValue(value) {
   if (value === null || typeof value !== "object" || Array.isArray(value) || value instanceof Uint8Array) {
-    fail("ACTOR_DECLARATION_SHAPE", "a ActorDecl is an object of domain and flags");
+    invalidActorDeclaration();
   }
-  const { domain, flags } = value;
+  const { domain } = value;
+  if (Object.keys(value).some(key => key !== "domain" && key !== "config_refs")) fail("ACTOR_DECLARATION_SHAPE", "unknown actor declaration key");
   if (domain === null || typeof domain !== "object" || Array.isArray(domain)) {
-    fail("ACTOR_DECLARATION_SHAPE", "a ActorDecl's domain is an object of config and actor_type");
+    fail("ACTOR_DECLARATION_SHAPE", "the domain field of ActorDecl must be an object with config and actor_type");
   }
   if (typeof domain.actor_type !== "string") fail("ACTOR_TYPE_NOT_STRING", "actor_type is carried as a String");
-  if (!("config" in domain)) fail("CONFIG_MISSING", "a ActorDecl carries a config");
-  return { actorType: domain.actor_type, config: domain.config, flags: actorFlagsValue(flags) };
+  if (!("config" in domain)) fail("CONFIG_MISSING", "ActorDecl requires config");
+  if (value.config_refs !== undefined && !Array.isArray(value.config_refs)) {
+    fail("ACTOR_DECLARATION_SHAPE", "config_refs is an array");
+  }
+  return { actorType: domain.actor_type, config: domain.config,
+    ...(value.config_refs === undefined || value.config_refs.length === 0 ? {} : {
+      configRefs: value.config_refs.map(reference => ({
+        slot: referenceSlot(reference.slot), from: endpointFromValue(reference.from, "from"),
+      })),
+    }),
+  };
+}
+
+function referenceSlot(slot) {
+  if (!Array.isArray(slot) || !slot.every(key => typeof key === "string")) {
+    fail("ACTOR_DECLARATION_SHAPE", "a config reference slot is a field path");
+  }
+  return [...slot];
 }
 
 export const DELIVERY_ARMS = Object.freeze({ BestEffort: 1, Lossless: 2, Durable: 3 });
 
 export const DEFAULT_EDGE_ATTRS = Object.freeze({
-  delay: Object.freeze({ num: 1n, den: 2n }),
-  policy: Object.freeze({ delivery: "Lossless", capacity: 64n }),
+  delay: Object.freeze({ num: 1n, den: 5n }),
+  policy: Object.freeze({ delivery: "Lossless", capacity: BigInt(DEFAULT_WIRE_CAPACITY) }),
 });
 export const SHED_ARMS = Object.freeze({ DropNewest: 1, DropOldest: 2 });
 
@@ -178,7 +200,7 @@ export function edgeDeclarationValue(declaration) {
     fail("ORDINAL_WIDTH", "an ordinal is a u16");
   }
   if (attrs === undefined) {
-    fail("EDGE_ATTRS_MISSING", "UpsertEdge commits a full normalized EdgeAttrs, so it is not optional");
+    fail("EDGE_ATTRS_MISSING", "UpsertEdge requires the complete normalized EdgeAttrs");
   }
   return {
     attrs: edgeAttributesValue(attrs),
@@ -188,35 +210,25 @@ export function edgeDeclarationValue(declaration) {
   };
 }
 
-/**
- * `Presentation` — the owner's complete value.
- *
- * **An absent axis is unset, not unchanged.** Every optional member is carried by the presence
- * of its key, so leaving one out says "this actor has no group" rather than "leave the group
- * alone". Each command replaces the whole value: a partial update would make two
- * commands with the same bytes mean different things depending on what stood before.
- *
- * `collapsed` is the one required member, because a boolean has no absent state that differs
- * from a value — omitting it would be a third state for a two-state thing.
- */
+/** Presentation patches omit unchanged axes and clear optional axes with null. */
 const ANCHOR_ARMS = Object.freeze({ Flow: 1, Relative: 2, Align: 3 });
-const RELATION_ARMS = Object.freeze({ Before: 1, After: 2 });
-const AXIS_ARMS = Object.freeze({ Horizontal: 1, Vertical: 2 });
+const RELATION_ARMS = new Map(Relation.map(({ name, tag }) => [name, tag]));
+const AXIS_ARMS = new Map(Axis.map(({ name, tag }) => [name, tag]));
 
 function anchorValue(anchor) {
   if (anchor === "Flow") return BigInt(ANCHOR_ARMS.Flow);
   if (anchor === null || typeof anchor !== "object") fail("ANCHOR_SHAPE", "an anchor is Flow or an arm object");
   if (anchor.kind === "Relative") {
-    const relation = RELATION_ARMS[anchor.relation];
-    if (relation === undefined) fail("RELATION_UNKNOWN", `${anchor.relation} is not a relation`);
+    const relation = RELATION_ARMS.get(anchor.relation);
+    if (relation === undefined) fail("RELATION_UNKNOWN", `${diagnosticValue(anchor.relation)} is not a relation`);
     return [BigInt(ANCHOR_ARMS.Relative), actorIdentityValue(anchor.target), BigInt(relation)];
   }
   if (anchor.kind === "Align") {
-    const axis = AXIS_ARMS[anchor.axis];
-    if (axis === undefined) fail("AXIS_UNKNOWN", `${anchor.axis} is not an axis`);
+    const axis = AXIS_ARMS.get(anchor.axis);
+    if (axis === undefined) fail("AXIS_UNKNOWN", `${diagnosticValue(anchor.axis)} is not an axis`);
     return [BigInt(ANCHOR_ARMS.Align), actorIdentityValue(anchor.target), BigInt(axis)];
   }
-  return fail("ANCHOR_ARM_UNKNOWN", `${String(anchor.kind)} is not an anchor arm`);
+  return fail("ANCHOR_ARM_UNKNOWN", `${diagnosticValue(anchor.kind)} is not an anchor arm`);
 }
 
 function anchorFromValue(value) {
@@ -226,33 +238,40 @@ function anchorFromValue(value) {
   }
   if (!Array.isArray(value) || value.length !== 3) fail("ANCHOR_SHAPE", "an anchor arm is a three-part sequence");
   const target = actorIdentityFromValue(value[1]);
-  const nameFor = (table, tag) => Object.keys(table).find((name) => BigInt(table[name]) === tag);
+  const nameFor = (table, tag) => [...table].find(([, value]) => BigInt(value) === tag)?.[0];
   if (value[0] === BigInt(ANCHOR_ARMS.Relative)) {
     const relation = nameFor(RELATION_ARMS, value[2]);
-    if (relation === undefined) fail("RELATION_UNKNOWN", `relation tag ${value[2]} is unassigned`);
+    if (relation === undefined) fail("RELATION_UNKNOWN", `relation tag ${diagnosticValue(value[2])} is unassigned`);
     return { kind: "Relative", target, relation };
   }
   if (value[0] === BigInt(ANCHOR_ARMS.Align)) {
     const axis = nameFor(AXIS_ARMS, value[2]);
-    if (axis === undefined) fail("AXIS_UNKNOWN", `axis tag ${value[2]} is unassigned`);
+    if (axis === undefined) fail("AXIS_UNKNOWN", `axis tag ${diagnosticValue(value[2])} is unassigned`);
     return { kind: "Align", target, axis };
   }
-  return fail("ANCHOR_ARM_UNKNOWN", `anchor tag ${value[0]} is unassigned`);
+  return fail("ANCHOR_ARM_UNKNOWN", `anchor tag ${diagnosticValue(value[0])} is unassigned`);
+}
+
+function integer(value, key) {
+  if (typeof value !== "bigint" && !Number.isSafeInteger(value)) {
+    fail("NOT_INTEGER", `${key} must be a bigint or a safe integer`);
+  }
+  return typeof value === "bigint" ? value : BigInt(value);
 }
 
 function signed32(value, key) {
-  const number = typeof value === "bigint" ? value : BigInt(value);
+  const number = integer(value, key);
   if (number < -(2n ** 31n) || number > 2n ** 31n - 1n) fail("OUT_OF_RANGE", `${key} does not fit an i32`);
   return number;
 }
 
 function unsigned32(value, key) {
-  const number = typeof value === "bigint" ? value : BigInt(value);
+  const number = integer(value, key);
   if (number < 0n || number > 2n ** 32n - 1n) fail("OUT_OF_RANGE", `${key} does not fit a u32`);
   return number;
 }
 
-/** Builds the complete presentation value. Optional members are keys, present or absent. */
+/** Encodes only the supplied axes; null clears an optional axis. */
 export function presentationValue(presentation) {
   if (presentation === null || typeof presentation !== "object") {
     fail("PRESENTATION_SHAPE", "a Presentation is an object");
@@ -261,10 +280,11 @@ export function presentationValue(presentation) {
   for (const name of Object.keys(presentation)) {
     if (!known.includes(name)) fail("PRESENTATION_UNEXPECTED", `a Presentation carries no \`${name}\``);
   }
-  if (typeof presentation.collapsed !== "boolean") {
-    fail("PRESENTATION_COLLAPSED", "collapsed is required; a boolean has no absent state");
+  if (presentation.collapsed !== undefined && typeof presentation.collapsed !== "boolean") {
+    fail("PRESENTATION_COLLAPSED", "collapsed, when supplied, is a boolean");
   }
-  const value = { collapsed: presentation.collapsed };
+  const value = Object.fromEntries(Object.entries(presentation).filter(([, axis]) => axis === null));
+  if (presentation.collapsed !== undefined) value.collapsed = presentation.collapsed;
   const present = (name) => presentation[name] !== undefined && presentation[name] !== null;
   if (present("anchor")) value.anchor = anchorValue(presentation.anchor);
   if (present("board")) {
@@ -299,15 +319,16 @@ export function presentationFromValue(value) {
   if (value === null || typeof value !== "object" || Array.isArray(value)) {
     fail("PRESENTATION_SHAPE", "a Presentation is an object");
   }
-  if (typeof value.collapsed !== "boolean") fail("PRESENTATION_COLLAPSED", "collapsed is required");
-  const out = { collapsed: value.collapsed };
-  if (value.anchor !== undefined) out.anchor = anchorFromValue(value.anchor);
-  if (value.board !== undefined) out.board = { ...value.board };
-  if (value.fixed !== undefined) out.fixed = { x: value.fixed.x, y: value.fixed.y };
+  if (value.collapsed !== undefined && typeof value.collapsed !== "boolean") fail("PRESENTATION_COLLAPSED", "collapsed, when supplied, is a boolean");
+  const out = Object.fromEntries(["label", "group", "anchor", "fixed", "size", "board", "view"].filter(name => value[name] === null).map(name => [name, null]));
+  if (value.collapsed !== undefined) out.collapsed = value.collapsed;
+  if (value.anchor != null) out.anchor = anchorFromValue(value.anchor);
+  if (value.board != null) out.board = { ...value.board };
+  if (value.fixed != null) out.fixed = { x: value.fixed.x, y: value.fixed.y };
   if (value.group !== undefined) out.group = value.group;
   if (value.label !== undefined) out.label = value.label;
-  if (value.size !== undefined) out.size = { h: value.size.h, w: value.size.w };
-  if (value.view !== undefined) out.view = { kind: value.view.kind, config: value.view.config };
+  if (value.size != null) out.size = { h: value.size.h, w: value.size.w };
+  if (value.view != null) out.view = { kind: value.view.kind, config: value.view.config };
   return out;
 }
 
@@ -319,36 +340,6 @@ export function presentationFromValue(value) {
  */
 const SCOPE_ROLE_TAGS = Object.freeze({ Concrete: 1n, Template: 2n });
 
-/**
- * One boundary binding — `{ inner: [actor, port], outer }`.
- *
- * The inner position reuses the endpoint carrier `UpsertEdge` publishes, unchanged. Spelling
- * "an actor's port" two ways would let the two drift, and the moment they drift one target has two
- * byte strings.
- */
-function scopeBindingValue(binding, label) {
-  if (binding === null || typeof binding !== "object") fail("BINDING_SHAPE", `${label} is a binding`);
-  const { inner, outer } = binding;
-  if (typeof outer !== "string") fail("BINDING_OUTER", `${label}.outer is carried as a String`);
-  return { inner: endpointValue(inner, `${label}.inner`), outer };
-}
-
-function scopeBindingFromValue(value, label) {
-  if (value === null || typeof value !== "object") fail("BINDING_SHAPE", `${label} is a binding`);
-  if (typeof value.outer !== "string") fail("BINDING_OUTER", `${label}.outer is carried as a String`);
-  return { inner: endpointFromValue(value.inner, `${label}.inner`), outer: value.outer };
-}
-
-/**
- * One direction of a boundary, ordered by the outer name's raw UTF-8 bytes.
- *
- * **Not by the encoded bytes of the whole binding.** Each direction is a map keyed by the outer
- * port name, so it is ordered by that key; a length prefix compares first in the encoded
- * form, which would order `tick` before `event` while any receiver rebuilding the map hands back
- * `event` before `tick` — a round trip that does not close. Sorting here rather than trusting the
- * caller's order is deliberate: canonical order is a property of the value, and a caller that
- * built the list in another order still means the same boundary.
- */
 /** Lexicographic order on two byte strings, so the rule is about the bytes themselves. */
 function compareBytes(left, right) {
   for (let index = 0; index < Math.min(left.length, right.length); index += 1) {
@@ -357,88 +348,53 @@ function compareBytes(left, right) {
   return left.length - right.length;
 }
 
-function boundaryDirectionValue(bindings, label) {
-  if (!Array.isArray(bindings)) fail("BOUNDARY_DIRECTION", `${label} is a sequence of bindings`);
-  const values = bindings.map((binding, index) => scopeBindingValue(binding, `${label}[${index}]`));
-  const seen = new Set();
-  for (const value of values) {
-    if (seen.has(value.outer)) {
-      fail("BOUNDARY_DUPLICATE", `${label} carries the outer name ${value.outer} twice`);
-    }
-    seen.add(value.outer);
-  }
-  const encoder = new TextEncoder();
-  return values.sort((left, right) => compareBytes(encoder.encode(left.outer), encoder.encode(right.outer)));
-}
-
-/**
- * `ScopeDeclaration { role, boundary }` — what `UpsertScope` carries.
- *
- * The scope's contents are not in it. Actors and edges under a prototype are ordinary
- * declarations whose scope address happens to sit beneath it, which is the whole reason stage
- * one of self-modification needs no mutation machinery of its own.
- */
+/** What UpsertScope carries; the daemon derives ports from the child actors. */
 export function scopeDeclarationValue(declaration) {
   if (declaration === null || typeof declaration !== "object") {
     fail("SCOPE_DECLARATION_SHAPE", "a ScopeDeclaration is an object");
   }
   for (const name of Object.keys(declaration)) {
-    if (name !== "role" && name !== "boundary") {
-      fail("SCOPE_DECLARATION_UNEXPECTED", `a ScopeDeclaration carries no \`${name}\``);
-    }
+    if (name !== "role") fail("SCOPE_DECLARATION_UNEXPECTED", `a ScopeDeclaration carries no \`${name}\``);
   }
   const tag = SCOPE_ROLE_TAGS[declaration.role];
-  if (tag === undefined) fail("SCOPE_ROLE_UNKNOWN", `no scope role is spelled ${String(declaration.role)}`);
-  const boundary = declaration.boundary;
-  if (boundary === null || typeof boundary !== "object") {
-    fail("SCOPE_BOUNDARY_SHAPE", "a ScopeBoundary is an object of two directions");
-  }
-  return {
-    boundary: {
-      inlets: boundaryDirectionValue(boundary.inlets, "inlets"),
-      outlets: boundaryDirectionValue(boundary.outlets, "outlets"),
-    },
-    role: tag,
-  };
+  if (tag === undefined) fail("SCOPE_ROLE_UNKNOWN", `unknown scope role ${diagnosticValue(declaration.role)}`);
+  return { role: tag };
 }
 
-/** Reads a scope declaration back into the shape it was built from. */
+/** Reads the role without accepting additional declaration fields. */
 export function scopeDeclarationFromValue(value) {
   if (value === null || typeof value !== "object") {
     fail("SCOPE_DECLARATION_SHAPE", "a ScopeDeclaration is an object");
   }
-  const role = Object.keys(SCOPE_ROLE_TAGS).find((name) => SCOPE_ROLE_TAGS[name] === value.role);
-  if (role === undefined) fail("SCOPE_ROLE_UNKNOWN", `scope role tag ${String(value.role)} is unassigned`);
-  const boundary = value.boundary;
-  if (boundary === null || typeof boundary !== "object") {
-    fail("SCOPE_BOUNDARY_SHAPE", "a ScopeBoundary is an object of two directions");
+  for (const name of Object.keys(value)) {
+    if (name !== "role") fail("SCOPE_DECLARATION_UNEXPECTED", `a ScopeDeclaration carries no \`${name}\``);
   }
-  const direction = (list, label) => {
-    if (!Array.isArray(list)) fail("BOUNDARY_DIRECTION", `${label} is a sequence of bindings`);
-    const bindings = list.map((binding, index) => scopeBindingFromValue(binding, `${label}[${index}]`));
-    const encoder = new TextEncoder();
-    let previous = null;
-    for (const binding of bindings) {
-      const current = encoder.encode(binding.outer);
-      if (previous !== null && compareBytes(previous, current) >= 0) {
-        fail(
-          "BOUNDARY_NOT_CANONICAL",
-          `${label} is not in the outer name's UTF-8 order, or repeats one: ${binding.outer}`,
-        );
-      }
-      previous = current;
-    }
-    return bindings;
-  };
-  return {
-    role,
-    boundary: {
-      inlets: direction(boundary.inlets, "inlets"),
-      outlets: direction(boundary.outlets, "outlets"),
-    },
-  };
+  const role = Object.keys(SCOPE_ROLE_TAGS).find(name => SCOPE_ROLE_TAGS[name] === value.role);
+  if (role === undefined) fail("SCOPE_ROLE_UNKNOWN", `scope role tag ${diagnosticValue(value.role)} is unassigned`);
+  return { role };
 }
 
+/**
+ * The edge key an edge declaration is placed at — `EdgeKey { from, to, ordinal }`.
+ *
+ * **A projection, not a second statement.** The key is the declaration's three identity members
+ * and nothing else: `attrs` is not in the key, so changing an attribute leaves the same edge.
+ * Supplying the key and the declaration separately would state the same three things twice, so
+ * this derives the key and the codec checks any supplied key against it.
+ */
+/**
+ * `Export { roles, operations, surface }` — what `UpsertExportMount` carries.
+ *
+ * **`roles` is a typed partial record, not a tag map.** The four roles are a closed set, where
+ * each is a position and an unbound role is that position's absence.
+ *
+ * **An absent role is a value, not "leave it alone".** The mutation carries a complete `Export`,
+ * unlike `SetPresentation`, where an omitted axis leaves the stored value unchanged.
+ *
+ * All four positions carry the same endpoint `UpsertEdge` publishes: `request` takes a live
+ * child `input` boundary ref and the other three take read-only observation refs, enforced by
+ * plan validation rather than a separate endpoint carrier.
+ */
 const EXPORT_ROLES = Object.freeze(["error", "progress", "request", "result"]);
 
 export function exportDeclarationValue(declaration) {
@@ -447,7 +403,7 @@ export function exportDeclarationValue(declaration) {
   }
   for (const name of Object.keys(declaration)) {
     if (name !== "roles" && name !== "operations" && name !== "surface") {
-      fail("EXPORT_DECLARATION_UNEXPECTED", `Export is closed to roles, operations and surface; it carries no \`${name}\``);
+      fail("EXPORT_DECLARATION_UNEXPECTED", `Export accepts only roles, operations and surface. Unknown field \`${name}\`.`);
     }
   }
   const roles = declaration.roles;
@@ -493,18 +449,13 @@ export function exportDeclarationFromValue(value) {
 /**
  * `Annotation { kind, refs, body }` — what `UpsertAnnotation` carries.
  *
- * **There is no `placement` axis, and its absence is deliberate rather than pending.** The value
- * space has not come down from the graph-model spec (`plan`'s `AnnotationPlacement` is
- * `unimplemented!`, which is the same fact said twice). The position is not filled with opaque
- * bytes or a free-form value: a field whose shape is undecided is one for
- * which a vector proving two languages read it alike **cannot be written at all**. So the axis is
- * left out rather than invented, and a body carrying a `placement` key is refused as an
- * unpublished key.
+ * `Annotation` carries no `placement` axis, and a body carrying a `placement` key is refused as
+ * an unpublished key.
  *
  * `refs` is a set, so its canonical order is the elements' encoded bytes and a
  * repeated ref is a caller's mistake rather than something to collapse.
  */
-const ANNOTATION_KIND_TAGS = Object.freeze({ Note: 1, Backdrop: 2 });
+const ANNOTATION_KINDS = new Map(AnnotationKind.map(({ name, tag }) => [name, tag]));
 
 /**
  * The ceilings the ref ordering is derived under, when a caller supplies none.
@@ -528,11 +479,11 @@ export function annotationDeclarationValue(declaration, resourceCeilings = ORDER
   }
   for (const name of Object.keys(declaration)) {
     if (name !== "kind" && name !== "refs" && name !== "body") {
-      fail("ANNOTATION_DECLARATION_UNEXPECTED", `an Annotation carries no \`${name}\`; the placement axis is unpublished, not omitted here`);
+      fail("ANNOTATION_DECLARATION_UNEXPECTED", `Annotation has no field named \`${name}\`. Placement is not a published Annotation field.`);
     }
   }
-  const tag = ANNOTATION_KIND_TAGS[declaration.kind];
-  if (tag === undefined) fail("ANNOTATION_KIND_UNKNOWN", `${String(declaration.kind)} is not an annotation kind`);
+  const tag = ANNOTATION_KINDS.get(declaration.kind);
+  if (tag === undefined) fail("ANNOTATION_KIND_UNKNOWN", `${diagnosticValue(declaration.kind)} is not an annotation kind`);
   if (typeof declaration.body !== "string") fail("ANNOTATION_BODY", "an annotation body is text");
   if (!Array.isArray(declaration.refs)) fail("ANNOTATION_REFS_SHAPE", "refs is a set of plan actor keys");
   return {
@@ -547,8 +498,8 @@ export function annotationDeclarationFromValue(value) {
   if (value === null || typeof value !== "object" || Array.isArray(value)) {
     fail("ANNOTATION_DECLARATION_SHAPE", "an Annotation is an object of kind, refs and body");
   }
-  const kind = Object.keys(ANNOTATION_KIND_TAGS).find((name) => BigInt(ANNOTATION_KIND_TAGS[name]) === value.kind);
-  if (kind === undefined) fail("ANNOTATION_KIND_UNKNOWN", `annotation kind tag ${value.kind} is unassigned`);
+  const kind = [...ANNOTATION_KINDS].find(([, tag]) => BigInt(tag) === value.kind)?.[0];
+  if (kind === undefined) fail("ANNOTATION_KIND_UNKNOWN", `annotation kind tag ${diagnosticValue(value.kind)} is unassigned`);
   if (typeof value.body !== "string") fail("ANNOTATION_BODY", "an annotation body is text");
   if (!Array.isArray(value.refs)) fail("ANNOTATION_REFS_SHAPE", "refs is a set of plan actor keys");
   return { kind, refs: value.refs.map((ref) => actorIdentityFromValue(ref)), body: value.body };
@@ -568,7 +519,7 @@ export function edgeKeyValue(key) {
   const { from, to, ordinal } = key;
   for (const name of Object.keys(key)) {
     if (!["from", "to", "ordinal"].includes(name)) {
-      fail("EDGE_KEY_UNEXPECTED", `an EdgeKey carries no \`${name}\`; attrs in particular is not in the key`);
+      fail("EDGE_KEY_UNEXPECTED", `EdgeKey has no field named \`${name}\`. In particular, attrs is not part of the key.`);
     }
   }
   if (!Number.isSafeInteger(ordinal) || ordinal < 0 || ordinal > 0xffff) {
@@ -580,7 +531,7 @@ export function edgeKeyValue(key) {
 /** Reads an edge key back. */
 export function edgeKeyFromValue(value) {
   if (!Array.isArray(value)) fail("EDGE_KEY_SHAPE", "an EdgeKey is a tagged sequence");
-  if (value[0] === 2n) fail("EDGE_KEY_ARM", "an authored edge address never names the Outcome arm");
+  if (value[0] === 2n) fail("EDGE_KEY_ARM", "an authored wire address cannot use the Outcome arm");
   if (value[0] !== 1n || value.length !== 4) {
     fail("EDGE_KEY_SHAPE", "an EdgeKey is a tagged sequence");
   }
@@ -591,8 +542,12 @@ export function edgeKeyFromValue(value) {
   };
 }
 
+export function isWireOrdinal(raw) {
+  return typeof raw === "bigint" && raw >= 0n && raw <= 0xffffn;
+}
+
 function readOrdinal(raw) {
-  if (typeof raw !== "bigint" || raw < 0n || raw > 0xffffn) fail("ORDINAL_WIDTH", "an ordinal is a u16");
+  if (!isWireOrdinal(raw)) fail("ORDINAL_WIDTH", "an ordinal is a u16");
   return Number(raw);
 }
 
@@ -602,9 +557,7 @@ function readOrdinal(raw) {
  * **The actor is the plan key, with no arm tag in front of it.** The pair is defined over
  * `PlanActorKey` rather than over an address, so an endpoint names an actor directly.
  * That costs nothing: a plan actor key is author-chosen (`{local, scope}`), so an actor declared
- * earlier in the same epoch already has its key and never needs an epoch-local forward
- * reference. The SDK's `EdgeDeclaration<D>` parameterizes endpoints by the address domain and
- * so says otherwise; the surface is what is behind here, not the wire.
+ * earlier in the same edit already has its key and is named by it like any other.
  */
 function endpointValue(endpoint, label) {
   if (endpoint === null || typeof endpoint !== "object") fail("ENDPOINT_SHAPE", `${label} is a port pair`);
@@ -641,17 +594,13 @@ function preprocessSteps(value) {
   return value.map(step => {
     if (!step || typeof step !== "object" || Array.isArray(step)
       || Object.keys(step).length !== 2 || !Object.hasOwn(step, "kind") || !Object.hasOwn(step, "config")) {
-      fail("EDGE_PREPROCESS_STEP", "preprocess step requires kind and config");
+      fail("EDGE_PREPROCESS_STEP", "each preprocessing step in preprocess requires kind and config");
     }
     if (!PREPROCESS_KINDS.includes(step.kind)) {
-      fail("EDGE_PREPROCESS_STEP", `unknown preprocess kind ${String(step.kind)}`);
+      fail("EDGE_PREPROCESS_STEP", `unknown preprocess kind ${diagnosticValue(step.kind)}`);
     }
     if (!step.config || typeof step.config !== "object" || Array.isArray(step.config) || step.config instanceof Uint8Array) {
       fail("EDGE_PREPROCESS_CONFIG", "preprocess config must be an object");
-    }
-    if (step.kind === "flatten") {
-      const issue = flattenConfigIssue(step.config);
-      if (issue) fail("EDGE_PREPROCESS_CONFIG", issue);
     }
     return { config: step.config, kind: step.kind };
   });
@@ -659,7 +608,7 @@ function preprocessSteps(value) {
 function edgeAttributeKeys(attrs) {
   if (!attrs || typeof attrs !== "object" || Array.isArray(attrs) || attrs instanceof Uint8Array) fail("EDGE_ATTRS_SHAPE", "EdgeAttrs is an object");
   for (const name of Object.keys(attrs)) if (!["delay", "policy", "preprocess"].includes(name)) {
-    fail("EDGE_ATTRS_UNEXPECTED", `EdgeAttrs carries no ${name}`);
+    fail("EDGE_ATTRS_UNEXPECTED", `EdgeAttrs has no field named ${name}`);
   }
 }
 function edgeAttributesValue(attrs) {
@@ -702,10 +651,10 @@ export function reducedRatioValue(ratio, key) {
   }
   const num = readUnsigned(ratio.num, "num");
   const den = readUnsigned(ratio.den, "den");
-  if (den === 0n) fail("RATIO_DENOMINATOR_ZERO", `den is NonZero; ${key} over zero names no quantity`);
+  if (den === 0n) fail("RATIO_DENOMINATOR_ZERO", `${key} requires a nonzero denominator (den is NonZero)`);
   const divisor = num === 0n ? den : greatestCommonDivisor(num, den);
   if (divisor !== 1n) {
-    fail("RATIO_NOT_IRREDUCIBLE", `${num}/${den} reduces, and a reducible pair would give one ${key} two byte strings`);
+    fail("RATIO_NOT_IRREDUCIBLE", `${num}/${den} must be in lowest terms so that each ${key} has a single byte encoding`);
   }
   return { den, num };
 }
@@ -740,11 +689,18 @@ function readUnsigned(raw, label) {
   return raw;
 }
 
+/**
+ * `WirePolicy { delivery, capacity: Option<PositiveCapacity> }`.
+ *
+ * An omitted capacity leaves the key absent on the wire. Its effective limit is 64.
+ * A capacity is positive — `PositiveCapacity` has no zero constructor — so a zero is refused rather
+ * than read as "none".
+ */
 function policyValue(policy) {
   if (policy === null || typeof policy !== "object") fail("POLICY_SHAPE", "a WirePolicy is an object");
   for (const name of Object.keys(policy)) {
     if (name !== "delivery" && name !== "capacity") {
-      fail("POLICY_UNEXPECTED", `a WirePolicy carries delivery and capacity, not \`${name}\``);
+      fail("POLICY_UNEXPECTED", `unknown WirePolicy field \`${name}\`. WirePolicy accepts only delivery and capacity.`);
     }
   }
   const value = {};
@@ -774,7 +730,7 @@ function deliveryValue(delivery) {
     const tag = DELIVERY_ARMS[delivery];
     if (tag === undefined) fail("DELIVERY_ARM_UNKNOWN", `${delivery} is not a delivery mode`);
     if (delivery === "BestEffort") {
-      fail("DELIVERY_SHED_MISSING", "BestEffort carries a Shed; the other two have no Shed field at all");
+      fail("DELIVERY_SHED_MISSING", "BestEffort requires a Shed. The other two delivery modes take no Shed field.");
     }
     return BigInt(tag);
   }
@@ -785,7 +741,7 @@ function deliveryValue(delivery) {
     fail("DELIVERY_SHED_UNEXPECTED", "only BestEffort carries a Shed");
   }
   const shed = SHED_ARMS[delivery.onFull];
-  if (shed === undefined) fail("SHED_ARM_UNKNOWN", `${delivery.onFull} is not a Shed`);
+  if (shed === undefined) fail("SHED_ARM_UNKNOWN", `${diagnosticValue(delivery.onFull)} is not a Shed`);
   return [BigInt(DELIVERY_ARMS.BestEffort), BigInt(shed)];
 }
 
@@ -800,10 +756,10 @@ function deliveryFromValue(value) {
   }
   if (!Array.isArray(value) || value.length !== 2) fail("DELIVERY_SHAPE", "a delivery mode is a tag or [tag, shed]");
   if (value[0] !== BigInt(DELIVERY_ARMS.BestEffort)) {
-    fail("DELIVERY_SHED_UNEXPECTED", `delivery tag ${value[0]} carries no Shed`);
+    fail("DELIVERY_SHED_UNEXPECTED", `delivery tag ${diagnosticValue(value[0])} carries no Shed`);
   }
   const onFull = nameFor(SHED_ARMS, value[1]);
-  if (onFull === undefined) fail("SHED_ARM_UNKNOWN", `shed tag ${value[1]} is unassigned`);
+  if (onFull === undefined) fail("SHED_ARM_UNKNOWN", `shed tag ${diagnosticValue(value[1])} is unassigned`);
   return { mode: "BestEffort", onFull };
 }
 
@@ -831,7 +787,7 @@ const REJECTION_FIELDS = Object.freeze(["code", "message", "hint", "at"]);
 /**
  * The value of an accepted result.
  *
- * `fact` is `undefined` for the commands that produce none, and then the value is the bare tag.
+ * `fact` is `undefined` for an acceptance that carries none, and then the value is the bare tag.
  */
 export function acceptedResultValue(fact) {
   if (fact === undefined) return BigInt(COMMAND_RESULT_ARMS.Accepted);
@@ -851,10 +807,10 @@ export function rejectedResultValue(rejection) {
   if ("reason" in rejection) {
     fail(
       "REJECTION_CARRIES_REASON",
-      "the reason is computed from the code, so the wire carries the other four; a reason on the wire gives a derived value an independent position",
+      "Omit reason. The decoder derives it from code.",
     );
   }
-  if (rejection.code === undefined) fail("REJECTION_CODE_MISSING", "a rejection names its code");
+  if (rejection.code === undefined) fail("REJECTION_CODE_MISSING", "a rejection requires a code");
 
   const value = {};
   for (const field of REJECTION_FIELDS) {

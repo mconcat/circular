@@ -76,13 +76,6 @@ impl ProductOutboxCustody {
 pub struct ProductCustodySnapshot {
     pub approval_requests: std::collections::BTreeMap<EffectId, EncodedPayload>,
     outboxes: Vec<(EffectId, ProductOutboxCustody)>,
-    pub checkpoints: Vec<crate::TransactionCheckpoint<crate::ProductTransaction>>,
-    settled_outboxes: Vec<(
-        EffectId,
-        ProductOutboxRequest,
-        crate::TransactionOutboxPhase,
-        EncodedPayload,
-    )>,
 }
 impl ProductCustodySnapshot {
     /// Immutable validated key/request pairs. Callers may clone observations,
@@ -91,50 +84,18 @@ impl ProductCustodySnapshot {
         &self.outboxes
     }
 
-    pub fn settled_outboxes(
-        &self,
-    ) -> &[(
-        EffectId,
-        ProductOutboxRequest,
-        crate::TransactionOutboxPhase,
-        EncodedPayload,
-    )] {
-        &self.settled_outboxes
-    }
-
     pub fn read(
         snapshot: &crate::SqliteJournalSnapshot,
     ) -> Result<Self, crate::SqliteJournalError> {
-        Self::read_from(snapshot, false)
-    }
-
-    pub fn read_from(
-        snapshot: &crate::SqliteJournalSnapshot,
-        after_horizon: bool,
-    ) -> Result<Self, crate::SqliteJournalError> {
-        Self::read_from_source(snapshot, after_horizon, None)
-    }
-
-    pub(crate) fn read_from_source(
-        snapshot: &crate::SqliteJournalSnapshot,
-        after_horizon: bool,
-        source: Option<&crate::SqliteJournal>,
-    ) -> Result<Self, crate::SqliteJournalError> {
         let invalid = |detail: String| crate::SqliteJournalError::Integrity { detail };
-        let mut model = if after_horizon {
-            crate::RecoveredTransactionModel::<crate::ProductTransaction>::empty_after_horizon()
-        } else {
+        let mut model =
             crate::RecoveredTransactionModel::<crate::ProductTransaction>::empty_for_journal_replay(
-            )
-        };
+            );
         let mut fold = CustodyFold::default();
         let mut reader = crate::ProductJournalReader::default();
         for entry in snapshot.entries() {
-            let transaction = match source {
-                Some(source) => reader.read_at(source, entry.sequence().get(), entry.payload())?,
-                None => reader.read_entry(entry)?,
-            };
-            fold.observe(entry, &transaction)?;
+            let transaction = reader.read_entry(entry)?;
+            fold.observe_operations(&transaction).map_err(invalid)?;
             model = model
                 .fold_committed(transaction)
                 .map_err(|e| invalid(format!("custody fold: {e:?}")))?
@@ -148,44 +109,10 @@ impl ProductCustodySnapshot {
 pub struct CustodyFold {
     requests:
         std::collections::BTreeMap<EffectId, (ProductOutboxRequest, crate::TransactionOutboxPhase)>,
-    delivered: std::collections::BTreeMap<EffectId, (EncodedPayload, EncodedPayload)>,
     approval_requests: std::collections::BTreeMap<EffectId, EncodedPayload>,
 }
 
 impl CustodyFold {
-    pub fn observe(
-        &mut self,
-        entry: &crate::SqliteJournalEntry,
-        transaction: &crate::StoreTransaction<crate::ProductTransaction>,
-    ) -> Result<(), crate::SqliteJournalError> {
-        use crate::JournalProjection;
-        let invalid = |detail: String| crate::SqliteJournalError::Integrity { detail };
-        for record in crate::ArrivalProjection::new()
-            .project(transaction)
-            .map_err(|e| crate::ProductJournalCodec.projection_error(entry, transaction, e))?
-        {
-            self.observe_record(&record);
-        }
-        self.observe_operations(transaction).map_err(invalid)
-    }
-
-    pub fn observe_record(&mut self, record: &crate::Record<crate::ProductStore>) {
-        if let crate::Record::Boundary(boundary) = record {
-            let crate::BoundaryFact::Arrival { origin, .. } = boundary.fact() else {
-                return;
-            };
-            if let crate::ArrivalOrigin::EffectOutcome {
-                effect,
-                term,
-                outcome,
-            } = origin.as_ref()
-            {
-                self.delivered
-                    .insert(effect.clone(), (term.clone(), outcome.clone()));
-            }
-        }
-    }
-
     pub fn observe_operations(
         &mut self,
         transaction: &crate::StoreTransaction<crate::ProductTransaction>,
@@ -221,21 +148,6 @@ impl CustodyFold {
     ) -> Result<ProductCustodySnapshot, crate::SqliteJournalError> {
         let invalid = |detail: String| crate::SqliteJournalError::Integrity { detail };
         let requests = &self.requests;
-        let delivered = &self.delivered;
-        for (key, (term, boundary_outcome)) in delivered {
-            if let Some(outcome) = model.outcome(key) {
-                let (request, _) = requests
-                    .get(key)
-                    .ok_or_else(|| invalid("settled effect lacks its original request".into()))?;
-                let expected_term = circular_runtime::try_encode_term(&request.term)
-                    .map_err(|e| invalid(format!("settled term: {e:?}")))?;
-                if outcome != boundary_outcome || term.body() != expected_term {
-                    return Err(invalid(
-                        "durable outbox settlement conflicts with its terminal Boundary".into(),
-                    ));
-                }
-            }
-        }
         let outboxes = model
             .open_outboxes()
             .map(|(key, row)| {
@@ -253,21 +165,7 @@ impl CustodyFold {
             .collect::<Result<_, crate::SqliteJournalError>>()?;
         Ok(ProductCustodySnapshot {
             approval_requests: self.approval_requests.clone(),
-            settled_outboxes: requests
-                .iter()
-                .filter(|(key, _)| !delivered.contains_key(*key))
-                .filter_map(|(key, (request, phase))| {
-                    model
-                        .outcome(key)
-                        .cloned()
-                        .map(|outcome| (key.clone(), request.clone(), *phase, outcome))
-                })
-                .collect(),
             outboxes,
-            checkpoints: model
-                .current_checkpoints()
-                .map(|(_, row)| row.clone())
-                .collect(),
         })
     }
 }

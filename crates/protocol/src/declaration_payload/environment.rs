@@ -2,9 +2,7 @@
 use circular_core::{Ceilings, Value, decode};
 
 #[cfg(test)]
-use super::epoch::decode_begin_epoch;
-#[cfg(test)]
-use crate::scope_identity::AddressContext;
+use super::edit::decode_edit;
 use crate::wire_value::{PayloadRejection, bytes_of, exhausted, object_from_value, take};
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -129,7 +127,7 @@ mod replace_environment_tests {
     }
 
     #[test]
-    fn the_environment_carrier_is_the_one_begin_epoch_uses() {
+    fn the_environment_carrier_is_the_one_an_edit_uses() {
         let replaced = decode_replace_authoring_environment(
             &body(vec![("replacement", environment(0xb1))]),
             CEILINGS,
@@ -137,21 +135,18 @@ mod replace_environment_tests {
         .expect("decodes")
         .replacement;
 
-        let begin = encode(
+        let edit = encode(
             &Value::Object(
                 ObjectValue::try_from_entries([
+                    ("commands".to_owned(), Value::Array(Vec::new())),
                     ("commit_id".to_owned(), Value::bytes(vec![0xaa])),
                     ("expected_environment".to_owned(), environment(0xb1)),
-                    ("expected_revision".to_owned(), Value::Int(1)),
                     (
                         "scope".to_owned(),
-                        Value::Array(vec![
+                        Value::Array(vec![Value::Array(vec![
                             Value::Int(1),
-                            Value::Array(vec![Value::Array(vec![
-                                Value::Int(1),
-                                Value::String("root".to_owned()),
-                            ])]),
-                        ]),
+                            Value::String("root".to_owned()),
+                        ])]),
                     ),
                 ])
                 .expect("four keys"),
@@ -159,7 +154,7 @@ mod replace_environment_tests {
             CEILINGS,
         )
         .expect("encodes");
-        let expected = decode_begin_epoch(&begin, AddressContext::Mutation, CEILINGS)
+        let expected = decode_edit(&edit, CEILINGS)
             .expect("decodes")
             .expected_environment;
 

@@ -1,4 +1,13 @@
 
+use crate::actor_catalog::{CreateAdmissionArm, CreateInputState};
+use crate::authoring_assembly::verb::ContentKind;
+use crate::execution_profile::{
+    ProductCapabilityAuthority, ProductCapabilityCondition, ProductCapabilityDecisionArm,
+    ProductCapabilitySubjectArm,
+};
+use circular_actors::approval_config::APPROVAL_VALUES;
+use circular_actors::config::{ConfigConstraintArm, CreateInputRelationArm, RequiredArm};
+use circular_actors::{GraphPresentationRole, IntervalDomain, TextDomain};
 use circular_core::{
     BaseShape, Boundary, BuiltinObservationName, Ceilings, MAX_REASSEMBLED_BODY_BYTES,
     MAX_SEGMENT_BODY_BYTES,
@@ -7,23 +16,31 @@ use circular_expr::EvalMode;
 use circular_protocol::actor_events::{
     ActorHealthReasonCode, ActorHealthState, ApprovalDecisionKind,
 };
+use circular_protocol::boundary_port::BoundaryActivationRejection;
 use circular_protocol::dead_letter::DeadLetterReasonKind;
-use circular_protocol::declaration_payload::PreprocessKind;
+use circular_protocol::declaration_payload::{
+    AnnotationKind, Axis, PreprocessKind, Relation, WirePolicy,
+};
 use circular_protocol::lifecycle::LifecycleWord;
+use circular_protocol::move_to_scope::MoveToScopeRejection;
+use circular_protocol::port_type::{PORT_OBJECT_MAX_FIELDS, PORT_SHAPE_MAX_DEPTH};
 use circular_protocol::rejection_code::RejectionReason;
 use circular_protocol::subscription_payload::{
     FrameOrigin, SubscriptionEndReasonArm, SubscriptionFrameArm,
 };
-use circular_protocol::timeline::TimelineMarkKind;
+use circular_protocol::timeline::{TIMELINE_MAX_BINS, TimelineMarkKind};
 use circular_protocol::{
-    DeclarationVerb, KindRegistration, Partition, RESERVED_CAPABILITY_PARTITION_TAG,
-    RESERVED_CAPABILITY_VERB_TAG_COUNT, RESERVED_CAPABILITY_VERB_TAG_FIRST, StableVerb,
-    partition_tag, verb_tag,
+    DeclarationVerb, LifecycleAccepted, MAX_LIVE_CORRELATIONS, Partition, PauseMode,
+    RESERVED_CAPABILITY_PARTITION_TAG, RESERVED_CAPABILITY_VERB_TAG_COUNT,
+    RESERVED_CAPABILITY_VERB_TAG_FIRST, StableVerb, partition_tag, verb_tag,
 };
+use circular_runtime::harness_session::SESSION_EVENT_FORMS;
+use circular_transport::{Exit, OWNER_LOCAL_SOCKET_NAME};
 use serde_json::{Map, Value, json};
 
 pub const MODULE: &str = "sdk/typescript/packages/protocol/src/tables.generated.js";
 pub const TYPES: &str = "sdk/typescript/packages/protocol/src/tables.generated.d.ts";
+pub const AGENT_REFERENCE: &str = "reference/actors/agent.md";
 
 pub const REGENERATE: &str = "cargo run --locked -p engine --example closed_tables";
 
@@ -56,6 +73,9 @@ fn verb_name(verb: StableVerb) -> String {
 
 fn tables() -> Vec<(&'static str, Value)> {
     vec![
+        ("ActorType", circular_core::ActorType::ALL.into_iter().map(|actor| json!({
+            "name": actor.as_str(), "tag": actor.tag()
+        })).collect()),
         (
             "Partition",
             Partition::ALL
@@ -92,8 +112,34 @@ fn tables() -> Vec<(&'static str, Value)> {
             "DeclarationCommand",
             DeclarationVerb::ALL
                 .into_iter()
-                .filter(|verb| KindRegistration::<(), (), ()>::declaration(*verb, (), ()).is_ok())
+                .filter(|verb| *verb == DeclarationVerb::Edit || verb.is_content())
                 .map(|verb| json!(format!("{verb:?}")))
+                .collect(),
+        ),
+        ("ContentKind", json!(ContentKind::ALL.map(ContentKind::as_str))),
+        ("HarnessRotation", json!(circular_protocol::agent_harness_payload::HarnessRotation::ALL.map(circular_protocol::agent_harness_payload::HarnessRotation::as_str))),
+        ("HarnessLoginStatus", json!(circular_protocol::agent_harness_payload::HarnessLoginStatus::ALL.map(circular_protocol::agent_harness_payload::HarnessLoginStatus::as_str))),
+        ("HarnessLoginReason", json!(circular_protocol::agent_harness_payload::HarnessLoginReason::ALL.map(circular_protocol::agent_harness_payload::HarnessLoginReason::as_str))),
+        ("HarnessVersionStatus", json!(circular_protocol::agent_harness_payload::HarnessVersionStatus::ALL.map(circular_protocol::agent_harness_payload::HarnessVersionStatus::as_str))),
+        ("AccountStatus", json!(circular_runtime::harness_session::AccountStatus::ALL.map(circular_runtime::harness_session::AccountStatus::as_str))),
+        (
+            "SESSION_EVENT_FORMS",
+            SESSION_EVENT_FORMS
+                .iter()
+                .map(|form| {
+                    let fields: Vec<_> = form
+                        .fields
+                        .iter()
+                        .map(|field| {
+                            json!({
+                                "name": field.name,
+                                "shape": field.shape.as_str(),
+                                "about": field.about,
+                            })
+                        })
+                        .collect();
+                    json!({ "kind": form.kind, "fields": fields })
+                })
                 .collect(),
         ),
         (
@@ -101,16 +147,73 @@ fn tables() -> Vec<(&'static str, Value)> {
             RejectionReason::ALL
                 .into_iter()
                 .map(|reason| {
-                    json!({
-                        "name": format!("{reason:?}"),
-                        "numbers": [
-                            reason.code_in(Partition::Declaration),
-                            reason.code_in(Partition::Lifecycle),
-                        ],
-                    })
+                    let codes: Map<String, Value> = Partition::ALL
+                        .into_iter()
+                        .filter_map(|partition| {
+                            reason
+                                .code_in(partition)
+                                .map(|code| (format!("{partition:?}"), json!(code)))
+                        })
+                        .collect();
+                    json!({ "name": format!("{reason:?}"), "codes": codes })
                 })
                 .collect(),
         ),
+        (
+            "BoundaryActivationRejection",
+            json!(BoundaryActivationRejection::ALL.map(BoundaryActivationRejection::as_str)),
+        ),
+        (
+            "MoveToScopeRejection",
+            json!(MoveToScopeRejection::ALL.map(MoveToScopeRejection::as_str)),
+        ),
+        (
+            "Relation",
+            Relation::ALL.into_iter().map(|value| named(value, value.tag())).collect(),
+        ),
+        (
+            "Axis",
+            Axis::ALL.into_iter().map(|value| named(value, value.tag())).collect(),
+        ),
+        (
+            "AnnotationKind",
+            AnnotationKind::ALL.into_iter().map(|kind| named(kind, kind.tag())).collect(),
+        ),
+        (
+            "GraphPresentationRole",
+            GraphPresentationRole::ALL.into_iter().map(|role| {
+                json!({"name": role.name(), "tag": role.tag(), "argument": role.argument()})
+            }).collect(),
+        ),
+        (
+            "Required",
+            RequiredArm::ALL.into_iter().map(|arm| named(arm, arm.tag())).collect(),
+        ),
+        (
+            "CreateInputRelation",
+            CreateInputRelationArm::ALL.into_iter().map(|arm| named(arm, arm.tag())).collect(),
+        ),
+        (
+            "ConfigConstraint",
+            ConfigConstraintArm::ALL.into_iter().map(|arm| named(arm, arm.tag())).collect(),
+        ),
+        (
+            "CreateInputState",
+            CreateInputState::ALL.into_iter().map(|arm| named(arm, arm.tag())).collect(),
+        ),
+        (
+            "CreateAdmission",
+            CreateAdmissionArm::ALL.into_iter().map(|arm| named(arm, arm.tag())).collect(),
+        ),
+        (
+            "IntervalDomain",
+            json!(IntervalDomain::ALL.map(IntervalDomain::as_str)),
+        ),
+        (
+            "TextDomain",
+            json!(TextDomain::ALL.into_iter().filter_map(TextDomain::catalog_name).collect::<Vec<_>>()),
+        ),
+        ("APPROVAL_VALUES", json!(APPROVAL_VALUES)),
         (
             "LifecycleWord",
             LifecycleWord::ALL
@@ -126,16 +229,32 @@ fn tables() -> Vec<(&'static str, Value)> {
                 .collect(),
         ),
         (
+            "SystemFactKind",
+            crate::kernel::system::SystemFactKind::ALL
+                .into_iter()
+                .map(|kind| json!({ "name": format!("{kind:?}"), "tag": kind.tag(), "as_str": kind.as_str() }))
+                .collect(),
+        ),
+        (
             "ActorHealthState",
             json!(ActorHealthState::ALL.map(ActorHealthState::as_str).to_vec()),
         ),
         (
             "ActorHealthReasonCode",
-            json!(
-                ActorHealthReasonCode::ALL
-                    .map(ActorHealthReasonCode::as_str)
-                    .to_vec()
-            ),
+            ActorHealthReasonCode::ALL
+                .into_iter()
+                .map(|reason| json!({ "as_str": reason.as_str(), "waits": reason.waits() }))
+                .collect(),
+        ),
+        (
+            "ApprovalSummaryUnavailable",
+            circular_protocol::approval_payload::ApprovalSummaryUnavailable::ALL.into_iter()
+                .map(|reason| named(reason, reason.tag())).collect(),
+        ),
+        (
+            "ApprovalEffectKind",
+            circular_protocol::approval_effect::ApprovalEffectKind::ALL.into_iter()
+                .map(|kind| named(kind, kind.tag())).collect(),
         ),
         (
             "ApprovalDecisionKind",
@@ -165,6 +284,20 @@ fn tables() -> Vec<(&'static str, Value)> {
                 .collect(),
         ),
         (
+            "PauseMode",
+            PauseMode::ALL
+                .into_iter()
+                .map(|mode| named(mode, mode.tag()))
+                .collect(),
+        ),
+        (
+            "LifecycleAccepted",
+            LifecycleAccepted::ALL
+                .into_iter()
+                .map(|accepted| named(accepted, accepted.tag()))
+                .collect(),
+        ),
+        (
             "SubscriptionFrame",
             SubscriptionFrameArm::ALL
                 .into_iter()
@@ -186,13 +319,54 @@ fn tables() -> Vec<(&'static str, Value)> {
                 .collect(),
         ),
         (
+            "ProductCapabilityCondition",
+            ProductCapabilityCondition::ALL
+                .into_iter()
+                .map(|condition| named(condition, condition.tag()))
+                .collect(),
+        ),
+        (
+            "ProductCapabilityAuthority",
+            ProductCapabilityAuthority::ALL
+                .into_iter()
+                .map(|authority| named(authority, authority.tag()))
+                .collect(),
+        ),
+        (
+            "ProductCapabilityDecision",
+            ProductCapabilityDecisionArm::ALL
+                .into_iter()
+                .map(|arm| named(arm, arm.tag()))
+                .collect(),
+        ),
+        (
+            "ProductCapabilitySubject",
+            ProductCapabilitySubjectArm::ALL
+                .into_iter()
+                .map(|arm| named(arm, arm.tag()))
+                .collect(),
+        ),
+        (
+            "Exit",
+            Exit::ALL
+                .into_iter()
+                .map(|exit| named(exit, exit.tag()))
+                .collect(),
+        ),
+        (
             "Ceilings",
             json!({
                 "Wire": ceilings(Boundary::Wire),
                 "Identity": ceilings(Boundary::Identity),
             }),
         ),
+        ("DEFAULT_WIRE_CAPACITY", json!(WirePolicy::DEFAULT_CAPACITY.get())),
         ("MAX_SEGMENT_BODY_BYTES", json!(MAX_SEGMENT_BODY_BYTES)),
+        ("PORT_SHAPE_MAX_DEPTH", json!(PORT_SHAPE_MAX_DEPTH)),
+        ("PORT_OBJECT_MAX_FIELDS", json!(PORT_OBJECT_MAX_FIELDS)),
+        ("OWNER_LOCAL_SOCKET_NAME", json!(OWNER_LOCAL_SOCKET_NAME)),
+        ("MAX_LIVE_CORRELATIONS", json!(MAX_LIVE_CORRELATIONS)),
+        ("TIMELINE_MAX_BINS", json!(TIMELINE_MAX_BINS)),
         (
             "MAX_REASSEMBLED_BODY_BYTES",
             json!(MAX_REASSEMBLED_BODY_BYTES),
@@ -249,6 +423,50 @@ pub fn types() -> String {
         out.push_str(&format!("export declare const {name}: {ty};\n"));
     }
     out
+}
+
+pub fn agent_reference(current: &str) -> Result<String, String> {
+    let mut doc = current.to_owned();
+    for form in SESSION_EVENT_FORMS {
+        let prefix = format!("| `{}` |", form.kind);
+        let mut found = false;
+        let mut out = String::with_capacity(doc.len());
+        for line in doc.split_inclusive('\n') {
+            let Some(rest) = line.strip_prefix(&prefix) else {
+                out.push_str(line);
+                continue;
+            };
+            if found {
+                return Err(format!(
+                    "{AGENT_REFERENCE} has multiple rows for {}",
+                    form.kind
+                ));
+            }
+            found = true;
+            let end = rest.find('|').ok_or_else(|| {
+                format!(
+                    "{AGENT_REFERENCE} is missing the field cell delimiter for {}",
+                    form.kind
+                )
+            })?;
+            let fields = form
+                .fields
+                .iter()
+                .map(|field| format!("`{}` ({:?})", field.name, field.shape))
+                .collect::<Vec<_>>()
+                .join(", ");
+            out.push_str(&format!("{prefix} {fields} "));
+            out.push_str(&rest[end..]);
+        }
+        if !found {
+            return Err(format!(
+                "{AGENT_REFERENCE} is missing the row for {}",
+                form.kind
+            ));
+        }
+        doc = out;
+    }
+    Ok(doc)
 }
 
 fn literal_type(value: &Value, depth: usize, out: &mut String) {

@@ -2,7 +2,7 @@
 pub use circular_core::ActorType;
 
 use crate::capabilities::EffectDecl;
-use crate::registrations::RegistrationAuthority;
+use crate::registrations::{RegistrationAuthority, ScopeFor};
 use crate::spec::{ActorSpec, FactoryArm, SpecSource};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -119,11 +119,53 @@ pub enum GraphPresentationRole {
     Container(ContainerCardinality),
 }
 
+impl GraphPresentationRole {
+    pub const ALL: [Self; 6] = [
+        Self::Instrument,
+        Self::InlineOperation,
+        Self::SystemBoundary(BoundaryDirection::Source),
+        Self::SystemBoundary(BoundaryDirection::Sink),
+        Self::Container(ContainerCardinality::One),
+        Self::Container(ContainerCardinality::KeyedMany),
+    ];
+
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Instrument => "Instrument",
+            Self::InlineOperation => "InlineOperation",
+            Self::SystemBoundary(_) => "SystemBoundary",
+            Self::Container(_) => "Container",
+        }
+    }
+
+    /// Existing catalog wire tag, shared by the daemon projection and SDK tables.
+    #[must_use]
+    pub const fn tag(self) -> i64 {
+        match self {
+            Self::Instrument => 1,
+            Self::InlineOperation => 2,
+            Self::SystemBoundary(_) => 3,
+            Self::Container(_) => 4,
+        }
+    }
+
+    #[must_use]
+    pub const fn argument(self) -> Option<&'static str> {
+        match self {
+            Self::Instrument | Self::InlineOperation => None,
+            Self::SystemBoundary(BoundaryDirection::Source) => Some("source"),
+            Self::SystemBoundary(BoundaryDirection::Sink) => Some("sink"),
+            Self::Container(ContainerCardinality::One) => Some("one"),
+            Self::Container(ContainerCardinality::KeyedMany) => Some("keyed_many"),
+        }
+    }
+}
+
 #[must_use]
 pub const fn start_inlet(actor_type: ActorType) -> Option<&'static str> {
     match actor_type {
-        ActorType::Json | ActorType::Timer => Some("bang"),
-        ActorType::Listener => Some("control"),
+        ActorType::Timer => Some("bang"),
         _ => None,
     }
 }
@@ -138,29 +180,19 @@ pub const fn start_inlet(actor_type: ActorType) -> Option<&'static str> {
 const fn canonical_presentation(actor_type: ActorType) -> GraphPresentationRole {
     match actor_type {
         ActorType::Input
-        | ActorType::Json
+        | ActorType::Text
+        | ActorType::Form
         | ActorType::Timer
-        | ActorType::Listener
-        | ActorType::Otlp => GraphPresentationRole::SystemBoundary(BoundaryDirection::Source),
-        ActorType::Output
-        | ActorType::Notify
-        | ActorType::Request => GraphPresentationRole::SystemBoundary(BoundaryDirection::Sink),
-        ActorType::Debounce
-        | ActorType::Throttle
-        | ActorType::Filter
-        | ActorType::Dedup
-        | ActorType::Map
-        | ActorType::Parse
-        | ActorType::Tap
-        | ActorType::Ema
-        | ActorType::WindowedReduce
-        | ActorType::Form => GraphPresentationRole::InlineOperation,
+        | ActorType::Otlp
+        | ActorType::Webhook => GraphPresentationRole::SystemBoundary(BoundaryDirection::Source),
+        ActorType::Output | ActorType::Notify => {
+            GraphPresentationRole::SystemBoundary(BoundaryDirection::Sink)
+        }
+        ActorType::Debounce | ActorType::Tap => GraphPresentationRole::InlineOperation,
         ActorType::PipelineActor => GraphPresentationRole::Container(ContainerCardinality::One),
         ActorType::Replicator => GraphPresentationRole::Container(ContainerCardinality::KeyedMany),
         ActorType::Route
         | ActorType::Match
-        | ActorType::Join
-        | ActorType::Assemble
         | ActorType::FixtureInput
         | ActorType::FixtureMap
         | ActorType::FixtureFilter
@@ -171,53 +203,10 @@ const fn canonical_presentation(actor_type: ActorType) -> GraphPresentationRole 
         | ActorType::EditableScopeProbe
         | ActorType::Alert
         | ActorType::Agent
-        | ActorType::TokenCostMeter
-        | ActorType::Counter
         | ActorType::ToolExecutor
-        | ActorType::Cli
-        | ActorType::Bang
-        | ActorType::Peer
         | ActorType::File
-        | ActorType::KeyedReduce
+        | ActorType::Request
         | ActorType::FixturePanic => GraphPresentationRole::Instrument,
-    }
-}
-
-#[cfg(test)]
-#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
-enum CatalogFamily {
-    BoundarySource,
-    BoundarySink,
-    Transform,
-    Selection,
-    Accumulator,
-    Grid,
-    Control,
-    Structure,
-    Observation,
-}
-
-#[cfg(test)]
-#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
-struct PublishedCatalogRegistration {
-    name: &'static str,
-    family: CatalogFamily,
-}
-
-#[cfg(test)]
-impl PublishedCatalogRegistration {
-    const fn new(name: &'static str, family: CatalogFamily) -> Self {
-        Self { name, family }
-    }
-
-    #[must_use]
-    const fn name(self) -> &'static str {
-        self.name
-    }
-
-    #[must_use]
-    const fn family(self) -> CatalogFamily {
-        self.family
     }
 }
 
@@ -234,11 +223,11 @@ pub struct Registration {
 }
 
 impl Registration {
-    pub(crate) fn from_source<E: EffectDecl>(
+    pub(crate) fn from_source<E: EffectDecl, C: Into<crate::ConfigSchema>>(
         authority: &RegistrationAuthority,
-        source: SpecSource<E>,
+        source: SpecSource<E, C>,
         factory: FactoryArm,
-        scope: RegistrationScope,
+        scope: impl ScopeFor<C>,
         presentation: GraphPresentationRole,
         adjudication: &'static str,
         semantics_key: &'static str,
@@ -247,7 +236,7 @@ impl Registration {
             spec: source.derive(factory, authority),
             factory,
             issues_schedule: false,
-            scope,
+            scope: scope.scope(),
             presentation,
             adjudication,
             semantics_key,
@@ -290,31 +279,15 @@ impl Registration {
     }
 }
 
-macro_rules! erased_registration_scope {
+macro_rules! registration_scope {
     (Published($family:ident)) => {
-        RegistrationScope::Published
+        $crate::registrations::Published
     };
     (Deferred($deferral:expr)) => {
-        RegistrationScope::Deferred($deferral)
+        $deferral
     };
     (FixtureLocal($manifest:expr)) => {
-        RegistrationScope::FixtureLocal($manifest)
-    };
-}
-
-#[cfg(test)]
-macro_rules! catalog_projection_entry {
-    (Published($family:ident), $variant:ident) => {
-        Some(PublishedCatalogRegistration::new(
-            ActorType::$variant.as_str(),
-            CatalogFamily::$family,
-        ))
-    };
-    (Deferred($deferral:expr), $variant:ident) => {
-        None
-    };
-    (FixtureLocal($manifest:expr), $variant:ident) => {
-        None
+        $manifest
     };
 }
 
@@ -340,7 +313,7 @@ macro_rules! define_actor_specs {
                         ..$crate::registrations::register(
                             $source,
                             $factory,
-                            erased_registration_scope!($scope_kind($($scope_value)+)),
+                            registration_scope!($scope_kind($($scope_value)+)),
                             canonical_presentation(actor_type),
                             $adjudication,
                             $semantics,
@@ -360,25 +333,13 @@ macro_rules! define_actor_specs {
         }
 
         #[cfg(test)]
-        static PUBLISHED_CATALOG_REGISTRATIONS:
-            [Option<PublishedCatalogRegistration>; ActorType::COUNT] = [$(
-                catalog_projection_entry!($scope_kind($($scope_value)+), $variant)
-            ),+];
-
-        #[cfg(test)]
-        fn published_catalog_registrations(
-        ) -> impl Iterator<Item = PublishedCatalogRegistration> {
-            PUBLISHED_CATALOG_REGISTRATIONS.iter().copied().flatten()
-        }
-
-        #[cfg(test)]
         fn derive_registered_for_test(actor_type: ActorType) -> $crate::ActorSpec {
             #[deny(unreachable_patterns)]
             match actor_type {
                 $(ActorType::$variant => $crate::registrations::register(
                     $source,
                     $factory,
-                    erased_registration_scope!($scope_kind($($scope_value)+)),
+                    registration_scope!($scope_kind($($scope_value)+)),
                     canonical_presentation(ActorType::$variant),
                     $adjudication,
                     $semantics,
@@ -389,21 +350,6 @@ macro_rules! define_actor_specs {
 }
 
 define_actor_specs! {
-    Join => {
-        source: crate::registrations::join_source(),
-        factory: FactoryArm::Actor,
-        scope: Published(Accumulator),
-        adjudication: "published accumulator: latest reference state per key, trigger join, recorded envelope result",
-        semantics: "join",
-    },
-    Assemble => {
-        source: crate::registrations::assemble_source(),
-        factory: FactoryArm::Actor,
-        issues_schedule: true,
-        scope: Published(Accumulator),
-        adjudication: "published accumulator: actor-owned windows, one object on closure, strictly excessive maximum is stuck, no checkpoint body",
-        semantics: "assemble",
-    },
     Match => {
         source: crate::registrations::match_source(),
         factory: FactoryArm::Actor,
@@ -489,13 +435,6 @@ define_actor_specs! {
         adjudication: "published control: quiet-window pending replacement with the sibling arming correlation; the canonical TimerToken value and the InputRef cause stay outside the state schema",
         semantics: "debounce",
     },
-    Throttle => {
-        source: crate::registrations::throttle_source(),
-        factory: FactoryArm::Actor,
-        scope: Deferred(&crate::registrations::JUDGMENT_11_DEFERRED),
-        adjudication: "published pilot: throttle catalog contract and semantics; realization choices are documented at the SpecSource",
-        semantics: "throttle",
-    },
     Alert => {
         source: crate::registrations::alert_source(),
         factory: FactoryArm::Actor,
@@ -503,34 +442,6 @@ define_actor_specs! {
         scope: Published(Control),
         adjudication: "published pilot: alert catalog contract and semantics; realization choices are documented at the SpecSource",
         semantics: "alert",
-    },
-    Filter => {
-        source: crate::registrations::filter_source(),
-        factory: FactoryArm::Actor,
-        scope: Deferred(&crate::registrations::JUDGMENT_T135_COMBINATORS),
-        adjudication: "retained combinator config/spec; evaluated on the destination inlet, not published as an actor",
-        semantics: "filter",
-    },
-    Dedup => {
-        source: crate::registrations::dedup_source(),
-        factory: FactoryArm::Actor,
-        scope: Deferred(&crate::registrations::JUDGMENT_11_DEFERRED),
-        adjudication: "published pilot: dedup catalog contract and semantics; realization choices are documented at the SpecSource",
-        semantics: "dedup",
-    },
-    Map => {
-        source: crate::registrations::map_source(),
-        factory: FactoryArm::Actor,
-        scope: Deferred(&crate::registrations::JUDGMENT_T135_COMBINATORS),
-        adjudication: "retained combinator config/spec; evaluated on the destination inlet, not published as an actor",
-        semantics: "map",
-    },
-    Parse => {
-        source: crate::registrations::parse_source(),
-        factory: FactoryArm::Actor,
-        scope: Deferred(&crate::registrations::JUDGMENT_T135_COMBINATORS),
-        adjudication: "retained combinator config/spec; evaluated on the destination inlet, not published as an actor",
-        semantics: "parse",
     },
     Tap => {
         source: crate::registrations::tap_source(),
@@ -550,7 +461,7 @@ define_actor_specs! {
         source: crate::registrations::output_source(),
         factory: FactoryArm::Actor,
         scope: Published(Structure),
-        adjudication: "published structure: output is a pass-through boundary actor with exact label config, fixed Stream(Any), and protocol-derived boundary identity; it emits to parent wires from that identity",
+        adjudication: "published structure: output is a pass-through boundary actor with a label and optional primary flag, fixed Stream(Any), and protocol-derived boundary identity; it emits to parent wires from that identity",
         semantics: "output",
     },
     Replicator => {
@@ -564,38 +475,10 @@ define_actor_specs! {
     Agent => {
         source: crate::registrations::agent_source(),
         factory: FactoryArm::Actor,
+        issues_schedule: true,
         scope: Published(BoundarySink),
         adjudication: "published boundary sink: AgentHarness/AgentInvoke is explicit; port/config and dry-run policy choices are documented at the SpecSource",
         semantics: "agent",
-    },
-    TokenCostMeter => {
-        source: crate::registrations::token_cost_meter_source(),
-        factory: FactoryArm::Actor,
-        scope: Deferred(&crate::registrations::JUDGMENT_11_DEFERRED),
-        adjudication: "published accumulator: reporting stays distinct from grant-budget enforcement; state declarations remain outside ActorSpec",
-        semantics: "token_cost_meter",
-    },
-    Counter => {
-        source: crate::registrations::counter_source(),
-        factory: FactoryArm::Actor,
-        scope: Published(Accumulator),
-        adjudication: "published accumulator: Any preserves the unresolved exact count carrier instead of silently narrowing it to Number",
-        semantics: "counter",
-    },
-    Ema => {
-        source: crate::registrations::ema_source(),
-        factory: FactoryArm::Actor,
-        scope: Published(Accumulator),
-        adjudication: "published accumulator: selected sample/result/config surface does not claim the unresolved recurrence or state schema",
-        semantics: "ema",
-    },
-    WindowedReduce => {
-        source: crate::registrations::windowed_reduce_source(),
-        factory: FactoryArm::Actor,
-        issues_schedule: true,
-        scope: Published(Accumulator),
-        adjudication: "published accumulator: acc/sample fold from a mandatory seed, no emission for an empty window, half-open [f-w, f); the periodic phase lives in the single live reservation instead of a next_due state field",
-        semantics: "windowed_reduce",
     },
     Timer => {
         source: crate::registrations::timer_source(),
@@ -620,41 +503,6 @@ define_actor_specs! {
         adjudication: "published boundary sink: UserNotify/Notify and durable retry ownership are explicit",
         semantics: "notify",
     },
-    Cli => {
-        source: crate::registrations::cli_source(),
-        factory: FactoryArm::Actor,
-        scope: Deferred(&crate::registrations::JUDGMENT_11_DEFERRED),
-        adjudication: "published boundary sink: ProcessSpawn/Spawn covers per-event execution; the coprocess session effect remains an explicit gap",
-        semantics: "cli",
-    },
-    Bang => {
-        source: crate::registrations::bang_source(),
-        factory: FactoryArm::Actor,
-        scope: Deferred(&crate::registrations::JUDGMENT_T135_COMBINATORS),
-        adjudication: "retained combinator config/spec; evaluated on the destination inlet, not published as an actor",
-        semantics: "bang",
-    },
-    Peer => {
-        source: crate::registrations::peer_source(),
-        factory: FactoryArm::Actor,
-        scope: Published(BoundarySink),
-        adjudication: "published bidirectional boundary: provider-neutral peer ports, four capabilities, durable send/receive effects, and replay-safe custody are explicit",
-        semantics: "peer",
-    },
-    Listener => {
-        source: crate::registrations::listener_source(),
-        factory: FactoryArm::Source,
-        scope: Published(BoundarySource),
-        adjudication: "published boundary source (provisional name): ingress element; the control vocabulary is this element's and the mount name belongs to mount registration",
-        semantics: "listener",
-    },
-    KeyedReduce => {
-        source: crate::registrations::keyed_reduce_source(),
-        factory: FactoryArm::Actor,
-        scope: Published(Accumulator),
-        adjudication: "published [provisional name]: per-key accumulation with eviction; the fold is addition and the cardinality is the only integer projection",
-        semantics: "keyed_reduce",
-    },
     FixturePanic => {
         source: crate::registrations::fixture_panic_source(),
         factory: FactoryArm::Actor,
@@ -673,15 +521,8 @@ define_actor_specs! {
         source: crate::registrations::file_source(),
         factory: FactoryArm::Actor,
         scope: Published(BoundarySink),
-        adjudication: "published boundary sink: one real file, serial FileRead/FileWrite, bytes content and whole-file replacement",
+        adjudication: "published boundary sink/source: unified rw file handle and tail line subscription",
         semantics: "file",
-    },
-    Json => {
-        source: crate::registrations::json_source(),
-        factory: FactoryArm::Actor,
-        scope: Published(BoundarySource),
-        adjudication: "published boundary source: a value box driven by initial, set and bang; the static_json spelling is not published",
-        semantics: "json",
     },
     Form => {
         source: crate::registrations::form_source(),
@@ -697,28 +538,20 @@ define_actor_specs! {
         adjudication: "published boundary source: OTLP/HTTP JSON logs and metrics; engine-owned loopback mount and durable ingress",
         semantics: "otlp",
     },
-}
-
-#[must_use]
-pub fn derived_error_outlet(
-    actor_type: ActorType,
-    side: crate::ports::Side,
-    port_name: &str,
-) -> Option<(crate::types::Flow, crate::ports::Arity)> {
-    if side != crate::ports::Side::Outlet || port_name != "_error" {
-        return None;
-    }
-    (matches!(actor_type, ActorType::Timer | ActorType::Assemble)
-        || matches!(
-            registration(actor_type).spec().effect(),
-            crate::capabilities::EffectDeclaration::External { .. }
-        ))
-    .then_some({
-        (
-            crate::types::Flow::Stream(crate::types::Shape::Base(crate::types::BaseShape::String)),
-            crate::ports::Arity::Many,
-        )
-    })
+    Webhook => {
+        source: crate::registrations::webhook_source(),
+        factory: FactoryArm::Source,
+        scope: Published(BoundarySource),
+        adjudication: "published boundary source: loopback HTTP POST webhook receiver owned by the actor lifecycle",
+        semantics: "webhook",
+    },
+    Text => {
+        source: crate::registrations::text_source(),
+        factory: FactoryArm::Actor,
+        scope: Published(BoundarySource),
+        adjudication: "published boundary source: text box driven by bang and set without startup fire",
+        semantics: "text",
+    },
 }
 
 #[cfg(test)]
@@ -740,11 +573,7 @@ mod tests {
             .collect::<Vec<_>>();
         assert_eq!(
             sources,
-            vec![
-                ActorType::FixtureInput,
-                ActorType::Listener,
-                ActorType::Otlp,
-            ]
+            vec![ActorType::FixtureInput, ActorType::Otlp, ActorType::Webhook,]
         );
     }
 
@@ -763,49 +592,31 @@ mod tests {
             vec![
                 ActorType::Input,
                 ActorType::Timer,
-                ActorType::Listener,
-                ActorType::Json,
                 ActorType::Otlp,
+                ActorType::Form,
+                ActorType::Webhook,
+                ActorType::Text,
             ]
         );
         assert_eq!(
             with_role(GraphPresentationRole::SystemBoundary(
                 BoundaryDirection::Sink
             )),
-            vec![ActorType::Output, ActorType::Notify, ActorType::Request,]
+            vec![ActorType::Output, ActorType::Notify]
         );
         assert_eq!(
             with_role(GraphPresentationRole::InlineOperation),
-            vec![
-                ActorType::Debounce,
-                ActorType::Throttle,
-                ActorType::Filter,
-                ActorType::Dedup,
-                ActorType::Map,
-                ActorType::Parse,
-                ActorType::Tap,
-                ActorType::Ema,
-                ActorType::WindowedReduce,
-                ActorType::Form,
-            ]
+            vec![ActorType::Debounce, ActorType::Tap]
         );
 
-        assert_eq!(
-            registration(ActorType::WindowedReduce).factory(),
-            FactoryArm::Actor
-        );
-        assert_eq!(
-            registration(ActorType::WindowedReduce).presentation(),
-            GraphPresentationRole::InlineOperation
-        );
-        assert_eq!(
-            registration(ActorType::Bang).presentation(),
-            GraphPresentationRole::Instrument
-        );
         assert_eq!(registration(ActorType::Input).factory(), FactoryArm::Actor);
         assert_eq!(
             registration(ActorType::Input).presentation(),
             GraphPresentationRole::SystemBoundary(BoundaryDirection::Source)
+        );
+        assert_eq!(
+            registration(ActorType::Request).presentation(),
+            GraphPresentationRole::Instrument
         );
         assert_eq!(
             registration(ActorType::PipelineActor).presentation(),
@@ -814,6 +625,68 @@ mod tests {
         assert_eq!(
             registration(ActorType::Replicator).presentation(),
             GraphPresentationRole::Container(ContainerCardinality::KeyedMany)
+        );
+    }
+
+    #[test]
+    fn registration_scopes_partition_the_current_actor_type_domain() {
+        let published = ActorType::ALL
+            .into_iter()
+            .filter(|actor_type| {
+                matches!(
+                    registration(*actor_type).scope(),
+                    RegistrationScope::Published
+                )
+            })
+            .collect::<Vec<_>>();
+
+        let fixture_local = ActorType::ALL
+            .into_iter()
+            .filter(|actor_type| {
+                matches!(
+                    registration(*actor_type).scope(),
+                    RegistrationScope::FixtureLocal(_)
+                )
+            })
+            .collect::<Vec<_>>();
+
+        let deferred = ActorType::ALL
+            .into_iter()
+            .filter(|actor_type| {
+                matches!(
+                    registration(*actor_type).scope(),
+                    RegistrationScope::Deferred(_)
+                )
+            })
+            .collect::<Vec<_>>();
+
+        assert!(deferred.is_empty());
+        for actor_type in &deferred {
+            let RegistrationScope::Deferred(deferral) = registration(*actor_type).scope() else {
+                panic!("{actor_type:?} must carry deferral metadata");
+            };
+            assert!(!deferral.reason().is_empty(), "{actor_type:?}");
+        }
+        assert_eq!(
+            published.len() + fixture_local.len() + deferred.len(),
+            ActorType::COUNT
+        );
+        assert!(matches!(
+            registration(ActorType::PipelineActor).scope(),
+            RegistrationScope::Published
+        ));
+        assert!(published.iter().all(|actor_type| {
+            let row = registration(*actor_type);
+            row.spec().is_source() == (row.factory() == FactoryArm::Source)
+                && row.semantics_key() == actor_type.as_str()
+        }));
+        assert_eq!(
+            published
+                .iter()
+                .copied()
+                .filter(|actor_type| registration(*actor_type).factory() == FactoryArm::Source)
+                .collect::<Vec<_>>(),
+            vec![ActorType::Otlp, ActorType::Webhook]
         );
     }
 
@@ -842,40 +715,37 @@ mod tests {
             assert_eq!(get(actor_type), &derive_registered_for_test(actor_type));
         }
     }
-
-    #[test]
-    fn the_error_outlet_derives_for_declared_failures_and_timer_schedule_failures() {
-        use crate::capabilities::EffectDeclaration;
-        use crate::ports::Side;
-
-        for actor_type in ActorType::ALL {
-            let needs_error = matches!(actor_type, ActorType::Timer | ActorType::Assemble)
-                || matches!(
-                    registration(actor_type).spec().effect(),
-                    EffectDeclaration::External { .. }
-                );
-            assert_eq!(
-                derived_error_outlet(actor_type, Side::Outlet, "_error").is_some(),
-                needs_error,
-                "the derivation for {actor_type:?} disagrees with the effect declaration"
-            );
-            assert!(
-                derived_error_outlet(actor_type, Side::Inlet, "_error").is_none(),
-                "a derived outlet must not appear on the inlet side"
-            );
-            assert!(
-                derived_error_outlet(actor_type, Side::Outlet, "error").is_none(),
-                "the derivation appears only on that one reserved name"
-            );
-        }
-        assert!(
-            derived_error_outlet(ActorType::Agent, Side::Outlet, "_error").is_some(),
-            "agent is an external effect element, so it gets the derivation"
-        );
-        assert!(
-            derived_error_outlet(ActorType::Tap, Side::Outlet, "_error").is_none(),
-            "a derivation on an element without effects would draw a failure path that does not exist"
-        );
-    }
 }
 
+#[cfg(test)]
+mod catalog_family_tests {
+    use circular_core::ActorType;
+
+    #[test]
+    fn retired_mutation_cell_is_not_an_actor_or_published_registration() {
+        assert_eq!(ActorType::from_tag(49), None);
+        assert_eq!(ActorType::from_tag(50), None);
+        assert_eq!(ActorType::from_tag(51), None);
+        assert_eq!(ActorType::from_tag(54), None);
+        assert_eq!(ActorType::from_tag(55), None);
+        assert_eq!(ActorType::FixturePanic.tag(), 56);
+        assert_eq!(ActorType::Request.tag(), 57);
+        assert_eq!(ActorType::File.tag(), 58);
+        assert_eq!(ActorType::from_tag(59), None);
+        assert_eq!(ActorType::Form.tag(), 64);
+        assert_eq!(ActorType::from_tag(65), None);
+        assert_eq!(ActorType::Text.tag(), 67);
+        assert_eq!(ActorType::from_tag(34), None);
+        assert_eq!(
+            ActorType::RETIRED,
+            [
+                11, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 30, 31, 32, 33, 34, 35, 36, 37,
+                38, 40, 41, 43, 44, 46, 47, 48, 49, 50, 51, 52, 53, 54, 55, 59, 62, 63, 65
+            ]
+        );
+        for retired in ActorType::RETIRED {
+            assert_eq!(ActorType::from_tag(retired), None, "{retired}");
+        }
+        assert_eq!(ActorType::from_str("apply_graph_mutation"), None);
+    }
+}

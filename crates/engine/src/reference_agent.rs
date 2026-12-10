@@ -160,8 +160,10 @@ impl Interpreter<circular_runtime::EffectId> for ReferenceAgentExecutor {
         Ok(())
     }
 
-    fn next_outcome(&mut self) -> Option<EffectOutcome<circular_runtime::EffectId>> {
-        self.settlement.next_outcome()
+    fn next_outcome_with_detail(
+        &mut self,
+    ) -> Option<(EffectOutcome<circular_runtime::EffectId>, Option<String>)> {
+        self.settlement.next_settled()
     }
 }
 
@@ -195,8 +197,9 @@ mod tests {
             .submit(correlation, &invoke_effect(turn))
             .expect("reference executor accepts every submission");
         executor
-            .next_outcome()
+            .next_outcome_with_detail()
             .expect("outcome is ready immediately")
+            .0
     }
 
     #[test]

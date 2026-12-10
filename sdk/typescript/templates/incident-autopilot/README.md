@@ -1,15 +1,33 @@
-# Incident Autopilot template
+# Incident Autopilot — receive incidents by webhook, run remediation and verification, and notify
 
-A vertical path that performs real external work, moved into a form you can copy and run.
+Incident Autopilot receives Grafana alerts through a webhook.
+It runs a remediation tool and then verifies the result.
+It sends a resolution or escalation notification through the configured channel.
+
+Deployment puts the actors and mounts inside the `incident-autopilot` container by default.
+To deploy another copy, supply a new `--scope` and `--listen` with an unused loopback port, for example `--listen 127.0.0.1:32183`. Point the second producer at the new address.
+Reusing a scope updates that deployment, including any matching names edited by hand.
+If the daemon is absent or does not answer, deployment exits with code 4.
+An unknown commit outcome also exits with code 4.
+Check the reported reason before retrying.
+Deployment exits with code 2 if an argument is invalid.
+Double-click the container or press **Enter** in its window to inspect or edit its actors.
+Launch the app with `--state` pointing to this state directory and a separate `--user-data-dir` (QUICKSTART §3).
+SDK mount addresses include `scope: [{ name: "incident-autopilot" }]` as well as the local mount name.
 
 ```text
-webhook mount ─▶ parse/map ─▶ match.ok ─▶ route ─▶ remediate ──┬─(exit != 0)─▶ Slack escalation
-                                      └─(exit == 0)─▶ verify ──┬─(exit == 0)─▶ resolved observation ─▶ Slack resolution notice
-                                                               └─(exit != 0)─▶ Slack escalation
+webhook actor ─▶ parse/map ─▶ match.ok ─▶ route ─▶ remediate ──┬─(exit != 0)─▶ escalation notice
+                                      └─(exit == 0)─▶ verify ──┬─(exit == 0)─▶ resolved observation ─▶ resolution notice
+                                                               └─(exit != 0)─▶ escalation notice
 ```
 
-A successful result becomes a notification too. The `resolved` tap is the terminal
-observation, and one map reading its output builds the *"Incident resolved"* notification.
+The `resolved` tap records successful verification.
+A map reads its output to build the *"Incident resolved"* notification.
+Each tool result passes through `match`: only `ok` reaches the exit checks.
+An `err` from remediation reaches the invalid-incident alert, while an `err` from verification
+sends an *"Incident verification failed"* notification.
+Both use the effect failure kind, such as `approval_denied`, if the processing reason identifies an effect failure. Otherwise they use the envelope's reason code.
+The notification body reads `verifier failed: <failure>`.
 
 The route's unmatched inputs and bad tool calls go to the alert at `invalid-incident-door`.
 Input that fails the inlet preprocessing itself — malformed JSON, for instance — goes to the
@@ -17,16 +35,11 @@ same door, because this template wires `match.err` into it (see
 [Disposition of invalid input](#disposition-of-invalid-input)). This door lets you observe
 arrivals without binding an external notification channel.
 
-This graph's runtime acceptance scenario and its deployment evidence are held by integration
-tests and probes that are not published. The public repository, and so an installation,
-carries no tests and no contract vectors.
-
 ## Two lanes — installation and source build
 
-The alpha path is the **installation** the one-line installer makes (`scripts/install.sh`,
-QUICKSTART §1). The source build is the contributor path. Every command below
-uses only two variables and one shell function. Run the one block that matches your lane first,
-and the rest can be copied as-is with no substitution.
+For the alpha release, use the one-line installer (`scripts/install.sh`, QUICKSTART §1). Contributors can build from source.
+Both setups define `BIN`, `TPL` and the `circular` shell function. Run the block for your setup.
+Later, fill in your pipeline ID and, in the edit example, the session and program paths.
 
 ```sh
 # Installed with the one-line installer (scripts/install.sh)
@@ -48,160 +61,150 @@ TPL="$PWD/sdk/typescript/templates/incident-autopilot"
 `circular` is a shell function, not a variable: an unquoted variable holding two words is split
 by bash but not by zsh, the default macOS shell, and a function behaves the same in both. Run
 it as `circular edit …`.
-An installation keeps this directory as the published repository has it: `graph.mjs`,
-`deploy.mjs`, `edit-task.mjs`, `bin/remediate`, `bin/verify`, `sample-incident.json` and this
-README. The offline tests and goldens are not published.
+An installation keeps this directory as the published repository has it: `program.ts`,
+`prepare.mjs`, `bin/remediate`, `bin/verify`, `bin/notify`, `sample-incident.json` and this
+README.
 
-Where this document cites an actor by name below, it means that actor's reference page —
-`reference/actors/<actor>.md` (in this checkout, `docs/public/reference/actors/`).
+For each actor mentioned below, see `reference/actors/<actor>.md` in the published repository or `$PREFIX/src/reference/actors/<actor>.md` in an installation.
 
 ## Contents
 
 | File | Role |
 |---|---|
-| `graph.mjs` | The graph declaration — actors, edges and mounts in one piece (the offline test and `deploy.mjs` read the same thing) |
-| `deploy.mjs` | Preflight diagnostics plus deployment to a running daemon |
+| `program.ts` | The SDK program: actors, inlet preprocessing, wires and mounts |
+| `prepare.mjs` | Validates tool paths and fills their string literals in the SDK source |
 | `sample-incident.json` | A Grafana-shaped sample injection payload (the route picks the remediate call from it) |
-| `bin/remediate`, `bin/verify` | Sample programs meant to be replaced (a dry run works with them as they are) |
+| `bin/remediate`, `bin/verify` | Sample tools used in the local example |
+| `bin/notify` | Sample macOS notification program taking title and body as its two arguments |
 
-## The daemon config contract
+## Daemon configuration
 
-A mode-0600 `<state>/config.toml` binds the process allowlist, the sink for the logical
-notification channel, and the webhook bind address and bearer resource name all at once. URLs
-and bearer values are not written into the config; they live in mode-0600 vault resources
-under `<state>/secrets/`.
+No `<state>/config.toml` entries are needed to deploy and run this template. The `webhook`
+actor binds its own loopback socket (`127.0.0.1:32180` on `/incidents` by default), the two
+`tool_executor` actors authorize their own `program` paths inside the OS process boundary, and
+the `notify` actor declares its own destination (`bin/notify` by default, or an incoming
+webhook via `--notify-webhook-secret` / `--notify-webhook-url`). Optional secrets live in
+mode-0600 files under `<state>/secrets/`.
 
 ## Tool paths and environment
 
 In `tool_executor`'s `tools`, the `program` of a tool with `effect: "spawn"` must be an
-executable absolute path, and it must appear in the daemon's `[process] allowlist`.
+executable absolute path.
 The environment of a spawned child is scrubbed. It does not inherit HOME or PATH, so write the
 interpreter of your tool script and any program it calls internally as absolute paths too, and
 do not depend on `$HOME` or on shell startup files. Check a tool you wrote yourself before you
-deploy it by giving it the intended input under `env -i /absolute/path/to/tool`. This rule
-applies to process tools, not to the editing CLI harness.
+deploy it by giving it the intended input under `env -i /absolute/path/to/tool`.
+A spawned child's local proxy admits
+only the destinations in `capabilities.ProcessSpawn.egress`, none without it, and direct socket
+connections are blocked.
 
-## Local dry run
+## Run locally
 
-Run the `BIN`, `circular` and `TPL` lines from "Two lanes" above first, then continue.
+Run the `BIN`, `circular` and `TPL` lines from "Two lanes" above first.
+This example uses a separate state directory and listens on `127.0.0.1:32180` at `/incidents`.
+If port `32180` is already in use, pass `--listen 127.0.0.1:<port>` to `template deploy` and
+use that port in `curl`.
 
 ```sh
 STATE="$HOME/.circular-incident-demo"
-mkdir -p "$STATE"
-chmod 700 "$STATE"
-mkdir -m 700 "$STATE/secrets"
-printf %s "local-secret" > "$STATE/secrets/webhook.bearer"
-chmod 600 "$STATE/secrets/webhook.bearer"
-cat > "$STATE/config.toml" <<TOML
-# Only the capability bindings are written here. deadline_secs, http_timeout_secs and the
-# runtime_arrivals keys take the daemon's defaults, and the daemon logs each default it uses;
-# write one of them only to change it.
-[process]
-max_concurrent = 2                                    # explicit operating limit; no default
-allowlist = ["$TPL/bin/remediate", "$TPL/bin/verify"]
-
-# The daemon refuses to start if a secret vault exists without an explicit custody choice;
-# it does not choose a backend by itself. file_vault_v0 is the plaintext vault created above.
-[secrets]
-custody = { file_vault_v0 = {} }
-
-[webhook]
-bind = "127.0.0.1:32180"
-bearer = { secret = "webhook.bearer" }
-TOML
-chmod 600 "$STATE/config.toml"
-# Start without Slack and the notifications settle as EndpointGone — in a dry run that is the
-# honest ending. The success path emits a notification too, so with the sample programs left as
-# they are, the one notification that settles in a dry run is the resolution notice.
+mkdir -p -m 700 "$STATE"
 
 "$BIN/circular-daemon" --state "$STATE" &   # wait for the "circular-daemon: serving" log line
-node "$TPL/deploy.mjs" --state "$STATE" \
-  --remediator "$TPL/bin/remediate" --verifier "$TPL/bin/verify"
-
-curl -sS -X POST "http://127.0.0.1:32180/v1/ingress/incidents" \
-  -H "Authorization: Bearer local-secret" \
-  -H "Idempotency-Key: incident-1" \
-  --data @"$TPL/sample-incident.json"
-# → 202. incident.txt and fix.txt appear in the daemon workspace ($STATE/workspace) and one
-#   arrival is recorded at resolved-door (confirm with the arrival diagnostics on daemon stderr).
+circular pipeline list --state "$STATE"   # one line per pipeline: ProjectId, execution, lifecycle
 ```
-
-The preflight explains programs that cannot be executed and a missing daemon socket or config
-document. The document's schema, its permissions, its vault references and the capability
-assembly are judged once, by the daemon.
-
-## Real smoke without credentials — the local notification center
-
-To see the escalation vertical for real without Slack credentials, add the following binding to
-`config.toml`. It passes if a *"Incident verification failed"* notification appears in the macOS
-notification center after a POST that makes verification fail. The graph does not differ by a
-single line — the channel is logical and resolving the sink belongs to the daemon.
-
-The approved config accepts only an absolute path for `system_program`. That executable takes
-the title as its first argument and the body as its second, and its standard input is empty —
-no JSON body is handed to it on stdin (see the `notify` reference page).
-
-This release ships no notifier program. Set `NOTIFIER` to the absolute path of an executable
-of your own that takes a title and a body as its two arguments and posts the notification.
 
 ```sh
-# Common to both lanes — NOTIFIER is an absolute-path executable taking a title and a body.
-cat >> "$STATE/config.toml" <<TOML
-
-[[notify.channel]]
-name = "slack"
-sink = { system_program = "$NOTIFIER" }
-TOML
+PIPELINE="<the ProjectId of the pipeline to deploy into, 64 hex characters>"
+circular template deploy incident-autopilot --state "$STATE" --pipeline "$PIPELINE" \
+  --remediator "$TPL/bin/remediate" --verifier "$TPL/bin/verify"
 ```
 
-## Real-credential smoke run
+```sh
+curl -sS -X POST "http://127.0.0.1:32180/incidents" \
+  -H "Idempotency-Key: incident-1" \
+  --data @"$TPL/sample-incident.json"
+# → 202. incident.txt and fix.txt appear in the pipeline's workspace ($STATE/pipelines/$PIPELINE/workspace) and one
+#   arrival is recorded at resolved-door. Read it on the canvas, as described below.
+#   bin/notify submits "Incident resolved" to the macOS notification center.
+```
 
-The same as the dry run, except:
+To require bearer authentication on the webhook, write a mode-0600 secret file at
+`"$STATE/secrets/webhook.bearer"`, redeploy with `--bearer-secret webhook.bearer`, and include
+`-H "Authorization: Bearer <secret>"` on `curl`. The deployment JSON lists the declared
+listener under `webhooks`.
+
+Preparation checks that the tool and notification programs are executable, unless `--skip-preflight` is given.
+The app opens `$HOME/.circular/state` by default, as described in QUICKSTART §2–3.
+Its menus do not open this walkthrough's separate `$STATE`.
+Launch it with `--state "$STATE"` and a separate `--user-data-dir` (QUICKSTART §3).
+Remove that profile directory after the app exits.
+Enter the incident container and open **Journal & Replay**. Find the arrival at `resolved` (mount `resolved-door`) and open its row. The operating log on stderr does not show them as arrival records.
+
+## Local notification center
+
+By default, deployment configures `notify` with `program: "$TPL/bin/notify"`. The program
+receives the title as its first argument and the body as its second; standard input is empty.
+It calls `/usr/bin/osascript` with those fields as arguments, so quotes and line breaks in a
+notification stay data (see the `notify` reference page). macOS notification settings control
+how the submitted notification is displayed.
+
+To exercise escalation locally, use the failing tool copies described in step 2 under "Send
+notifications to Slack" while keeping the default `--notify-program`. A verification failure
+submits *"Incident verification failed"* to the same notification center.
+
+## Send notifications to Slack
+
+After running the local example:
 
 1. Create an Incoming Webhook in Slack, write its URL to `$STATE/secrets/slack.webhook_url`
-   with mode 0600, and add the following binding to `config.toml`.
+   (inside a mode-0700 `$STATE/secrets` directory) with mode 0600, and redeploy with
+   `--notify-webhook-secret slack.webhook_url` — no daemon restart is required:
 
-   ```toml
-   [[notify.channel]]
-   name = "slack"
-   sink = { slack_webhook = { secret = "slack.webhook_url" } }
+   ```sh
+   mkdir -p -m 700 "$STATE/secrets"
+   printf %s "https://hooks.slack.com/services/..." > "$STATE/secrets/slack.webhook_url"
+   chmod 600 "$STATE/secrets/slack.webhook_url"
+   circular template deploy incident-autopilot --state "$STATE" --pipeline "$PIPELINE" \
+     --remediator "$TPL/bin/remediate" --verifier "$TPL/bin/verify" \
+     --notify-webhook-secret slack.webhook_url
    ```
 
-2. Replace `bin/verify` with a copy that always fails (`exit 5`), or inject after removing the
-   `fix.txt` write from `bin/remediate`.
-3. After the same POST, the smoke passes when *"Incident verification failed — verifier exited
-   5"* arrives in the Slack channel. Make the remediation itself fail (`exit 7`) and *"Incident
-   remediation failed — remediator exited 7"* arrives instead. Leave the sample programs alone
-   (both succeed) and the same channel receives *"Incident resolved — verifier confirmed the
+2. To exercise failure, make copies of the sample programs under your state directory and
+   make the verifier copy exit 5, or make the remediator copy exit 7. Redeploy with
+   `--remediator` and `--verifier` naming the copies. Leave the installed template files
+   unchanged.
+3. Send another POST with a new `Idempotency-Key`.
+   A verifier that exits 5 sends *"Incident verification failed — verifier exited
+   5"* to the Slack channel. A remediator that exits 7 sends *"Incident
+   remediation failed — remediator exited 7"* instead. With the original sample programs, the channel receives *"Incident resolved — verifier confirmed the
    remediation: fix marker present"*. The title and the body are separate fields; they are
    joined here only for readability.
 
-The URL stays in the daemon vault and is not carried in a config, an effect, a receipt or a
+The URL stays in `<state>/secrets/` and is not carried in a config, an effect, a receipt or a
 diagnostic.
 
-## Honest limits
+## Limits
 
-- The notification body is not constant text. The two failures carry the measured
-  `value.exit`, and the resolution notification carries the verifier's `value.stdout`. An
-  effect result's `stdout` and `stderr` are Bytes on the wire, so the existing CEL `string(...)`
-  conversion is what produces the String body. That conversion is not total over bytes that are
-  not UTF-8 — if the verifier emits stdout that is not UTF-8, that notification is recorded as a
-  domain failure (Err) rather than as a silent true or false, and it is not delivered. `exit` is
-  an Int and has no such limit.
-- `stderr` is not carried in any body. Putting it in a failure notification would let the
-  same UTF-8 limit cost you the escalation itself, so only `exit`, an Int, is carried.
-- This template does not include agent triage.
-- Two further limits: the allowlist is not a sandbox, and a `remediate` or `verify` run that
-  fails is not retried. A run is ended at `process.deadline_secs`, and a notification that
-  fails transiently is retried on the `effects.retry_delays` schedule (QUICKSTART §2).
+Failure notifications include the tool's exit code.
+Resolution notifications include the verifier's standard output.
+If the verifier's stdout is not UTF-8, the notification is recorded as a domain failure (`Err`).
+That notification is not delivered.
+Notification bodies omit standard error.
+
+This template does not include agent triage.
+Spawned tool processes run inside the OS process boundary.
+A failed remediation or verification process is not retried.
+The daemon ends a process at `process.deadline_secs`.
+Transient notification failures are retried in the order specified by `effects.retry_delays` (Quickstart §2).
 
 ## Grafana contact point: the default webhook payload
 
-In a Grafana contact point, choose Webhook and set the URL to the daemon's
-`http://<webhook-host>:<webhook-port>/v1/ingress/incidents`. Set the Authorization scheme to
-`Bearer` and the credentials to the same value as the daemon's webhook bearer. Name this contact
-point as the receiver of your alert rule. **Do not set a custom payload or a payload template.**
-Send Grafana's default JSON unchanged. These setting names were measured on Grafana 13.1.0.
+In a Grafana contact point, choose Webhook and set the URL to
+`http://127.0.0.1:32180/incidents` (or the `--listen` and `--path` you deployed with, listed in
+the deployment JSON's `webhooks` array). Grafana must be able to reach that address. If you
+deployed with `--bearer-secret`, set the Authorization scheme to `Bearer` with that secret's
+value. Use this contact point as the receiver of your alert rule and send Grafana's default
+JSON without a custom payload or payload template.
 
 The template reads the webhook envelope's `body` with the existing JSON parse, and a map on the
 same wire turns the first alert's `fingerprint` into `id` and sets `tool` to `remediate`.
@@ -209,86 +212,58 @@ same wire turns the first alert's `fingerprint` into `id` and sets `tool` to `re
 alert's `labels.alertname`, joined by single spaces. The demo rule must carry a `fault_flag`
 label (for example `paymentFailure`). The remaining alert fields, `annotations` included, are
 not put into the call arguments. When several alerts arrive batched together, one call is made
-from the first alert. This scope is the same as the first fingerprint call that was measured
-working.
+from the first alert.
 
 A 202 means the webhook was accepted. Execution success is confirmed by an arrival at
 `resolved-door`. `escalation-door` observes the notify inlet, so every notification this graph
 emits passes through it — the two remediation and verification failures and the one resolution.
 The route's unmatched inputs and tool call errors are confirmed as arrivals on the
 alert's input at `invalid-incident-door`. That alert can observe an input arrival immediately,
-and the firing delay of its true predicate is 1 millisecond. All three lanes emit an object with
-the same `id`, `tool` and `arguments` String fields. Apply the existing CEL `string(...)`
-conversion to the Grafana fields: if one branch alone emits a different field type, the whole
-merges to Any and the tool input connection is refused. A non-Grafana object with no `alerts`
+and the firing delay of its true predicate is 1 millisecond. All three branches emit an object with the same `id`, `tool` and `arguments` String fields. Use the existing CEL `string(...)` conversion for the Grafana fields. If even one branch emits a different field type, the merged type becomes Any and the wire to the tool input is rejected. A non-Grafana object with no `alerts`
 becomes `{id: "invalid-incident", tool: "unmatched", arguments: ""}` and goes to
-`invalid-incident-door`. An existing direct `{id, tool, arguments}` call also belongs to that
-lane. `sample-incident.json` is provided in the Grafana shape, and the raw input is visible in
-the flight recorder.
+`invalid-incident-door`. A direct `{id, tool, arguments}` call also takes that branch. `sample-incident.json` contains a Grafana-shaped input. To inspect the original payload on the canvas, enter the container and open the `incident_input` row in **Journal & Replay**.
 
 ### Disposition of invalid input
 
-Four classes of input split across the three wires into the door, and **which lane it was is
-distinguishable at the door.**
+Four kinds of input reach the door over three wires. The recorded body shows which branch each input took.
 
 | Input | Where it splits | Body recorded at the door | Call the alert sees |
 |---|---|---|---|
 | Non-Grafana JSON that decodes | the else branch of the ingress map → `route.unmatched` | `{id, tool: "unmatched", arguments: ""}` | the same object |
-| Malformed JSON | failure of the wire preprocessing `parse` (position 0) → `match.err` | `{code: "processing", detail: [3, {failure_point: {edge, step}}]}` | `{id, tool: "preprocess", arguments: "processing"}` |
+| Malformed JSON | failure of the wire preprocessing `parse` (position 0) → `match.err` | `{code: "processing", detail: ["input_out_of_domain", {failure_point: {edge, step}}]}` | `{id, tool: "preprocess", arguments: "processing"}` |
 | JSON whose `alerts` cannot be read | failure of the wire preprocessing `map` (position 1) → `match.err` | the same shape, with `step.kind` equal to `map` | the same |
-| Tool call error | `remediate._error` | the failure reason string | `{id, tool: "remediate", arguments: <reason>}` |
+| Remediation tool failure | `remediate.result` → `remediate_match.err` | `{code, detail, body: {call, effect?}}` | `{id, tool: "remediate", arguments: <failure>}`: the effect failure kind, such as `"approval_denied"`, or the reason code |
 
-**Malformed JSON is not folded into an unmatched call.** A combinator is preprocessing on the
-destination inlet, and its failure stays an envelope-level `Err` that skips the remaining steps
-and reaches `input_match.event` — `match` splits that tag and emits the reason on `err` (see the
-`match` reference page; an envelope-level `Err` is governed by the wire's error port rules).
-Wiring that `err` into the door is **this template's own sequence of verbs**, and there is no
-place where the engine turns a preprocessing failure into a tool call. A rejection must not look
-like an ordinary call, which is why the `tool` values of the two lanes differ.
+**Malformed JSON does not become an unmatched call.** If a preprocessing step fails at the destination inlet, the envelope keeps its `Err` tag and skips the remaining steps. At `input_match.event`, `match` reads that tag and emits the reason on `err` (see the `match` reference page).
+This template wires `err` to the door. The engine does not turn preprocessing failures into tool calls. The two branches use different `tool` values so you can distinguish a rejection from an ordinary call.
 
-**`processing` identifies a processing rejection.** The code applies regardless of whether
-an error outlet is wired. Its `detail` retains the processing cause and optional preprocessing
-failure location. This template wires the failure lane as `match.err → invalid_incident`.
+**`processing` identifies a processing rejection.** Its `detail` retains the processing cause
+and optional preprocessing failure location. This template wires the failure branch as `match.err → invalid_incident`.
 
-**The body recorded at the door is that door's pre-preprocessing original.** An arrival record
-holds the value before preprocessing, and only the `Ok` that passed the chain goes on to the
-main logic. That is why the third and fourth columns of the table above differ — `arrival.scan`
-answers the third column, and the alert sees the fourth.
+**The door records the body before preprocessing.** Only an `Ok` value that passes the preprocessing steps reaches the actor's main logic. That is why the third and fourth columns of the table above differ — the scoped
+actor's `actor.events` arrival rows show the third column, and the alert sees the fourth.
 
-**A door's arrival sequence holds more than deliveries.** The mount hangs on the
-`invalid_incident` actor and `arrival.scan` answers that actor's arrivals, so besides the
-delivery rows (kind 1) the same sequence holds one result-summary row (kind 3) for the
-`Schedule` the alert arms for its own firing delay, and one `_timer` row (kind 2) for the wake-up
-of that schedule. A true predicate arms once and does not arm again (see the `alert` reference
-page). This sequence is cross-checked by fixtures, offline witnesses and a live daemon probe. None of
-the three are published.
+**An actor's arrival sequence holds more than deliveries.** Select `kind: "actor_arrival"`
+for the `invalid_incident` actor in this deployment's scope.
+Its `event` inlet receives the rejected inputs, and its `_timer` inlet receives the alert's
+scheduled wake. `arrival.scan` takes only a root mount name; use `actor.events`
+for this nested deployment.
 
-This ingress is the daemon's **general webhook mount**, so the ceiling on a serialized request
+This ingress is a `webhook` source actor, so the ceiling on a serialized request
 body is **1 MiB (1,048,576 bytes)** and anything larger gets a 413. That is a different value
 from the 16 MiB of the dedicated `otlp` receiver (see the `otlp` reference page).
 
-Offline verification and the arrival-verification slot on an isolated daemon are not
-published. The published artifacts contain neither tests nor contract vectors.
-Bind the absolute paths of this directory's `bin/remediate` and `bin/verify` into the daemon's
-process allowlist.
-A complete raw payload capture is not on hand, so the Grafana values in the current tests are
-independently synthesized literals of the documented fields. Comparison against a measured raw
-payload is not done.
-
-A spawn result's `value.exit` is an Int. The four success and failure predicates compare it
-against the CEL Int literal `0`. `0u` is a UInt, and comparing it against an Int exit yields Err.
-On the SDK wire an Int is a bigint, and the JavaScript spelling `0n` is not evidence of a UInt.
-
-The current public port shape of `tool_executor` is an open object, and the `value` shape of an
-effect result is Any. Generated types therefore cannot narrow `value.exit` to Int. Given an
-explicit Int shape the generator prints `bigint`. Without a shape at the source, not every tool
-result is treated as a process result. This finding and the Int/UInt distinction are recorded in
-`exit-types.golden`, which is not published.
+Process exit values are integers.
+Use the CEL integer literal `0` when comparing an exit code to success.
+The unsigned literal `0u` also matches only exit code zero.
+The `tool_executor` output has an open object shape.
+An effect result's `value` has shape `Any`.
+Generated types therefore do not narrow `value.exit` to an integer.
 
 ## Approval for effect execution
 
-Approval sits on the declaration that produces the effect. `request`, `file`, `notify` and
-`listener` take it on each grant (`capabilities.<grant>.approval`), `agent` on the `approval` of
+Approval sits on the declaration that produces the effect. `request`, `file` and
+`notify` take it on each grant (`capabilities.<grant>.approval`), `agent` on the `approval` of
 its actor config, and process execution on `tools.<name>.approval` inside `tool_executor`. The
 only values are `"none"` and `"required"`. A grant's approval must be written; the agent's and a
 tool's may be omitted, which means `"none"`, and the SDK does not append a field you omitted.
@@ -318,3 +293,16 @@ export let remediate = toolExecutor({
 An actor that holds grants has no top-level `approval`; a declaration that writes one is
 refused. The SDK's validation and reconstruction preserve omission, explicit `none` and
 `required` exactly as written.
+
+## Edit the deployment
+
+The `session` field in the deployment JSON gives the session directory.
+The `program` and `current` fields give the paths to the submitted and reconstructed code. The `delta` field summarizes the declaration changes.
+Write a change in that session directory.
+Apply it with the session path printed by deployment:
+
+```sh
+SESSION="<session>"
+PROGRAM="<relative.ts>"
+circular edit --state "$STATE" --pipeline "$PIPELINE" --session "$SESSION" --program "$PROGRAM" --approve
+```

@@ -1,3 +1,7 @@
+// The serde_json crate implements a Serializer for its own Value enum, that is
+// almost exactly the same to our Value enum, so this is more or less copied
+// from [serde_json](https://github.com/serde-rs/json/blob/master/src/value/ser.rs),
+// also mentioned in the [serde documentation](https://serde.rs/).
 
 use crate::{objects::Key, Value};
 use serde::{
@@ -51,6 +55,9 @@ pub struct Duration(pub chrono::Duration);
 
 #[cfg(feature = "chrono")]
 impl Duration {
+    // Since serde can't natively represent durations, we serialize a special
+    // newtype to indicate we want to rebuild the duration in the result, while
+    // remaining compatible with most other Serializer implementations.
     const NAME: &str = "$__cel_private_Duration";
     const STRUCT_NAME: &str = "Duration";
     const SECS_FIELD: &str = "secs";
@@ -77,6 +84,9 @@ impl ser::Serialize for Duration {
     where
         S: ser::Serializer,
     {
+        // chrono::Duration's Serialize impl isn't stable yet and relies on
+        // private fields, so attempt to mimic serde's default impl for std
+        // Duration.
         struct DurationProxy(chrono::Duration);
         impl Serialize for DurationProxy {
             fn serialize<S: ser::Serializer>(
@@ -134,6 +144,9 @@ pub struct Timestamp(pub chrono::DateTime<FixedOffset>);
 
 #[cfg(feature = "chrono")]
 impl Timestamp {
+    // Since serde can't natively represent timestamps, we serialize a special
+    // newtype to indicate we want to rebuild the timestamp in the result,
+    // while remaining compatible with most other Serializer implementations.
     const NAME: &str = "$__cel_private_Timestamp";
 }
 
@@ -784,6 +797,7 @@ impl ser::Serializer for TimeSerializer {
 
     type SerializeStruct = SerializeTimestamp;
 
+    // Should never be used, so just reuse existing.
     type SerializeSeq = SerializeVec;
     type SerializeTuple = SerializeVec;
     type SerializeTupleStruct = SerializeVec;
@@ -982,11 +996,14 @@ mod tests {
     primitive_test!(test_u64_zero, "0u", 0_u64);
     primitive_test!(test_i64_zero, "0", 0_i64);
     primitive_test!(test_f64_zero, "0.0", 0_f64);
+    //primitive_test!(test_f64_zero, "0.", 0_f64); this test fails
     primitive_test!(test_bool_false, "false", false);
     primitive_test!(test_bool_true, "true", true);
     primitive_test!(test_string_empty, "\"\"", "");
     primitive_test!(test_string_non_empty, "\"test\"", "test");
     primitive_test!(test_byte_ones, r#"b"\001\001""#, vec!(1_u8, 1_u8));
+    // primitive_test!(test_triple_double_quoted_string, #"r"""""""#, "");
+    // primitive_test!(test_triple_single_quoted_string, "r''''''", "");
     primitive_test!(test_utf8_character_as_bytes, "b'ÿ'", vec!(195_u8, 191_u8));
 
     #[test]
@@ -1057,6 +1074,7 @@ mod tests {
         ])
         .into();
 
+        // Test with CEL because iterator is not implemented for Value::Map
         let program =
             Program::compile("expected.all(key, serialized[key] == expected[key])").unwrap();
         let mut context = Context::default();
@@ -1102,6 +1120,7 @@ mod tests {
     }
     #[test]
     fn test_options() {
+        // Test Option serialization
         let wrapped = to_value(TestCompoundTypes::Wrapped(None)).unwrap();
         let expected: Value = HashMap::from([("Wrapped", Value::Null)]).into();
         let program = Program::compile("test == expected").unwrap();
@@ -1123,6 +1142,7 @@ mod tests {
 
     #[test]
     fn test_tuples() {
+        // Test Tuple serialization
         let tuple = to_value(TestCompoundTypes::Tuple(12, 16)).unwrap();
         let expected: Value = HashMap::from([(
             "Tuple",
@@ -1139,6 +1159,7 @@ mod tests {
 
     #[test]
     fn test_structs() {
+        // Test Struct serialization
         let test_struct = TestCompoundTypes::Struct {
             a: 32_i32,
             nested: HashMap::from_iter([(
@@ -1179,6 +1200,7 @@ mod tests {
 
     #[test]
     fn test_maps() {
+        // Test Map serialization
         let map = to_value(TestCompoundTypes::Map(
             HashMap::<String, &'static Bytes>::from_iter([(
                 "Test".to_string(),
@@ -1214,6 +1236,8 @@ mod tests {
                     .unwrap()
                     .into(),
             },
+            // Let's test chrono::Duration's particular handling around math
+            // and negatives and timestamps from BCE.
             TestTimeTypes {
                 dur: chrono::Duration::milliseconds(-1527).into(),
                 ts: "-0001-12-01T00:00:00-08:00"
@@ -1307,6 +1331,8 @@ mod tests {
     fn test_time_json() {
         use chrono::FixedOffset;
 
+        // Test that Durations and Timestamps serialize correctly with
+        // serde_json.
         let tests = [
             TestTimeTypes {
                 dur: chrono::Duration::milliseconds(1527).into(),

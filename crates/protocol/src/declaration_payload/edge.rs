@@ -166,7 +166,7 @@ pub struct PositiveCapacityError;
 
 impl fmt::Display for PositiveCapacityError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str("edge capacity must be positive")
+        formatter.write_str("wire capacity must be positive")
     }
 }
 
@@ -179,12 +179,14 @@ pub struct WirePolicy {
 }
 
 impl WirePolicy {
+    pub const DEFAULT_CAPACITY: PositiveCapacity = match PositiveCapacity::new(64) {
+        Ok(capacity) => capacity,
+        Err(_) => panic!("default edge capacity must be positive"),
+    };
+
     pub const DEFAULT_EDGE: Self = Self {
         delivery: Delivery::Lossless,
-        capacity: match PositiveCapacity::new(64) {
-            Ok(capacity) => Some(capacity),
-            Err(_) => panic!("64 is positive"),
-        },
+        capacity: Some(Self::DEFAULT_CAPACITY),
     };
 
     #[must_use]
@@ -201,6 +203,14 @@ impl WirePolicy {
     pub const fn capacity(self) -> Option<PositiveCapacity> {
         self.capacity
     }
+
+    #[must_use]
+    pub const fn effective_capacity(self) -> usize {
+        match self.capacity {
+            Some(capacity) => capacity.get(),
+            None => Self::DEFAULT_CAPACITY.get(),
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
@@ -210,15 +220,17 @@ pub enum PreprocessKind {
     Bang,
     Parse,
     Flatten,
+    Encode,
 }
 
 impl PreprocessKind {
-    pub const ALL: [Self; 5] = [
+    pub const ALL: [Self; 6] = [
         Self::Map,
         Self::Filter,
         Self::Bang,
         Self::Parse,
         Self::Flatten,
+        Self::Encode,
     ];
 
     pub const fn as_str(self) -> &'static str {
@@ -228,6 +240,7 @@ impl PreprocessKind {
             Self::Bang => "bang",
             Self::Parse => "parse",
             Self::Flatten => "flatten",
+            Self::Encode => "encode",
         }
     }
 
@@ -352,6 +365,13 @@ pub struct DeclaredEdgeKey {
 pub enum EdgeKey {
     Declared(DeclaredEdgeKey),
     Outcome(PlanActorKey),
+    ConfigReference {
+        from: (PlanActorKey, PortId),
+        target: PlanActorKey,
+        slot: circular_core::FieldPath,
+        /// Producer-local arrival that installed this reference sender.
+        installed: u64,
+    },
 }
 
 #[must_use]
@@ -364,6 +384,18 @@ pub fn edge_identity_value(edge: &EdgeKey) -> Value {
         .expect("the two keys differ")
     };
     match edge {
+        EdgeKey::ConfigReference {
+            from,
+            target,
+            slot,
+            installed,
+        } => Value::array([
+            Value::Int(3),
+            endpoint(from),
+            crate::scope_identity::plan_actor_key_value(target),
+            Value::array(slot.segments().iter().cloned().map(Value::String)),
+            Value::UInt(*installed),
+        ]),
         EdgeKey::Declared(key) => Value::Array(vec![
             Value::Int(1),
             endpoint(&key.from),
@@ -405,7 +437,21 @@ pub fn decode_edge_identity(value: Value) -> Result<EdgeKey, PayloadRejection> {
             Ok(EdgeKey::Declared(DeclaredEdgeKey { from, to, ordinal }))
         }
         (2, 2) => Ok(EdgeKey::Outcome(decode_plan_actor_key(parts.remove(1))?)),
-        (1 | 2, _) => Err(PayloadRejection::WrongCarrier { key: "edge" }),
+        (3, 5) => {
+            let Value::UInt(installed) = parts.remove(4) else {
+                return Err(PayloadRejection::WrongCarrier { key: "edge" });
+            };
+            let slot = super::actor::decode_reference_slot(parts.remove(3))?;
+            let target = decode_plan_actor_key(parts.remove(2))?;
+            let from = decode_identity_endpoint(parts.remove(1))?;
+            Ok(EdgeKey::ConfigReference {
+                from,
+                target,
+                slot,
+                installed,
+            })
+        }
+        (1 | 2 | 3, _) => Err(PayloadRejection::WrongCarrier { key: "edge" }),
         (other, _) => Err(PayloadRejection::UnknownArm { tag: other }),
     }
 }
@@ -529,7 +575,9 @@ fn decode_edge_declaration(value: Value) -> Result<EdgeDeclaration, PayloadRejec
 fn decode_edge_key(value: Value) -> Result<DeclaredEdgeKey, PayloadRejection> {
     match decode_edge_identity(value)? {
         EdgeKey::Declared(key) => Ok(key),
-        EdgeKey::Outcome(_) => Err(PayloadRejection::ArmNotAdmitted),
+        EdgeKey::Outcome(_) | EdgeKey::ConfigReference { .. } => {
+            Err(PayloadRejection::ArmNotAdmitted)
+        }
     }
 }
 
@@ -570,7 +618,6 @@ pub fn upsert_edge_from_value(
 
     let edge = match tag {
         1 => AddressRef::Absolute(key),
-        2 => AddressRef::EpochLocal(key),
         3 => AddressRef::Relative(key),
         other => return Err(PayloadRejection::UnknownArm { tag: other }),
     };
@@ -605,7 +652,6 @@ pub fn retire_edge_from_value(
 
     let edge = match tag {
         1 => AddressRef::Absolute(key),
-        2 => AddressRef::EpochLocal(key),
         3 => AddressRef::Relative(key),
         other => return Err(PayloadRejection::UnknownArm { tag: other }),
     };
@@ -817,7 +863,7 @@ mod upsert_edge_tests {
         );
         assert_eq!(
             PreprocessKind::ALL.map(PreprocessKind::as_str),
-            ["map", "filter", "bang", "parse", "flatten"]
+            ["map", "filter", "bang", "parse", "flatten", "encode"]
         );
     }
 
@@ -829,10 +875,11 @@ mod upsert_edge_tests {
                 | PreprocessKind::Filter
                 | PreprocessKind::Bang
                 | PreprocessKind::Parse
-                | PreprocessKind::Flatten => {}
+                | PreprocessKind::Flatten
+                | PreprocessKind::Encode => {}
             }
         }
-        assert_eq!(PreprocessKind::ALL.len(), 5);
+        assert_eq!(PreprocessKind::ALL.len(), 6);
         let spellings: std::collections::BTreeSet<_> = PreprocessKind::ALL
             .iter()
             .map(|kind| kind.as_str())
@@ -949,11 +996,38 @@ mod upsert_edge_tests {
     }
 
     #[test]
+    fn a_non_reduced_delay_is_refused() {
+        for (num, den) in [(2, 4), (3, 9), (0, 2)] {
+            let bytes = body(
+                edge_key("a", "b", 0),
+                declaration("a", "b", 0, delay(num, den)),
+            );
+            assert_eq!(
+                decode_upsert_edge(&bytes, AddressContext::Mutation, CEILINGS),
+                Err(PayloadRejection::NotCanonical { key: "delay" }),
+                "{num}/{den}"
+            );
+        }
+    }
+
+    #[test]
     fn a_zero_denominator_is_refused() {
         let bytes = body(edge_key("a", "b", 0), declaration("a", "b", 0, delay(1, 0)));
         assert_eq!(
             decode_upsert_edge(&bytes, AddressContext::Mutation, CEILINGS),
             Err(PayloadRejection::WrongCarrier { key: "den" })
+        );
+    }
+
+    #[test]
+    fn a_key_that_disagrees_with_its_declaration_is_refused() {
+        let bytes = body(
+            edge_key("bang", "map", 0),
+            declaration("bang", "filter", 0, delay(0, 1)),
+        );
+        assert_eq!(
+            decode_upsert_edge(&bytes, AddressContext::Mutation, CEILINGS),
+            Err(PayloadRejection::KeyDisagreesWithDeclaration)
         );
     }
 
@@ -1183,22 +1257,67 @@ mod retire_tests {
     }
 
     #[test]
+    fn a_retire_edge_key_has_no_attrs() {
+        let Value::Array(parts) = edge_key() else {
+            panic!("the edge key must be a tagged array");
+        };
+        let Value::Object(from) = parts[1].clone() else {
+            panic!("the endpoint must be an object");
+        };
+        let mut entries = from.into_map().into_iter().collect::<Vec<_>>();
+        entries.push(("attrs".to_owned(), Value::Null));
+        let widened_endpoint =
+            Value::Object(ObjectValue::try_from_entries(entries).expect("keys do not overlap"));
+        let mut widened = parts.clone();
+        widened[1] = widened_endpoint;
+        assert_eq!(
+            decode_retire_edge(
+                &one_key(
+                    "edge",
+                    Value::Array(vec![Value::Int(1), Value::Array(widened)])
+                ),
+                AddressContext::Mutation,
+                CEILINGS
+            ),
+            Err(PayloadRejection::UnknownKey("attrs".to_owned()))
+        );
+        let mut lengthened = parts;
+        lengthened.push(Value::Null);
+        assert_eq!(
+            decode_retire_edge(
+                &one_key(
+                    "edge",
+                    Value::Array(vec![Value::Int(1), Value::Array(lengthened)])
+                ),
+                AddressContext::Mutation,
+                CEILINGS
+            ),
+            Err(PayloadRejection::WrongCarrier { key: "edge" })
+        );
+    }
+
+    #[test]
     fn the_context_partitions_the_arms() {
         let actor = one_key(
             "actor",
-            Value::Array(vec![Value::Int(2), key_object(&["gate"], "map")]),
+            Value::Array(vec![Value::Int(3), key_object(&["gate"], "map")]),
         );
-        assert!(decode_retire_actor(&actor, AddressContext::Mutation, CEILINGS).is_ok());
+        assert!(decode_retire_actor(&actor, AddressContext::AuthoringSnapshot, CEILINGS).is_ok());
         assert_eq!(
-            decode_retire_actor(&actor, AddressContext::AcceptedHistory, CEILINGS),
+            decode_retire_actor(&actor, AddressContext::Mutation, CEILINGS),
             Err(PayloadRejection::ArmNotAdmitted)
         );
 
-        let edge = one_key("edge", Value::Array(vec![Value::Int(2), edge_key()]));
-        assert!(decode_retire_edge(&edge, AddressContext::Mutation, CEILINGS).is_ok());
+        let edge = one_key("edge", Value::Array(vec![Value::Int(3), edge_key()]));
+        assert!(decode_retire_edge(&edge, AddressContext::AuthoringSnapshot, CEILINGS).is_ok());
         assert_eq!(
             decode_retire_edge(&edge, AddressContext::AcceptedHistory, CEILINGS),
             Err(PayloadRejection::ArmNotAdmitted)
+        );
+        let vacant = one_key("edge", Value::Array(vec![Value::Int(2), edge_key()]));
+        assert_eq!(
+            decode_retire_edge(&vacant, AddressContext::Mutation, CEILINGS),
+            Err(PayloadRejection::UnknownArm { tag: 2 })
         );
     }
 }

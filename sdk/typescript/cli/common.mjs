@@ -2,14 +2,61 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { CircularUInt } from '@circular/protocol';
+import { Exit, RejectionReason } from '@circular/protocol/tables';
+import { actorIdentityFromValue } from '@circular/protocol/establishment';
 
-export const EXIT = Object.freeze({ OK: 0, FAILED: 1, USAGE: 2, WAIT: 4 });
+export const EXIT = Object.freeze({
+  OK: Exit.find(row => row.name === 'None').tag,
+  FAILED: Exit.find(row => row.name === 'Failed').tag,
+  USAGE: Exit.find(row => row.name === 'FixRequest').tag,
+  WAIT: Exit.find(row => row.name === 'Wait').tag,
+});
 
-export const exitFor = error => (error?.commitUnknown === true ? EXIT.WAIT : EXIT.FAILED);
+/** No daemon answer and an unknown commit both mean wait; an answered refusal does not. */
+export function exitFor(error) {
+  if (error instanceof UsageError || error instanceof TargetError) return EXIT.USAGE;
+  const connection = error?.code === 'CONNECT_FAILED' ? error.cause?.code : null;
+  return error?.commitUnknown === true || ['ENOENT', 'ECONNREFUSED', 'ETIMEDOUT'].includes(connection)
+    || ['SOCKET_MISSING', 'REQUEST_TIMED_OUT', 'QUERY_TIMED_OUT', 'SUBSCRIPTION_UNANSWERED', 'SESSION_CLOSED'].includes(error?.code)
+    ? EXIT.WAIT : EXIT.FAILED;
+}
 
-export function failure(io, command, error, check = null) {
-  io.stderr.write(`${command}: ${error?.message ?? error}${check === null ? '' : ` ${check}`}\n`);
+export function failure(io, command, error, options = {}) {
+  const report = failureReport(error, { ...options, command });
+  if (options.json) writeJson(io, { error: report.error, ...(report.next && { next: report.next }) });
+  else io.stderr.write(`${command}: ${report.text}\n${report.next ? report.next + '\n' : ''}`);
   return exitFor(error);
+}
+
+/** The wire partition selects the code. The original rejection remains available to JSON readers. */
+export function refusalLine(request, body, partition) {
+  const { code, message, at, hint } = body;
+  const value = Number(code?.value ?? code);
+  const reason = RejectionReason.find(row => row.codes[partition] === value)?.name;
+  const rejection = { ...plain(body), code: value, ...(reason && { reason }) };
+  const detail = typeof at?.code === 'string' && (at.slot === null || typeof at.slot === 'string')
+    && Object.keys(at).length === 2
+    ? at.code + (at.slot === null ? '' : ` at ${at.slot}`) : JSON.stringify(rejection.at);
+  const text = `${message} (${request}: ${value}${reason ? ' ' + reason : ''}${at == null ? '' : '; ' + detail})`
+    + (hint == null ? '' : `; ${hint}`);
+  return Object.assign(new Error(text), { code, hint, at, rejection });
+}
+
+export function failureReport(error, { state, pipeline, command, argv } = {}) {
+  const establishment = error?.code === 'ESTABLISHMENT_REJECTED';
+  const observed = establishment ? refusalLine('Hello', error.cause, 'SessionMechanics') : error;
+  const protocol = error?.diagnostics?.find(detail => detail.protocol?.code > 0)?.protocol;
+  const rejection = observed?.rejection ?? (protocol && refusalLine('Edit', protocol, 'Declaration').rejection);
+  let next = null;
+  if (error?.code === 'SOCKET_MISSING' && state) next = `circular daemon start --state ${shellQuote(state)}`;
+  else if (establishment && rejection.at?.code === 'session_policy.unresolved' && rejection.at.slot === 'target' && state) {
+    next = `circular pipeline list --state ${shellQuote(state)}`;
+  } else if (error instanceof UsageError && ['--session', '--rollback'].includes(error.argument) && state && pipeline) {
+    next = `circular edit --state ${shellQuote(state)} --pipeline ${shellQuote(pipeline)}`;
+  } else if (rejection?.reason === 'RevisionConflict' && argv) next = [command, ...argv.map(shellQuote)].join(' ');
+  return { text: observed?.message ?? String(observed),
+    error: rejection ?? { code: error?.code ?? error?.name, message: observed?.message ?? String(observed) }, next };
 }
 
 import { OWNER_LOCAL_SOCKET_NAME as SOCKET_NAME, OWNER_LOCAL_RESOURCE_CEILINGS as CEILINGS } from '@circular/client';
@@ -18,6 +65,8 @@ export { SOCKET_NAME, CEILINGS };
 export const CLAIM_SUFFIX = '.owner-local.lock';
 
 export const packageRoot = path.resolve(import.meta.dirname, '..');
+
+export const shellQuote = value => `'${String(value).replaceAll("'", "'\\''")}'`;
 
 export class UsageError extends Error {}
 export class TargetError extends Error {}
@@ -52,18 +101,22 @@ export function parseFlags(argv, spec) {
   return options;
 }
 
-export function requireState(options, { mustExist = true } = {}) {
+export function requireState(options, { mustExist = true, home } = {}) {
   const state = options.state;
-  if (!state || !path.isAbsolute(state)) throw new UsageError('--state requires an absolute directory');
+  if (!state || !path.isAbsolute(state)) throw new UsageError('--state requires an absolute path');
   if (!mustExist) return path.resolve(state);
   let canonical;
   try { canonical = fs.realpathSync(path.resolve(state)); }
   catch (error) { throw new TargetError(`--state ${state}: ${error.code === 'ENOENT' ? 'no such directory' : error.message}`); }
-  const home = fs.realpathSync(os.userInfo().homedir);
-  if (!canonical.startsWith(`${home}${path.sep}`)) throw new TargetError('state must be strictly below the user home');
+  const actualHome = fs.realpathSync(home ?? os.userInfo().homedir);
+  if (!canonical.startsWith(`${actualHome}${path.sep}`)) throw new TargetError('--state must resolve to a subdirectory of your home');
   const stat = fs.lstatSync(canonical);
-  if (!stat.isDirectory() || stat.uid !== process.getuid() || (stat.mode & 0o7777) !== 0o700) {
-    throw new TargetError(`state must be an owned directory with mode 0700: chmod 700 ${canonical}`);
+  const invalid = (detail, remedy) => Object.assign(new TargetError(`${detail}. ${remedy}`), { detail, remedy });
+  if (!stat.isDirectory()) throw invalid(`${canonical} is not a directory`, 'Choose a directory for --state');
+  if (stat.uid !== process.getuid()) throw invalid(`another user owns ${canonical}`, 'Choose a directory you own');
+  const mode = stat.mode & 0o7777;
+  if (mode !== 0o700) {
+    throw invalid(`state directory mode is ${mode.toString(8).padStart(4, '0')} (expected 0700)`, `Run chmod 700 ${shellQuote(canonical)}`);
   }
   return canonical;
 }
@@ -87,13 +140,13 @@ export function siblingProgram(name, launcher = process.argv[1]) {
 
 export function programRemedy(name) {
   return name === 'circular'
-    ? 'install Circular with scripts/install.sh (QUICKSTART §1); in a source checkout, run node sdk/typescript/circular.mjs instead (QUICKSTART §1, lane B)'
-    : `install Circular with scripts/install.sh (QUICKSTART §1); in a source checkout, put the directory holding ${name} (cargo's target/debug) on PATH, or start the daemon by hand (QUICKSTART §3)`;
+    ? 'run scripts/install.sh (QUICKSTART §1) or, from a source checkout, run node sdk/typescript/circular.mjs (QUICKSTART §1, lane B)'
+    : `run scripts/install.sh (QUICKSTART §1). From a source checkout, add the directory containing ${name} (target/debug) to PATH or start the daemon manually (QUICKSTART §3)`;
 }
 
 export function programAbsent(name, launcher = process.argv[1]) {
   const here = path.dirname(path.resolve(launcher ?? packageRoot));
-  return `install.program.${name}: ${name} is neither beside this command (${here}) nor on PATH; ${programRemedy(name)}`;
+  return `install.program.${name}: could not find ${name} in ${here} or on PATH. ${programRemedy(name)}`;
 }
 
 export async function cliIdentity() {
@@ -109,3 +162,54 @@ export async function cliIdentity() {
 }
 
 export const writeJson = (io, value) => io.stdout.write(`${JSON.stringify(value)}\n`);
+
+/** A textual ProjectId is 32 bytes in lowercase hex. */
+export function requirePipeline(options) {
+  if (typeof options.pipeline !== 'string' || !/^[0-9a-f]{64}$/.test(options.pipeline)) {
+    throw new UsageError('--pipeline needs a 64-digit lowercase hex ProjectId from circular pipeline list --state <dir>');
+  }
+  return options.pipeline;
+}
+export const cleanlyRetired = root => (root.execution === 'retiring' || root.execution === 'retired')
+  && root.failure_detail?.code === 'pipeline.retired';
+export const pauseWord = root => (root.pause == null ? null : `pause force=${root.pause.force}`);
+/**
+ * A root's execution, lifecycle and pause, each value after its label, as doctor's pipeline.root row,
+ * circular pipeline list and circular daemon status print them. Each caller joins them with its own
+ * column spacing.
+ */
+export const rootStateWords = root => [`execution ${root.execution}`, `lifecycle ${root.lifecycle ?? 'none'}`,
+  ...(pauseWord(root) === null ? [] : [pauseWord(root)]),
+  ...(root.unstood?.length ? [`actors not standing: ${root.unstood.map(actorPath).join(', ')}`] : [])];
+/** A JSON replacer for a value inside a CLI line: a bigint as `<n>n`, bytes as their numbers. */
+export const lineJson = (_key, value) => typeof value === 'bigint' ? `${value}n`
+  : value instanceof Uint8Array ? [...value] : value;
+/**
+ * A scope as a CLI line spells it in front of a local name: each segment by its name and `/`, a segment
+ * without a name by its JSON. commit-delta.mjs spells endpoints and rows with it.
+ */
+export const scopePath = scope => (scope ?? []).map(segment => segment.name ?? JSON.stringify(segment, lineJson))
+  .map(name => `${name}/`).join('');
+const actorPath = actor => {
+  const { scope, local } = actorIdentityFromValue({ ...actor,
+    scope: actor.scope.map(([tag, ...rest]) => [BigInt(tag), ...rest]) });
+  return `${scopePath(scope)}${local}`;
+};
+export function pipelineTarget(pipeline) {
+  return { kind: 'Pipeline', project: new Uint8Array(Buffer.from(requirePipeline({ pipeline }), 'hex')) };
+}
+
+export function plain(value) {
+  if (typeof value === 'bigint') return value.toString();
+  if (value instanceof Uint8Array) return Buffer.from(value).toString('hex');
+  if (value instanceof Error) return plain({
+    ...value, message: value.message,
+    ...(value.cause === undefined ? {} : { cause: value.cause }),
+  });
+  if (Array.isArray(value)) return value.map(plain);
+  if (value && typeof value === 'object') {
+    if (value instanceof CircularUInt) return value.value.toString();
+    return Object.fromEntries(Object.entries(value).map(([key, inner]) => [key, plain(inner)]));
+  }
+  return value;
+}

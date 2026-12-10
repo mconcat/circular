@@ -139,22 +139,11 @@ impl ServerRead {
         })
     }
 
-    pub(super) fn revision_instants(
+    pub(crate) fn timeline_bins(
         &self,
-        revisions: &[(RevisionEpochId, usize)],
-    ) -> Result<Vec<u64>, String> {
-        let boundaries = revisions
-            .iter()
-            .map(|(_, position)| Boundary::Position(*position))
-            .collect::<Vec<_>>();
-        let mut instants = vec![0; boundaries.len()];
-        for column in self.timeline_columns()? {
-            self.walk_boundaries(&column, &boundaries, &mut instants, |_| false)?;
-        }
-        Ok(instants)
-    }
-
-    pub(crate) fn timeline_bins(&self, args: &TimelineBinsArgs) -> Result<TimelineBins, String> {
+        publication: &crate::kernel::system::SystemPublication,
+        args: &TimelineBinsArgs,
+    ) -> Result<TimelineBins, String> {
         let (bin_ms, covered) = args.coverage().map_err(|rejection| rejection.to_string())?;
         let from = args.from_ms;
         let scope = args
@@ -169,13 +158,13 @@ impl ServerRead {
         let columns = self.timeline_columns()?;
         if let Some(actor) = &scope
             && !columns.iter().any(|column| &column.actor == actor)
-            && !self
-                .stood_actors
+            && !publication
+                .stood
                 .iter()
                 .any(|stood| &stood.as_actor_id() == actor)
         {
             return Err(format!(
-                "stream {} has no actor `{actor}`: it neither stands nor recorded an arrival",
+                "stream {} has no standing actor or recorded arrivals for `{actor}`",
                 self.run.get()
             ));
         }
@@ -248,7 +237,7 @@ impl ServerRead {
         for row in self.store.sealed_rows()? {
             let row = row?;
             if !crate::daemon::record_rows::keeps(&row, |envelope| {
-                envelope.class_key_tag == 1
+                envelope.class_key_tag == circular_store::STREAM_ITEM_KEY_TAG
                     && matches!(
                         crate::daemon::record_rows::observation_kind(envelope),
                         Some(
@@ -340,7 +329,7 @@ impl ServerRead {
         let fitting = revisions.partition_point(fits);
         let Some(index) = fitting.checked_sub(1) else {
             return Err(format!(
-                "no recorded revision of stream {} stands at {at_ms} ms",
+                "stream {} has no recorded revision in effect at {at_ms} ms",
                 self.run.get()
             ));
         };
@@ -371,20 +360,29 @@ impl ServerRead {
             resolved_ms,
             self.run.get(),
             revisions[index].0,
-            crate::daemon::replay::replay_wire_cut(&cut)?,
+            crate::daemon::replay::replay_wire_cut(self.project(), &cut)?,
         ))
     }
 }
 
 /// Pause/Resume marks use System's own acceptance time, not a nearby user arrival.
+///
+/// Both acceptances are Lifecycle observations, so the surface's lifecycle index already holds
+/// their positions by kind. Only those rows are read; the answer does not grow with the journal.
 fn lifecycle_marks(
     records: &circular_store::JournalView,
 ) -> Result<Vec<(TimelineMarkKind, u64)>, String> {
     use crate::kernel::system::SystemBody;
     let mut marks = Vec::new();
-    for row in records.all_rows()? {
-        let row = row?;
-        let record = row.record();
+    let positions = [
+        BuiltinObservationName::SystemPauseAccepted,
+        BuiltinObservationName::SystemResumeAccepted,
+    ]
+    .iter()
+    .map(|kind| records.lifecycle_positions_of(kind))
+    .collect::<Result<Vec<_>, _>>()?;
+    for position in positions.into_iter().flatten() {
+        let record = records.row(position)?;
         let kind = match SystemBody::read(&record)? {
             Some(SystemBody::PauseAccepted { .. }) => TimelineMarkKind::Pause,
             Some(SystemBody::ResumeAccepted) => TimelineMarkKind::Resume,

@@ -2,18 +2,16 @@
  * The only source-specific boundary in the Agent Session Monitor template.
  *
  * Today it accepts scrubbed OTLP/HTTP JSON posted to the daemon's OTLP ingress. Replacing that source with a
- * Loki/Grafana pull means replacing this file's `sourceAdapter()` topology and normalization
+ * Loki/Grafana pull means replacing this file's normalization
  * transforms while preserving the normalized `{signal, recognized, evidence}` output contract.
- * Nothing in graph.mjs reads an OTLP field or an agent/vendor field directly.
+ * Nothing in program.ts reads an OTLP field or an agent/vendor field directly.
  */
-
-import { deriveBoundaryPortId } from "@circular/protocol";
 
 export const SIGNALS = Object.freeze(["logs", "metrics"]);
 
-export const INGRESS_MOUNTS = Object.freeze({
-  logs: "agent-otel-logs",
-  metrics: "agent-otel-metrics",
+export const SIGNAL_PATHS = Object.freeze({
+  logs: "/logs",
+  metrics: "/metrics",
 });
 
 /**
@@ -145,20 +143,8 @@ export function metricsNormalizationTransform() {
   return `{'signal': 'metrics', 'recognized': (("resourceMetrics" in event) && size(event.resourceMetrics) > 0), 'evidence': {${evidenceLiteral}}}`;
 }
 
-/**
- * Source topology plus its normalization boundary. `graph.mjs` composes this with the generic
- * classifier and owns no source spelling.
- */
-export function sourceAdapter({ actorKey }) {
-  const entries = Object.fromEntries(SIGNALS.map((signal) => {
-    const input = `input_${signal}`;
-    const port = deriveBoundaryPortId("inlet", actorKey(input), 0n);
-    return [signal, { input, parse: `parse_${signal}`, port }];
-  }));
-  const commonActors = SIGNALS.flatMap((signal) => [
-    { id: entries[signal].input, actorType: "input", config: { label: INGRESS_MOUNTS[signal] } },
-    { id: entries[signal].parse, actorType: "parse", config: { decoder: "json", field: "body", arguments: {} } },
-  ]);
+/** The source-specific normalization expression, filled into program.ts before admission. */
+export function logsNormalizationTransform() {
   const evidence = (names) => names.map(name => `(${LOG_EVIDENCE_PREDICATES[name]})`).join(" || ");
   const decisions = [
     ["error", ["errorSeverity", "errorAttribute", "errorOutcome", "errorText"]],
@@ -168,23 +154,5 @@ export function sourceAdapter({ actorKey }) {
   const recognized = decisions.reduceRight((otherwise, [classification, names]) =>
     `((${evidence(names)}) ? ${logsDecisionTransform(classification)} : ${otherwise})`,
     logsDecisionTransform("unclassified"));
-  const actors = [
-    ...commonActors,
-    { id: "normalize_logs", actorType: "map", config: {
-      transform: `(${LOGS_RECOGNIZED_PREDICATE} ? ${recognized} : ${logsDecisionTransform("unclassified", false)})`,
-    } },
-    { id: "normalize_metrics", actorType: "map", config: { transform: metricsNormalizationTransform() } },
-  ];
-  const edges = SIGNALS.flatMap(signal => [
-    { from: entries[signal].input, fromPort: entries[signal].port, to: entries[signal].parse, toPort: "event" },
-    { from: entries[signal].parse, fromPort: "event", to: `normalize_${signal}`, toPort: "event" },
-    { from: `normalize_${signal}`, fromPort: "event", to: `classify_${signal}`, toPort: "event" },
-  ]);
-  const mounts = SIGNALS.map((signal) => ({
-    name: INGRESS_MOUNTS[signal],
-    role: "request",
-    actor: entries[signal].input,
-    port: entries[signal].port,
-  }));
-  return Object.freeze({ entries: Object.freeze(entries), actors, edges, mounts });
+  return `(${LOGS_RECOGNIZED_PREDICATE} ? ${recognized} : ${logsDecisionTransform("unclassified", false)})`;
 }

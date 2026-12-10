@@ -115,14 +115,9 @@ fn probe_key() -> InstanceKey {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{
-        ActorArrivals, ArrivalOrigin, ArrivalStep, EdgeId, IngressEdges, Name, RecordStep, ScopeId,
-        ScopeSeg,
-    };
-    use circular_core::{
-        BaseShape, GroundShape, Payload, PortId, ProducerIdentity, Sequence, Shape, Stamp, Tick,
-    };
-    use circular_plan::{InstanceScalar, ScopeRole, admit_template};
+    use crate::{Name, ScopeId, ScopeSeg};
+    use circular_core::PortId;
+    use circular_plan::{InstanceScalar, admit_template};
 
     struct Opaque;
     fn fleet_roles() -> circular_plan::ScopeRoleTable {
@@ -171,7 +166,7 @@ mod tests {
     }
 
     fn inlet(plan: &circular_plan::ScopeRoleTable) -> KeyedInlet {
-        let template = admit_template(&fleet_roles(), &fleet_scope(), &name("cell")).unwrap();
+        let template = admit_template(plan, &fleet_scope(), &name("cell")).unwrap();
         KeyedInlet::new(template, Endpoint::new(intake(), port("event"))).unwrap()
     }
 
@@ -189,23 +184,41 @@ mod tests {
     }
 
     #[test]
+    fn the_key_chooses_the_cell_and_nothing_else_moves() {
+        let plan = fleet_roles();
+        let inlet = inlet(&plan);
+
+        let left = inlet.route(KeyedEmission::new(key("a"), 1_u8));
+        let right = inlet.route(KeyedEmission::new(key("b"), 1_u8));
+
+        assert_ne!(left.target(), right.target(), "each key gets its own cell");
+        assert_eq!(left.target().actor().name(), right.target().actor().name());
+        assert_eq!(left.target().port(), right.target().port());
+        assert_eq!(
+            left.target().actor().scope().segments()[0],
+            ScopeSeg::Child(name("fleet"))
+        );
+        assert_eq!(
+            left.target().actor().scope().segments()[1],
+            ScopeSeg::Instance {
+                of: name("cell"),
+                key: key("a"),
+            }
+        );
+
+        let again = inlet.route(KeyedEmission::new(key("a"), 9_u8));
+        assert_eq!(again.target(), left.target());
+        assert_eq!(inlet.cell_receiver(&key("a")), *left.target().actor());
+    }
+
+    #[test]
     fn an_inlet_outside_its_template_is_not_bound() {
         let plan = fleet_roles();
-        let template = admit_template(&fleet_roles(), &fleet_scope(), &name("cell")).unwrap();
+        let template = admit_template(&plan, &fleet_scope(), &name("cell")).unwrap();
         let outside = NamedActorId::new(fleet_scope(), name("elsewhere"));
         assert!(matches!(
             KeyedInlet::new(template, Endpoint::new(outside, port("event"))),
             Err(CellDerivationError::NotUnderTemplate { .. })
         ));
-    }
-
-    #[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
-    struct TestProducer(NamedActorId);
-
-    impl ProducerIdentity for TestProducer {
-        type EventProducer = NamedActorId;
-        fn from_event_producer(producer: Self::EventProducer) -> Self {
-            Self(producer)
-        }
     }
 }

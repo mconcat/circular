@@ -2,10 +2,10 @@
 /**
  * Writes `build-info.json` next to `circular.mjs` — what `circular --version` prints.
  *
- * Runs as the package's `prepack` hook, so the tarball carries the version of the manifest it was
- * packed from and the git commit of the tree (production convention: version + short SHA). The
- * file is gitignored: a source checkout has none, and `--version` then asks git
- * directly. Nothing here is a product setting — it is a description of the artifact.
+ * The installer (`scripts/install.sh`) runs it in the source tree it places, so the installation
+ * carries the version of the manifest and the git commit of that tree (production convention:
+ * version + short SHA). The file is gitignored: a source checkout has none, and `--version` then
+ * asks git directly. Nothing here is a product setting — it is a description of the installation.
  */
 import fs from "node:fs";
 import path from "node:path";

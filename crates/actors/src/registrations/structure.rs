@@ -9,7 +9,7 @@ pub(crate) fn pipeline_actor_source() -> SpecSource<NoExternalEffect> {
             "Hold a group of actors in one card, with its own inputs and outputs.",
         ),
         PortRule::new(PortSet::empty(), Box::new([])),
-        ConfigSchema::empty(),
+        SealedConfigSchema::empty(),
     )
     .with_view_config(view_defaults([("count_label", Value::string("actors"))]))
 }
@@ -27,15 +27,12 @@ pub(crate) fn input_source() -> SpecSource<NoExternalEffect> {
                 ConfigSlot::try_new(
                     crate::config::SlotKind::space(&crate::config::BaseStreamTypeExpr),
                     Required::Omittable {
-                        absent: Flow::Stream(Shape::Any),
+                        absent: Some(Flow::Stream(Shape::Any)),
                     },
                     None,
                 )
                 .expect("omittable shape has no default to mismatch")
-                .with_text(
-                    "Value type",
-                    "The type of the values this boundary injects.",
-                ),
+                .with_text("Value type", "The type of value this input accepts."),
             ),
         ]),
     )
@@ -52,7 +49,18 @@ pub(crate) fn output_source() -> SpecSource<NoExternalEffect> {
         actor_label("Output"),
         Description::from_static("Add an output to the pipeline this actor is in."),
         PortRule::new(PortSet::empty(), Box::new([])),
-        create_config_schema([boundary_label_slot()]),
+        create_config_schema([
+            boundary_label_slot(),
+            described(
+                (
+                    config_path("primary"),
+                    optional_slot(Shape::Base(BaseShape::Bool), Value::Bool(false), None)
+                        .preserving_omission(),
+                ),
+                "Primary output",
+                "Use this output by default when the pipeline has several outputs.",
+            ),
+        ]),
     )
     .with_boundary(BoundaryPortRule::new(
         circular_protocol::boundary_port::BoundaryPortDirection::Outlet,

@@ -14,14 +14,7 @@ export function tierAt(zoom, held = DETAIL) {
   return DETAIL;
 }
 
-export function leastZoom(tier) {
-  const farther = BOUNDS[rank(tier) - 1];
-  return farther ? farther.enter : 0;
-}
-
-export const symbolScale = zoom => Math.max(1, 1 / zoom);
-
-export const TITLE_LINES = Object.freeze({ names: null, reduced: 2, detail: 1 });
+export const screenScale = zoom => Math.max(1, 1 / zoom);
 
 export const wordSegments = text => String(text ?? '').split(/(?<=[\s_/])|(?<=[-.])(?![\d\s])|(?<=\p{Ll})(?=\p{Lu})/u).filter(Boolean);
 export const wordsHTML = (text, escape) => wordSegments(text)
@@ -29,9 +22,8 @@ export const wordsHTML = (text, escape) => wordSegments(text)
 
 export function holdsControl(card, zoom, room) {
   if (!room) return true;
-  const scale = symbolScale(zoom);
-  return card.width >= room.symbol.width * scale + room.world.width
-    && card.height >= room.symbol.height * scale + room.world.height;
+  const shown = Math.min(1, zoom);
+  return card.width * shown >= room.width && card.height * shown >= room.height;
 }
 
 export const TIER_TITLE = Object.freeze({

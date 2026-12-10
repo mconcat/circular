@@ -20,6 +20,11 @@ use std::process::Command;
 const PRODUCT_DIRECTORY: &str = "Circular";
 const STATE_DIRECTORY: &str = "States";
 const INSTALL_DIRECTORY: &str = "Installations";
+/// The conventional install location, below the user home: `~/.local/opt/circular`.
+/// It holds one directory per build identity and the `current` selection that
+/// `scripts/install.sh` places. No program
+/// lives directly in it: a program runs from one installation, so the location
+/// resolves to the installation its selection names ([`CURRENT_SELECTION`]).
 const CONVENTIONAL_INSTALL_PATH: [&str; 3] = [".local", "opt", "circular"];
 /// The one current selection inside the conventional install location: the link
 /// `scripts/install.sh` points at the installation it selected.
@@ -131,7 +136,7 @@ pub struct RootUserNotSupported;
 
 impl fmt::Display for RootUserNotSupported {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str("the current-user macOS realization must not run as root")
+        formatter.write_str("Circular cannot run this per-user macOS operation as root")
     }
 }
 
@@ -966,18 +971,22 @@ impl fmt::Display for LocationIoError {
         match self {
             Self::EffectiveUserId(error) => error.fmt(formatter),
             Self::HomeNotAbsolute { path } => {
-                write!(formatter, "user home is not absolute: {}", path.display())
+                write!(
+                    formatter,
+                    "home directory path must be absolute: {}",
+                    path.display()
+                )
             }
             Self::EscapesUserHome { path } => {
                 write!(
                     formatter,
-                    "resolved path escapes the user home: {}",
+                    "resolved path is outside your home directory: {}",
                     path.display()
                 )
             }
             Self::NonNormalComponent { path } => write!(
                 formatter,
-                "resolved path has a non-normal component: {}",
+                "path contains a component that is not normalized: {}",
                 path.display()
             ),
             Self::SymbolicLink { path } => {
@@ -1005,7 +1014,7 @@ impl fmt::Display for LocationIoError {
             ),
             Self::WritableByOtherUser { path, mode } => write!(
                 formatter,
-                "{} has unsafe writable permissions {:03o}",
+                "{} allows writes by users other than its owner (mode {:03o})",
                 path.display(),
                 mode
             ),

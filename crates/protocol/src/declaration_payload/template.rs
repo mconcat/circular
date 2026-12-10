@@ -1,4 +1,4 @@
-//! First-class, root-relative compacted DeclarationCommand values.
+//! First-class, root-relative compacted DeclarationContentCommand values.
 use crate::scope_identity::AddressContext;
 use crate::wire_value::{PayloadRejection, exhausted, object_from_value, take, text_of};
 use circular_core::{Ceilings, Value, decode};
@@ -52,7 +52,7 @@ pub fn decode_retire_template(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::DeclarationCommand;
+    use crate::DeclarationContentCommand;
     use crate::authoring_snapshot::{AuthoringSnapshotEncoder, decode_compacted};
     use circular_core::Boundary;
     use circular_core::encode;
@@ -84,23 +84,13 @@ mod tests {
             ),
             (
                 "declaration",
-                object([
-                    (
-                        "domain",
-                        object([
-                            ("actor_type", Value::string("tap")),
-                            ("config", Value::Null),
-                        ]),
-                    ),
-                    (
-                        "flags",
-                        object([
-                            ("bypass", Value::Bool(false)),
-                            ("mute", Value::Bool(false)),
-                            ("pause", Value::Bool(false)),
-                        ]),
-                    ),
-                ]),
+                object([(
+                    "domain",
+                    object([
+                        ("actor_type", Value::string("tap")),
+                        ("config", Value::Null),
+                    ]),
+                )]),
             ),
         ])
     }
@@ -175,8 +165,7 @@ mod tests {
             .unwrap();
         assert_eq!(
             decode_compacted(&compacted, AddressContext::AuthoringSnapshot).unwrap(),
-            DeclarationCommand::UpsertTemplate {
-                epoch: None,
+            DeclarationContentCommand::UpsertTemplate {
                 name: "worker".to_owned(),
                 commands
             }
@@ -184,11 +173,11 @@ mod tests {
     }
 
     #[test]
-    fn template_body_rejects_absolute_epoch_local_and_mutation_only_commands() {
+    fn template_body_rejects_absolute_vacant_arm_and_mutation_only_commands() {
         for commands in [
             vec![tap(1)],
             vec![tap(2)],
-            vec![object([("kind", Value::string("CommitEpoch"))])],
+            vec![object([("kind", Value::string("Edit"))])],
             vec![object([
                 ("kind", Value::string("RetireActor")),
                 ("actor", Value::Null),

@@ -4,5 +4,5 @@ import { attachState, startDaemon } from './bridge/desktop.mjs';
 
 await runShell({
   openTransport: ({ state, cli, start, capture }) =>
-    capture ? connect({ state }) : (start ? startDaemon : attachState)({ state, cli }),
+    capture ? connect({ state }) : start ? startDaemon({ state, cli }) : attachState({ state, cli }),
 });

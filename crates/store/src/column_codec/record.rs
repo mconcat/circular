@@ -1,4 +1,12 @@
 use super::*;
+use crate::record_codec::{
+    ACCOUNTING_FACT_TAG, ADMISSION_KEY_TAG, ARRIVAL_KEY_TAG, CAPABILITY_ORIGIN_TAG, CLASS_BOUNDARY,
+    CLASS_DISPLAY, CLASS_OBSERVATION, CLASS_STRUCTURE, DEAD_LETTER_FACT_TAG, DIAGNOSTIC_FACT_TAG,
+    DISPLAY_KEY_TAG, EDGE_DELIVERY_ORIGIN_TAG, EFFECT_OUTCOME_ORIGIN_TAG, EMISSION_BODY_KEY_TAG,
+    EXTERNAL_INJECT_ORIGIN_TAG, GLOBAL_ITEM_KEY_TAG, LIFECYCLE_FACT_TAG, MANIFEST_KEY_TAG,
+    ORIGIN_ACTOR, ORIGIN_STREAM, POSITION_STAMPED, REPLAY_SESSION_FACT_TAG, RESTART_FACT_TAG,
+    SCHEDULE_RESERVATION_KEY_TAG, STREAM_ITEM_KEY_TAG, TIMER_FIRE_ORIGIN_TAG,
+};
 use crate::{Class, EnvelopeOrigin};
 use bytes::fixed_field;
 
@@ -8,6 +16,13 @@ fn observation_name(tag: u8) -> Result<u8, Error> {
     circular_core::BuiltinObservationName::from_tag(tag)
         .map(circular_core::BuiltinObservationName::tag)
         .ok_or_else(invalid)
+}
+
+/// An observation record decodes from its segment's names alone. Its stamp is
+/// always absolute and never PREVIOUS or DELTA. The encoder, the decoder and
+/// the reader ask only this rule.
+fn names_only(class: u8) -> bool {
+    class == OBSERVATION
 }
 
 #[derive(Clone, Debug)]
@@ -45,24 +60,22 @@ impl Parts {
                 producer: producer.to_vec(),
                 numbers: [revision.get(), l, c, sequence],
             },
-            EnvelopeOrigin::OperationCoordinate { .. } => return Err(invalid()),
         };
         let (class, fact) = match env.class {
             Class::Boundary => (
                 BOUNDARY,
                 match env.class_key_tag {
-                    1 => ARRIVAL,
-                    3 => RESERVATION,
-                    4 => ADMISSION,
-                    5 => EMISSION,
+                    ARRIVAL_KEY_TAG => ARRIVAL,
+                    SCHEDULE_RESERVATION_KEY_TAG => RESERVATION,
+                    ADMISSION_KEY_TAG => ADMISSION,
+                    EMISSION_BODY_KEY_TAG => EMISSION,
                     _ => return Err(invalid()),
                 },
             ),
             Class::Structure => (
                 STRUCTURE,
                 match env.class_key_tag {
-                    1 => MANIFEST,
-                    2 => REVISION,
+                    MANIFEST_KEY_TAG => MANIFEST,
                     _ => return Err(invalid()),
                 },
             ),
@@ -70,13 +83,12 @@ impl Parts {
             Class::Observation => (
                 OBSERVATION,
                 match env.observation_fact_tag {
-                    Some(1) => LIFECYCLE,
-                    Some(2) => DIAGNOSTIC,
-                    Some(3) => ACCOUNTING,
-                    Some(4) => DEAD_LETTER,
-                    Some(6) => REPLAY,
-                    Some(7) => RESTART,
-                    Some(8) => CHECKPOINT_FACT,
+                    Some(LIFECYCLE_FACT_TAG) => LIFECYCLE,
+                    Some(DIAGNOSTIC_FACT_TAG) => DIAGNOSTIC,
+                    Some(ACCOUNTING_FACT_TAG) => ACCOUNTING,
+                    Some(DEAD_LETTER_FACT_TAG) => DEAD_LETTER,
+                    Some(REPLAY_SESSION_FACT_TAG) => REPLAY,
+                    Some(RESTART_FACT_TAG) => RESTART,
                     _ => return Err(invalid()),
                 },
             ),
@@ -89,10 +101,10 @@ impl Parts {
             observation: env.observation_fact_tag,
             position,
             attribution: match env.attribution_tag {
-                1 => Some(u64::from_be_bytes(
+                ORIGIN_ACTOR => Some(u64::from_be_bytes(
                     env.attribution_body.try_into().map_err(|_| invalid())?,
                 )),
-                2 if env.attribution_body.is_empty() => None,
+                ORIGIN_STREAM if env.attribution_body.is_empty() => None,
                 _ => return Err(invalid()),
             },
             key: env.class_key_body.to_vec(),
@@ -124,15 +136,15 @@ impl Parts {
     }
     fn raw(&self) -> Result<circular_core::EncodedPayload, Error> {
         let cls = match self.class {
-            BOUNDARY => 1,
-            STRUCTURE => 2,
-            DISPLAY => 4,
-            OBSERVATION => 5,
+            BOUNDARY => CLASS_BOUNDARY,
+            STRUCTURE => CLASS_STRUCTURE,
+            DISPLAY => CLASS_DISPLAY,
+            OBSERVATION => CLASS_OBSERVATION,
             _ => return Err(invalid()),
         };
         let mut out = vec![cls];
         let s = &self.position;
-        out.push(0);
+        out.push(POSITION_STAMPED);
         out.extend_from_slice(&s.numbers[1].to_be_bytes());
         out.extend_from_slice(&s.numbers[2].to_be_bytes());
         out.extend_from_slice(
@@ -145,11 +157,11 @@ impl Parts {
         out.extend_from_slice(&s.numbers[0].to_be_bytes());
         match self.attribution {
             Some(n) => {
-                out.push(1);
+                out.push(ORIGIN_ACTOR);
                 fixed_field(&mut out, &n.to_be_bytes())?;
             }
             None => {
-                out.push(2);
+                out.push(ORIGIN_STREAM);
                 fixed_field(&mut out, &[])?;
             }
         }
@@ -191,7 +203,13 @@ pub(super) fn encode(
     let mut body = Vec::new();
     let mut seen = Vec::new();
     uint(&mut meta, parts.version.into());
-    stamp(&mut meta, &parts.position, state, &mut seen, full);
+    stamp(
+        &mut meta,
+        &parts.position,
+        state,
+        &mut seen,
+        full || names_only(parts.class),
+    );
     if let Some(n) = parts.attribution {
         uint(&mut meta, n);
     }
@@ -201,20 +219,33 @@ pub(super) fn encode(
         key.fixed_field()?;
         let origin = key.byte()?;
         meta.push(match origin {
-            1 => FROM_EDGE,
-            2 => FROM_TIMER,
-            3 => FROM_EFFECT,
-            4 => FROM_EXTERNAL,
+            EDGE_DELIVERY_ORIGIN_TAG => FROM_EDGE,
+            TIMER_FIRE_ORIGIN_TAG => FROM_TIMER,
+            EFFECT_OUTCOME_ORIGIN_TAG => FROM_EFFECT,
+            EXTERNAL_INJECT_ORIGIN_TAG => FROM_EXTERNAL,
+            CAPABILITY_ORIGIN_TAG => FROM_CAPABILITY,
             _ => return Err(invalid()),
         });
         match origin {
-            1 => {
+            EDGE_DELIVERY_ORIGIN_TAG => {
                 state.put_ref(&mut meta, EDGE, key.fixed_field()?);
                 let s = StampValue::raw(&mut key)?;
                 stamp(&mut meta, &s, state, &mut seen, full);
             }
-            2 | 3 => effect::encode(&mut meta, key.fixed_field()?, state, &mut seen, full)?,
-            4 => {
+            TIMER_FIRE_ORIGIN_TAG | EFFECT_OUTCOME_ORIGIN_TAG => {
+                effect::encode(&mut meta, key.fixed_field()?, state, &mut seen, full)?
+            }
+            CAPABILITY_ORIGIN_TAG => {
+                for _ in 0..3 {
+                    field(&mut meta, key.fixed_field()?);
+                }
+                match key.byte()? {
+                    0 => meta.push(ABSENT),
+                    1 => meta.push(PRESENT),
+                    _ => return Err(invalid()),
+                }
+            }
+            EXTERNAL_INJECT_ORIGIN_TAG => {
                 let value = key.fixed_field()?;
                 let prefix = if full {
                     0
@@ -267,7 +298,7 @@ pub(super) fn encode(
         if body_kind == 4 {
             state.put_ref(&mut body, ACTOR, p.fixed_field()?);
             uint(&mut body, p.u64()?);
-        } else {
+        } else if body_kind == 1 {
             field(&mut body, p.fixed_field()?);
         }
         let parents = p.u32()?;
@@ -281,8 +312,19 @@ pub(super) fn encode(
             field(&mut body, p.fixed_field()?);
             field(&mut body, p.fixed_field()?);
         }
+        if origin == CAPABILITY_ORIGIN_TAG {
+            field(&mut body, p.fixed_field()?);
+            match p.byte()? {
+                0 => body.push(ABSENT),
+                1 => {
+                    body.push(PRESENT);
+                    uint(&mut body, p.u64()?);
+                }
+                _ => return Err(invalid()),
+            }
+        }
         let port = p.fixed_field()?;
-        if body_kind != 2 {
+        if body_kind != 2 && origin != CAPABILITY_ORIGIN_TAG {
             state.put_ref(&mut meta, PORT, port);
         } else if !port.is_empty() {
             return Err(invalid());
@@ -302,7 +344,6 @@ pub(super) fn encode(
                 effect::encode(&mut meta, key.rest(), state, &mut seen, full)?
             }
             (BOUNDARY, EMISSION) | (STRUCTURE, MANIFEST) => {}
-            (STRUCTURE, REVISION) => state.put_ref(&mut meta, SCOPE, key.rest()),
             (DISPLAY, DISPLAY_ITEM) => {
                 meta.push(observation_name(key.byte()?)?);
                 state.put_ref(&mut meta, ACTOR, key.fixed_field()?);
@@ -317,9 +358,8 @@ pub(super) fn encode(
             }
             (OBSERVATION, _) => {
                 meta.push(match parts.key_tag {
-                    1 => OBS_STREAM,
-                    2 => OBS_GLOBAL,
-                    3 => OBS_CHECKPOINT,
+                    STREAM_ITEM_KEY_TAG => OBS_STREAM,
+                    GLOBAL_ITEM_KEY_TAG => OBS_GLOBAL,
                     _ => return Err(invalid()),
                 });
                 meta.push(observation_name(key.byte()?)?);
@@ -353,7 +393,7 @@ pub(super) fn decode(
     }
     let version = u16::try_from(r.uint()?).map_err(|_| invalid())?;
     let mut seen = Vec::new();
-    let position = read_stamp(r, state, &mut seen, full)?;
+    let position = read_stamp(r, state, &mut seen, full || names_only(class))?;
     let attribution = if flags & ATTRIBUTED != 0 {
         Some(r.uint()?)
     } else {
@@ -367,22 +407,20 @@ pub(super) fn decode(
     let mut observation = None;
     let arrival = class == BOUNDARY && [ARRIVAL, ADMISSION].contains(&fact);
     let key_tag = match (class, fact) {
-        (BOUNDARY, ARRIVAL) => 1,
-        (BOUNDARY, RESERVATION) => 3,
-        (BOUNDARY, ADMISSION) => 4,
-        (BOUNDARY, EMISSION) => 5,
-        (STRUCTURE, MANIFEST) => 1,
-        (STRUCTURE, REVISION) => 2,
-        (DISPLAY, DISPLAY_ITEM) => 1,
+        (BOUNDARY, ARRIVAL) => ARRIVAL_KEY_TAG,
+        (BOUNDARY, RESERVATION) => SCHEDULE_RESERVATION_KEY_TAG,
+        (BOUNDARY, ADMISSION) => ADMISSION_KEY_TAG,
+        (BOUNDARY, EMISSION) => EMISSION_BODY_KEY_TAG,
+        (STRUCTURE, MANIFEST) => MANIFEST_KEY_TAG,
+        (DISPLAY, DISPLAY_ITEM) => DISPLAY_KEY_TAG,
         (OBSERVATION, _) => {
             observation = Some(match fact {
-                LIFECYCLE => 1,
-                DIAGNOSTIC => 2,
-                ACCOUNTING => 3,
-                DEAD_LETTER => 4,
-                REPLAY => 6,
-                RESTART => 7,
-                CHECKPOINT_FACT => 8,
+                LIFECYCLE => LIFECYCLE_FACT_TAG,
+                DIAGNOSTIC => DIAGNOSTIC_FACT_TAG,
+                ACCOUNTING => ACCOUNTING_FACT_TAG,
+                DEAD_LETTER => DEAD_LETTER_FACT_TAG,
+                REPLAY => REPLAY_SESSION_FACT_TAG,
+                RESTART => RESTART_FACT_TAG,
                 _ => return Err(invalid()),
             });
             0
@@ -393,20 +431,33 @@ pub(super) fn decode(
     if arrival {
         fixed_field(&mut key, &state.owner)?;
         let origin = match r.byte()? {
-            FROM_EDGE => 1,
-            FROM_TIMER => 2,
-            FROM_EFFECT => 3,
-            FROM_EXTERNAL => 4,
+            FROM_EDGE => EDGE_DELIVERY_ORIGIN_TAG,
+            FROM_TIMER => TIMER_FIRE_ORIGIN_TAG,
+            FROM_EFFECT => EFFECT_OUTCOME_ORIGIN_TAG,
+            FROM_EXTERNAL => EXTERNAL_INJECT_ORIGIN_TAG,
+            FROM_CAPABILITY => CAPABILITY_ORIGIN_TAG,
             _ => return Err(invalid()),
         };
         key.push(origin);
         match origin {
-            1 => {
+            EDGE_DELIVERY_ORIGIN_TAG => {
                 fixed_field(&mut key, &state.get_ref(r, EDGE)?)?;
                 read_stamp(r, state, &mut seen, full)?.put_raw(&mut key)?;
             }
-            2 | 3 => fixed_field(&mut key, &effect::decode(r, state, &mut seen, full)?)?,
-            4 => {
+            TIMER_FIRE_ORIGIN_TAG | EFFECT_OUTCOME_ORIGIN_TAG => {
+                fixed_field(&mut key, &effect::decode(r, state, &mut seen, full)?)?
+            }
+            CAPABILITY_ORIGIN_TAG => {
+                for _ in 0..3 {
+                    fixed_field(&mut key, r.field()?)?;
+                }
+                key.push(match r.byte()? {
+                    ABSENT => 0,
+                    PRESENT => 1,
+                    _ => return Err(invalid()),
+                });
+            }
+            EXTERNAL_INJECT_ORIGIN_TAG => {
                 let prefix = usize::try_from(r.uint()?).map_err(|_| invalid())?;
                 let mut value = if prefix == 0 {
                     Vec::new()
@@ -463,7 +514,7 @@ pub(super) fn decode(
         if body_kind == 4 {
             fixed_field(&mut payload, &state.get_ref(&mut b, ACTOR)?)?;
             payload.extend_from_slice(&b.uint()?.to_be_bytes());
-        } else {
+        } else if body_kind == 1 {
             fixed_field(&mut payload, b.field()?)?;
         }
         let count = u32::try_from(r.uint()?).map_err(|_| invalid())?;
@@ -477,7 +528,20 @@ pub(super) fn decode(
             fixed_field(&mut payload, b.field()?)?;
             fixed_field(&mut payload, &[])?;
         } else {
-            fixed_field(&mut payload, &state.get_ref(r, PORT)?)?;
+            if origin == CAPABILITY_ORIGIN_TAG {
+                fixed_field(&mut payload, b.field()?)?;
+                match b.byte()? {
+                    ABSENT => payload.push(0),
+                    PRESENT => {
+                        payload.push(1);
+                        payload.extend_from_slice(&b.uint()?.to_be_bytes());
+                    }
+                    _ => return Err(invalid()),
+                }
+                fixed_field(&mut payload, &[])?;
+            } else {
+                fixed_field(&mut payload, &state.get_ref(r, PORT)?)?;
+            }
             if flags & OK != 0 {
                 fixed_field(
                     &mut payload,
@@ -493,7 +557,6 @@ pub(super) fn decode(
         match (class, fact) {
             (BOUNDARY, RESERVATION) => key = effect::decode(r, state, &mut seen, full)?,
             (BOUNDARY, EMISSION) | (STRUCTURE, MANIFEST) => {}
-            (STRUCTURE, REVISION) => key = state.get_ref(r, SCOPE)?,
             (DISPLAY, DISPLAY_ITEM) => {
                 key.push(observation_name(r.byte()?)?);
                 fixed_field(&mut key, &state.get_ref(r, ACTOR)?)?;
@@ -508,9 +571,8 @@ pub(super) fn decode(
             }
             (OBSERVATION, _) => {
                 key_tag = match r.byte()? {
-                    OBS_STREAM => 1,
-                    OBS_GLOBAL => 2,
-                    OBS_CHECKPOINT => 3,
+                    OBS_STREAM => STREAM_ITEM_KEY_TAG,
+                    OBS_GLOBAL => GLOBAL_ITEM_KEY_TAG,
                     _ => return Err(invalid()),
                 };
                 key.push(observation_name(r.byte()?)?);
@@ -676,6 +738,19 @@ impl<'a> Frame<'a> {
             bytes,
         })
     }
+    /// Whether this frame decodes from its segment's names alone. A keyframe
+    /// never does; it decodes alone.
+    pub fn names_only(&self) -> bool {
+        !self.full && names_only(self.class)
+    }
+    /// Whether this frame's definitions field (first in its metadata) is not empty.
+    pub fn defines(&self) -> Result<bool, Error> {
+        Ok(Reader::new(self.metadata).uint()? != 0)
+    }
+    /// Append only this frame's new definitions to its segment's names.
+    pub fn read_names(&self, state: &mut State) -> Result<(), Error> {
+        read_definitions(&mut Reader::new(self.metadata), state)
+    }
     pub fn decode(
         &self,
         state: &mut State,
@@ -693,8 +768,7 @@ impl<'a> Frame<'a> {
             read_bases(&mut metadata, &mut next)?;
             if self.address != Address::Current
                 && state.address.is_some()
-                && (state.owner != next.owner
-                    || !next.definitions.starts_with(&state.definitions)
+                && (!next.restates_names(state)
                     || next.stamps != state.stamps
                     || next.arrival != state.arrival
                     || next.observed != state.observed

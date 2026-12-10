@@ -26,15 +26,8 @@
  *
  * # The key is Bytes
  *
- * `decode_inject` reads it with `bytes_of` and the published vectors carry `Bytes(1 bytes: [01])`
- * and `[02]`. It was built here as an array of numbers, which encodes as an `Array` of Floats and
- * is refused as `WrongCarrier { key: "idempotency" }`.
- *
- * The offline tests passed anyway, and that is the part worth keeping: they drove this encoder
- * against a fake far end, so they agreed with whatever shape this side chose. The live probe
- * found it in one run. It is the same lesson the verb-tag re-pin recorded — a round trip cannot
- * disagree with itself — and it is why `cross-check-t2-injection.test.mjs` now compares against
- * the daemon's bytes rather than against this module's idea of them.
+ * The caller's origin and the injector's counter form a byte-string idempotency key.
+ * Retrying the same receipt preserves the exact key and payload.
  *
  * # A retry is explicit
  *
@@ -53,6 +46,7 @@
  * says which injection it is about. Transport failures still throw — those are not answers.
  */
 
+import { actorIdentityValue } from "@circular/protocol/establishment";
 import { declarationAddressValue, declarationResultFromValue } from "@circular/protocol/declaration";
 
 export class InteractionError extends Error {
@@ -99,7 +93,7 @@ function originBytes(origin) {
   }
   return fail(
     "INJECT_ORIGIN_REQUIRED",
-    "inject() needs an origin this SDK cannot derive: the session token has no projection rule and "
+    "inject() requires an explicit origin. The SDK cannot derive it from the session token, which "
     + "must not travel in an injection key",
   );
 }
@@ -118,8 +112,8 @@ function mountValue(mount) {
   if (mount === null || typeof mount !== "object" || Array.isArray(mount) || mount instanceof Uint8Array
     || typeof mount.local !== "string" || mount.local.length === 0 || !Array.isArray(mount.scope)) {
     fail("INJECT_MOUNT_REQUIRED",
-      "inject() names a declared export surface by its mount address { scope, local } — its authored "
-      + "scope (the root is []) and its name in that scope — not a bare name, an actor, or a port");
+      "inject() requires the mount address { scope, local } of a declared export surface. Use its authored "
+      + "scope ([] for the root) and its name in that scope. A bare name, actor, or port is invalid.");
   }
   return declarationAddressValue({ arm: "absolute", value: mount }, "exportMount", "mutation")[1];
 }
@@ -127,10 +121,32 @@ function mountValue(mount) {
 export async function inject(session, request) {
   const { mount, payload, idempotency } = request;
   const answer = await session.exchange("EventInjection", "Inject", { mount: mountValue(mount), payload, idempotency });
-  if (answer.kind.verb !== "InjectAck") {
-    fail("INJECT_ANSWER_UNEXPECTED", `Inject was answered with ${answer.kind.verb}`);
+  return injectionResult(answer, "Inject", "InjectAck");
+}
+
+/**
+ * The keys go to the agent's session without being recorded as an arrival.
+ * The request uses the same mount and permissions as a keys injection.
+ */
+export async function typeKeys(session, { mount, payload }) {
+  const answer = await session.exchange("EventInjection", "TypeKeys", { mount: mountValue(mount), payload });
+  return injectionResult(answer, "TypeKeys", "TypeKeysAck");
+}
+
+export async function resizeTerminal(session, { actor, cols, rows }) {
+  const answer = await session.exchange("EventInjection", "ResizeTerminal", {
+    actor: actorIdentityValue(actor),
+    cols: Number.isInteger(cols) ? BigInt(cols) : cols,
+    rows: Number.isInteger(rows) ? BigInt(rows) : rows,
+  });
+  return injectionResult(answer, "ResizeTerminal", "ResizeTerminalAck");
+}
+
+function injectionResult(answer, verb, ack) {
+  if (answer.kind.verb !== ack) {
+    fail("INJECT_ANSWER_UNEXPECTED", `${verb} was answered with ${answer.kind.verb}`);
   }
-  return declarationResultFromValue(answer.payload, "Inject");
+  return declarationResultFromValue(answer.payload, verb);
 }
 
 /**
@@ -183,7 +199,7 @@ export function openInjector(session, options = {}) {
       const idempotency = keyBytes(origin, issued);
       const fingerprint = idempotency.join(",");
       if (keys.has(fingerprint)) {
-        fail("INJECT_KEY_REUSED", `the injector minted ${fingerprint} twice`);
+        fail("INJECT_KEY_REUSED", `the injector generated the same key twice (${fingerprint})`);
       }
       keys.add(fingerprint);
       return receiptFor(mount, payload, idempotency, await send(mount, payload, idempotency));

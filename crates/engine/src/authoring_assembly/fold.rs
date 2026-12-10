@@ -1,4 +1,5 @@
 
+use super::tables::DeclaredActor;
 use circular_protocol::declaration_payload::PresentationOwner;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -13,47 +14,37 @@ use crate::authoring_assembly::rejection::{
 use crate::authoring_assembly::tables::{self as t, DeclaredTables, Delta};
 use crate::authoring_assembly::verb::ContentVerb;
 use crate::resolve_declared_ports_at;
-use circular_core::{CANONICAL_VALUE_TAG, Ceilings, Value, encode};
+use circular_core::Value;
 use circular_plan::{
     ActorDecl, ActorDomain, ActorFlags, ActorType, Anchor, Annotation, AnnotationId,
-    AnnotationKind, AnnotationPlacement, Config, ConfigValue, ContainerActorDecl, DeclaredDelay,
-    DeclaredEdgeId, Delivery, EdgeAttrs, EdgeDecl, Endpoint, Export, ExportName, Mount, Name,
-    NamedActorId, NonContainerActorDecl, OperationDecl, PortId, PositiveCapacity, PreprocessKind,
-    Presentation, Role, ScopeBoundary, ScopeId, ScopeSeg, Shed, Text, WirePolicy,
+    AnnotationKind, AnnotationPlacement, Config, ConfigValue, ContainerActorDecl, DeclaredEdgeId,
+    EdgeAttrs, EdgeDecl, Endpoint, Export, ExportName, Mount, Name, NamedActorId,
+    NonContainerActorDecl, OperationDecl, PortId, Presentation, Role, ScopeBoundary, ScopeId,
+    ScopeSeg, Text,
 };
 use circular_protocol::declaration_payload::{
     ActorDeclaration, ActorLocal, Anchor as WireAnchor, AnnotationDeclaration, AuthoredLocal,
     AuthoringEnvironment, DeclaredEdgeKey, EdgeDeclaration, ExportDeclaration, PlanActorKey,
-    PlanAnnotationKey, PlanExportKey, Presentation as WirePresentation, ScopeBinding,
-    ScopeDeclaration, ScopeSegment,
+    PlanAnnotationKey, PlanExportKey, Presentation as WirePresentation, ScopeDeclaration,
+    ScopeSegment,
 };
 
 #[derive(Clone, Debug)]
-pub struct EpochCandidate {
+pub struct EditCandidate {
     pub(crate) target: Vec<ScopeSegment>,
     pub(crate) target_role: Option<circular_protocol::declaration_payload::ScopeRole>,
     pub(super) tables: DeclaredTables,
     pub(crate) replacement_environment: Option<AuthoringEnvironment>,
-    pub opening_environment: Option<AuthoringEnvironment>,
-    pub issued_epoch: Option<Vec<u8>>,
-    /// Client-chosen identity of the whole mutation request.  It is distinct
-    /// from `issued_epoch`: the former survives retries, while the latter only
-    /// names this live bracket.
-    pub commit_id: Option<Vec<u8>>,
-    /// Baseline supplied by `BeginEpoch`.  CAS is deliberately deferred until
-    /// commit, after the durable dedup lookup.
-    pub(crate) expected_revision: Option<circular_protocol::declaration_payload::ExpectedRevision>,
-    /// Canonical request parts used by the durable CommitId digest.  Each part
-    /// is `(stable declaration verb tag, canonical payload bytes)` and retains
-    /// accepted content order.
-    pub request_parts: Vec<(u8, Vec<u8>)>,
-    /// Accepted semantic content in the shared DeclarationCommand union.  The
+    /// Accepted semantic content in the shared DeclarationContentCommand union.  The
     /// item repeats `kind` because the retained journal has no envelope verb;
     /// all declaration addresses are canonical absolute arms.
     pub accepted_commands: Vec<Value>,
     /// Seeded current state is not an accepted command.  The environment barrier's
     /// "otherwise empty" precondition is therefore measured separately.
     pub(crate) accepted_content_commands: usize,
+    /// Accepted authoring commands name the scopes affected by the commit.
+    /// Transition metadata records every affected ancestor even when its
+    /// content digest is unchanged.
     pub(crate) authored_scopes: Vec<Vec<ScopeSegment>>,
     pub(crate) retires_own_scope: bool,
 }
@@ -73,7 +64,19 @@ pub struct AuthoringActorPortFact {
 pub struct AuthoringPortFact {
     pub id: String,
     pub label: Option<String>,
+    /// Display name supplied by the derived port's registration.
+    pub display_label: Option<String>,
     pub flow: AuthoringPortFlowFact,
+    pub primary: bool,
+    pub injectable: bool,
+}
+
+/// The authored port name of a registered boundary with its declared config.
+pub(crate) fn boundary_port_label(actor_type: ActorType, config: &Value) -> Option<&str> {
+    match actor_type {
+        ActorType::Input | ActorType::Output => config.as_object()?.get("label")?.as_str(),
+        _ => None,
+    }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -101,7 +104,7 @@ struct IndexedEdge {
     edge: EdgeDeclaration,
 }
 
-impl EpochCandidate {
+impl EditCandidate {
     pub fn open(target: Vec<ScopeSegment>) -> Result<Self, FoldRejection> {
         if target
             .iter()
@@ -114,11 +117,6 @@ impl EpochCandidate {
             target_role: Some(circular_protocol::declaration_payload::ScopeRole::Concrete),
             tables: DeclaredTables::default(),
             replacement_environment: None,
-            opening_environment: None,
-            issued_epoch: None,
-            commit_id: None,
-            expected_revision: None,
-            request_parts: Vec::new(),
             accepted_commands: Vec::new(),
             accepted_content_commands: 0,
             authored_scopes: Vec::new(),
@@ -191,7 +189,7 @@ impl EpochCandidate {
         if !self.target.is_empty() {
             return Err(FoldRejection::TemplateOutsideRoot);
         }
-        let template = circular_plan::Template::try_new(Name::from_normalized(name), commands)
+        let template = circular_plan::Template::try_new(template_name(&name), commands)
             .map_err(FoldRejection::InvalidTemplate)?;
         self.tables
             .put::<t::Templates>(template.name().clone(), template);
@@ -204,8 +202,7 @@ impl EpochCandidate {
         if !self.target.is_empty() {
             return Err(FoldRejection::TemplateOutsideRoot);
         }
-        self.tables
-            .remove::<t::Templates>(&Name::from_normalized(name));
+        self.tables.remove::<t::Templates>(&template_name(name));
         self.accepted_content_commands += 1;
         mark_authored_scope(&mut self.authored_scopes, Vec::new());
         Ok(())
@@ -213,7 +210,21 @@ impl EpochCandidate {
 
     pub fn add_actor(&mut self, key: PlanActorKey, declaration: ActorDeclaration) {
         mark_authored_scope(&mut self.authored_scopes, key.scope.clone());
-        self.tables.put::<t::Actors>(key, declaration);
+        let flags = self
+            .tables
+            .actors()
+            .get(&key)
+            .map(|actor| actor.flags)
+            .unwrap_or_default();
+        self.tables.put::<t::Actors>(
+            key,
+            DeclaredActor {
+                actor_type: declaration.actor_type,
+                config_refs: declaration.config_refs,
+                config: declaration.config,
+                flags,
+            },
+        );
         self.accepted_content_commands += 1;
     }
 
@@ -334,6 +345,18 @@ impl EpochCandidate {
         for (old, new) in actors {
             let declaration = self.tables.actors().get(&old).cloned().expect("moved row");
             self.tables.rekey::<t::Actors>(&old, new, declaration);
+        }
+        for (key, mut declaration) in self.tables.actors().rows().to_vec() {
+            let mut changed = false;
+            for reference in &mut declaration.config_refs {
+                if let Some((_, new)) = mappings.iter().find(|(old, _)| old == &reference.from.0) {
+                    reference.from.0 = new.clone();
+                    changed = true;
+                }
+            }
+            if changed {
+                self.tables.put::<t::Actors>(key, declaration);
+            }
         }
         let generations = moved_keys(&mappings, self.tables.generations().keys());
         for (old, new) in generations {
@@ -573,7 +596,8 @@ impl EpochCandidate {
             Value::String(format!("{}.{}", inner.0.local, inner.1)),
         )])
         .expect("the synthesized boundary config has one key");
-        let expected = ActorDeclaration {
+        let expected = DeclaredActor {
+            config_refs: Vec::new(),
             actor_type: actor_type.to_owned(),
             config,
             flags: circular_protocol::declaration_payload::ActorFlags {
@@ -778,8 +802,8 @@ impl EpochCandidate {
     /// Resolve the complete port set for every actor at or below `target`.
     ///
     /// Non-container actors go through the engine registry's canonical config
-    /// fold. Pipeline actors get their outer port names from their paired child
-    /// scope boundary, which is their only declaration authority.
+    /// fold. A container's outer ports are the boundary its child scope's direct
+    /// input and output actors derive, the same boundary the assembly places.
     pub fn actor_ports(
         &self,
         target: &[ScopeSegment],
@@ -791,7 +815,6 @@ impl EpochCandidate {
         &self,
         target: &[ScopeSegment],
     ) -> Result<Vec<AuthoringActorPortFact>, FoldRejection> {
-        let scopes = self.normalized_scopes()?;
         let mut facts = Vec::new();
         for (actor, declaration) in self.tables.actors() {
             if !scope_is_at_or_below(&actor.scope, target) {
@@ -805,42 +828,32 @@ impl EpochCandidate {
             let (mut in_ports, out_ports) = if actor_type.is_container() {
                 let mut child_scope = actor.scope.clone();
                 child_scope.push(ScopeSegment::Child(actor.local.as_str().to_owned()));
-                let scope = scopes
-                    .iter()
-                    .find(|(scope, _)| scope == &child_scope)
-                    .map(|(_, declaration)| declaration)
-                    .ok_or_else(|| FoldRejection::ContainerWithoutScopeDeclaration {
-                        local: actor.local.clone(),
-                    })?;
+                let (boundary, primary_output) = self.derived_boundary(&child_scope)?;
+                let facts = |ports: &BTreeMap<PortId, Endpoint>, primary: Option<&PortId>| {
+                    ports
+                        .iter()
+                        .map(|(outer, inner)| {
+                            let mut key = authored_key_from_plan_actor(inner.actor())
+                                .expect("authored boundary");
+                            key.scope.splice(..0, self.target.iter().cloned());
+                            Ok(AuthoringPortFact {
+                                id: outer.as_str().to_owned(),
+                                label: Some(self.boundary_label(&key)?),
+                                display_label: None,
+                                flow: AuthoringPortFlowFact::Known(circular_actors::Flow::Stream(
+                                    circular_actors::Shape::Any,
+                                )),
+                                primary: primary == Some(outer),
+                                injectable: false,
+                            })
+                        })
+                        .collect::<Result<_, FoldRejection>>()
+                };
+                let inlets = boundary.inlets();
+                let primary_input = inlets.keys().next().filter(|_| inlets.len() == 1);
                 (
-                    scope
-                        .boundary
-                        .inlets
-                        .iter()
-                        .map(|binding| {
-                            Ok(AuthoringPortFact {
-                                id: binding.outer.clone(),
-                                label: Some(self.boundary_label(&binding.inner.0)?),
-                                flow: AuthoringPortFlowFact::Known(circular_actors::Flow::Stream(
-                                    circular_actors::Shape::Any,
-                                )),
-                            })
-                        })
-                        .collect::<Result<_, FoldRejection>>()?,
-                    scope
-                        .boundary
-                        .outlets
-                        .iter()
-                        .map(|binding| {
-                            Ok(AuthoringPortFact {
-                                id: binding.outer.clone(),
-                                label: Some(self.boundary_label(&binding.inner.0)?),
-                                flow: AuthoringPortFlowFact::Known(circular_actors::Flow::Stream(
-                                    circular_actors::Shape::Any,
-                                )),
-                            })
-                        })
-                        .collect::<Result<_, FoldRejection>>()?,
+                    facts(inlets, primary_input)?,
+                    facts(boundary.outlets(), primary_output.as_ref())?,
                 )
             } else {
                 let reject = |fault| actor_config_rejection(actor, &declaration.config, fault);
@@ -853,13 +866,14 @@ impl EpochCandidate {
                     self.actor_generation(actor),
                 )
                 .map_err(|error| reject(ConfigFault::Ports(Box::new(error))))?;
-                let label = matches!(actor_type, ActorType::Input | ActorType::Output)
-                    .then(|| self.boundary_label(actor))
-                    .transpose()?;
+                let label = boundary_port_label(actor_type, &declaration.config);
                 let fact = |port: &crate::actor_registry::DeclaredPort| AuthoringPortFact {
                     id: port.id().as_str().to_owned(),
-                    label: label.clone(),
+                    label: label.map(str::to_owned),
+                    display_label: port.display_label().map(str::to_owned),
                     flow: AuthoringPortFlowFact::Known(port.flow().clone()),
+                    primary: port.primary(),
+                    injectable: port.injectable(),
                 };
                 (
                     ports.inlets().iter().map(fact).collect(),
@@ -883,7 +897,10 @@ impl EpochCandidate {
                     .map(|port| AuthoringPortFact {
                         id: port.id().as_str().to_owned(),
                         label: None,
+                        display_label: port.display_label().map(str::to_owned),
                         flow: AuthoringPortFlowFact::Known(port.flow().clone()),
+                        primary: port.primary(),
+                        injectable: port.injectable(),
                     })
                     .collect();
             }
@@ -900,12 +917,13 @@ impl EpochCandidate {
         self.tables
             .actors()
             .get(boundary)
-            .and_then(
-                |declaration| match declaration.config.as_object()?.get("label") {
-                    Some(Value::String(label)) => Some(label.clone()),
-                    _ => None,
-                },
-            )
+            .and_then(|declaration| {
+                boundary_port_label(
+                    ActorType::from_str(&declaration.actor_type)?,
+                    &declaration.config,
+                )
+            })
+            .map(str::to_owned)
             .ok_or_else(|| FoldRejection::BoundaryWithoutLabel {
                 local: boundary.local.clone(),
             })
@@ -927,8 +945,15 @@ impl EpochCandidate {
     pub fn add_presentation(
         &mut self,
         owner: PresentationOwner,
-        value: WirePresentation<PlanActorKey>,
+        patch: circular_protocol::declaration_payload::PresentationPatch<PlanActorKey>,
     ) {
+        let mut value = self
+            .tables
+            .presentations()
+            .get(&owner)
+            .cloned()
+            .unwrap_or_default();
+        patch.apply(&mut value);
         mark_authored_scope(&mut self.authored_scopes, owner.scope().to_vec());
         self.tables.put::<t::Presentations>(owner, value);
         self.accepted_content_commands += 1;
@@ -970,6 +995,26 @@ impl EpochCandidate {
         if existed {
             self.advance_actor_generation(key)?;
         }
+        let mut child_scope = key.scope.clone();
+        child_scope.push(ScopeSegment::Child(key.local.as_str().to_owned()));
+        let mut retired_actors = self.retire_scope_contents(&child_scope)?;
+        retired_actors.push(key.clone());
+        let mounts = self
+            .tables
+            .exports()
+            .iter()
+            .filter(|(_, declaration)| {
+                let roles = &declaration.roles;
+                [&roles.request, &roles.progress, &roles.result, &roles.error]
+                    .into_iter()
+                    .flatten()
+                    .any(|(actor, _)| retired_actors.contains(actor))
+            })
+            .map(|(mount, _)| mount.clone())
+            .collect::<Vec<_>>();
+        for mount in mounts {
+            self.tables.remove::<t::Exports>(&mount);
+        }
         Ok(())
     }
 
@@ -984,6 +1029,15 @@ impl EpochCandidate {
         if scope == self.target.as_slice() {
             self.retires_own_scope = true;
         }
+        self.retire_scope_contents(scope)?;
+        self.accepted_content_commands += 1;
+        Ok(())
+    }
+
+    fn retire_scope_contents(
+        &mut self,
+        scope: &[ScopeSegment],
+    ) -> Result<Vec<PlanActorKey>, FoldRejection> {
         let descendants = self
             .tables
             .scopes()
@@ -1002,11 +1056,10 @@ impl EpochCandidate {
             .cloned()
             .collect::<Vec<_>>();
         self.tables.remove_below(scope);
-        self.accepted_content_commands += 1;
-        for key in retired_actors {
-            self.advance_actor_generation(&key)?;
+        for key in &retired_actors {
+            self.advance_actor_generation(key)?;
         }
-        Ok(())
+        Ok(retired_actors)
     }
 
     pub fn set_flags(
@@ -1056,85 +1109,60 @@ impl EpochCandidate {
         Ok(())
     }
 
-    fn normalized_scopes(
-        &self,
-    ) -> Result<Vec<(Vec<ScopeSegment>, ScopeDeclaration)>, FoldRejection> {
-        self.tables
-            .scopes()
-            .iter()
-            .map(|(scope, declaration)| {
-                let derived = self.derived_boundary(scope)?;
-                let is_replicator = scope.split_last().is_some_and(|(last, parent)| {
-                    self.tables.actors().iter().any(|(actor, declaration)| {
-                        actor.scope == parent
-                            && *last == ScopeSegment::Child(actor.local.as_str().to_owned())
-                            && ActorType::from_str(&declaration.actor_type)
-                                == Some(ActorType::Replicator)
-                    })
-                });
-                if is_replicator && derived.inlets.len() != 1 {
-                    return Err(BoundaryFault::ReplicatorInletCount {
-                        scope: scope.clone(),
-                        inlets: derived.inlets.len(),
-                    }
-                    .into());
-                }
-                let authored = &declaration.boundary;
-                if (!authored.inlets.is_empty() || !authored.outlets.is_empty())
-                    && authored != &derived
-                {
-                    return Err(BoundaryFault::AuthoredDisagrees {
-                        scope: scope.clone(),
-                    }
-                    .into());
-                }
-                let mut normalized = declaration.clone();
-                normalized.boundary = derived;
-                Ok((scope.clone(), normalized))
-            })
-            .collect()
-    }
-
     fn derived_boundary(
         &self,
         scope: &[ScopeSegment],
-    ) -> Result<circular_protocol::declaration_payload::ScopeBoundary, FoldRejection> {
+    ) -> Result<(ScopeBoundary, Option<PortId>), FoldRejection> {
         use circular_protocol::boundary_port::{BoundaryPortDirection, validate_boundary_port_ids};
 
-        let boundaries = self
+        let mut boundaries = Vec::new();
+        let mut marked_output = None;
+        for (key, declaration) in self
             .tables
             .actors()
             .iter()
-            .filter(|(key, declaration)| {
-                key.scope == scope && matches!(declaration.actor_type.as_str(), "input" | "output")
-            })
-            .map(|(key, declaration)| {
-                let direction = if declaration.actor_type == "input" {
-                    BoundaryPortDirection::Inlet
-                } else {
+            .filter(|(key, _)| key.scope == scope)
+        {
+            let direction = match declaration.actor_type.as_str() {
+                "input" => BoundaryPortDirection::Inlet,
+                "output" => {
+                    if declaration
+                        .config
+                        .as_object()
+                        .and_then(|config| config.get("primary"))
+                        == Some(&Value::Bool(true))
+                    {
+                        if let Some(first) = marked_output.replace(key) {
+                            return Err(BoundaryFault::DuplicatePrimaryOutput {
+                                scope: scope.to_vec(),
+                                first: self.boundary_label(first)?,
+                                second: self.boundary_label(key)?,
+                            }
+                            .into());
+                        }
+                    }
                     BoundaryPortDirection::Outlet
-                };
-                (direction, key, self.actor_generation(key))
-            })
-            .collect::<Vec<_>>();
-        let derived = validate_boundary_port_ids(boundaries.iter().copied()).map_err(|error| {
-            BoundaryFault::PortIds {
+                }
+                _ => continue,
+            };
+            boundaries.push((direction, key, self.actor_generation(key)));
+        }
+        let derived =
+            validate_boundary_port_ids(boundaries).map_err(|error| BoundaryFault::PortIds {
                 scope: scope.to_vec(),
                 error,
-            }
-        })?;
+            })?;
         let mut inlets = Vec::new();
         let mut outlets = Vec::new();
+        let mut primary_output = None;
         for (direction, actor, id) in derived {
             let mut outer = id.as_port_id().as_str().to_owned();
             if scope.split_last().is_some_and(|(last, parent)| {
                 self.tables.actors().iter().any(|(key, declaration)| {
                     key.scope == parent
                         && *last == ScopeSegment::Child(key.local.as_str().to_owned())
-                        && declaration
-                            .config
-                            .as_object()
-                            .is_some_and(|config| config.contains_key("template"))
+                        && ActorType::from_str(&declaration.actor_type)
+                            .is_some_and(|kind| binds_template(kind, &declaration.config))
                 })
             }) {
                 let relative = PlanActorKey {
@@ -1151,18 +1179,46 @@ impl EpochCandidate {
                 .as_str()
                 .to_owned();
             }
-            let binding = ScopeBinding {
-                inner: (actor.clone(), id.as_port_id().as_str().to_owned()),
-                outer,
-            };
+            let path = relative(&actor.scope, &self.target, AddressUse::Scope)?;
+            let mut inner_scope = ScopeId::root();
+            for name in path {
+                inner_scope = inner_scope
+                    .append_segment(ScopeSeg::Child(name))
+                    .map_err(|_| FoldRejection::ScopeDepthLimit)?;
+            }
+            let inner = Endpoint::new(
+                NamedActorId::new(inner_scope, Name::from_normalized(actor.local.as_str())),
+                id.as_port_id().clone(),
+            );
+            let outer = PortId::try_new(outer).expect("derived boundary port is canonical");
             match direction {
-                BoundaryPortDirection::Inlet => inlets.push(binding),
-                BoundaryPortDirection::Outlet => outlets.push(binding),
+                BoundaryPortDirection::Inlet => inlets.push((outer, inner)),
+                BoundaryPortDirection::Outlet => {
+                    if Some(actor) == marked_output {
+                        primary_output = Some(outer.clone());
+                    }
+                    outlets.push((inner, outer));
+                }
             }
         }
-        inlets.sort_by(|left, right| left.outer.cmp(&right.outer));
-        outlets.sort_by(|left, right| left.outer.cmp(&right.outer));
-        Ok(circular_protocol::declaration_payload::ScopeBoundary { inlets, outlets })
+        let is_replicator = scope.split_last().is_some_and(|(last, parent)| {
+            self.tables.actors().iter().any(|(actor, declaration)| {
+                actor.scope == parent
+                    && *last == ScopeSegment::Child(actor.local.as_str().to_owned())
+                    && ActorType::from_str(&declaration.actor_type) == Some(ActorType::Replicator)
+            })
+        });
+        if is_replicator && inlets.len() != 1 {
+            return Err(BoundaryFault::ReplicatorInletCount {
+                scope: scope.to_vec(),
+                inlets: inlets.len(),
+            }
+            .into());
+        }
+        if let [(_, only)] = outlets.as_slice() {
+            primary_output = Some(only.clone());
+        }
+        Ok((ScopeBoundary::new(inlets, outlets), primary_output))
     }
 
     fn actor_type(&self, actor: &PlanActorKey) -> Option<&str> {
@@ -1209,7 +1265,6 @@ impl EpochCandidate {
     }
 
     fn assemble_expanded(&self) -> Result<AuthoredProjection, FoldRejection> {
-        let scopes = self.normalized_scopes()?;
         let mut tree = ScopeTree::default();
 
         for (key, declaration) in self.tables.actors().rows().to_vec() {
@@ -1223,7 +1278,23 @@ impl EpochCandidate {
                         actor_type: declaration.actor_type,
                     });
                 }
-                refused = admit_declared_config(actor_type, &key, &declaration.config, generation)
+                let flags = if declaration.flags.bypass
+                    && circular_actors::bypass_ports(actor_type).is_none()
+                {
+                    Err(FoldRejection::BypassUnsupported { actor: key.clone() })
+                } else {
+                    Ok(())
+                };
+                refused = flags
+                    .and_then(|()| {
+                        admit_declared_config(
+                            actor_type,
+                            &key,
+                            &declaration.config,
+                            &declaration.config_refs,
+                            generation,
+                        )
+                    })
                     .err()
                     .map(|rejection| RefusedDeclaration {
                         key: key.clone(),
@@ -1237,16 +1308,18 @@ impl EpochCandidate {
                 .actors
                 .push((key, declaration, generation.get(), refused));
         }
-        for (scope, declaration) in scopes {
+        let placed = self.tables.actors().keys().flat_map(|key| {
+            (self.target.len() + 1..=key.scope.len()).map(|depth| key.scope[..depth].to_vec())
+        });
+        let scopes = self.tables.scopes().keys().cloned().chain(placed);
+        for scope in scopes.collect::<BTreeSet<_>>() {
             let path = relative(&scope, &self.target, AddressUse::Scope)?;
             let Some((name, parent)) = path.split_last() else {
                 return Err(FoldRejection::ScopeDeclaresTarget);
             };
-            tree.at(parent)
-                .children
-                .entry(name.clone())
-                .or_default()
-                .declaration = Some(declaration);
+            let child = tree.at(parent).children.entry(name.clone()).or_default();
+            child.declaration = self.tables.scopes().get(&scope).cloned();
+            (child.boundary, _) = self.derived_boundary(&scope)?;
         }
         for declaration in self.tables.edges().values().cloned() {
             let path = relative(&declaration.from.0.scope, &self.target, AddressUse::Edge)?;
@@ -1293,7 +1366,8 @@ impl EpochCandidate {
                         {
                             return FoldRejection::MountReferencesMissingActor {
                                 mount: mount.local.clone(),
-                                actor: key.local.as_str().to_owned(),
+                                scope: mount.scope.clone(),
+                                actor: key.to_string(),
                             };
                         }
                     }
@@ -1313,7 +1387,6 @@ impl EpochCandidate {
 struct BoundaryValidationFold {
     direct_actors: BTreeMap<NamedActorId, ActorDecl>,
     actors: BTreeMap<NamedActorId, ActorDecl>,
-    edges: Vec<EdgeDecl>,
     bindings: BTreeMap<(NamedActorId, circular_actors::Side, PortId), circular_plan::Endpoint>,
     stale_bindings: BTreeSet<(NamedActorId, circular_actors::Side, PortId)>,
     boundary: ScopeBoundary,
@@ -1330,7 +1403,6 @@ fn validate_boundary_references(plan: &AuthoredProjection) -> Result<(), FoldRej
         let mut folded = BoundaryValidationFold {
             direct_actors: direct_actors.clone(),
             actors: direct_actors,
-            edges: layer_edges.values().cloned().collect(),
             boundary: layer.graph().declaration().boundary().clone(),
             ..BoundaryValidationFold::default()
         };
@@ -1391,7 +1463,6 @@ fn validate_boundary_references(plan: &AuthoredProjection) -> Result<(), FoldRej
                 folded.error = child.error;
             }
             folded.actors.extend(child.actors);
-            folded.edges.extend(child.edges);
             folded.bindings.extend(child.bindings);
             folded.stale_bindings.extend(child.stale_bindings);
         }
@@ -1447,18 +1518,23 @@ fn validate_fold_layer(
         if let Some(mount) = export.roles().get(&Role::Request) {
             let endpoint =
                 circular_plan::Endpoint::new(mount.actor().clone(), mount.port().clone());
-            match folded.boundary_direction(mount.actor()) {
-                Some(BoundaryPortDirection::Inlet) => {
-                    folded.validate_direct_ref(&endpoint, Side::Inlet)?;
-                }
-                _ if folded
-                    .actor_type(mount.actor())
-                    .is_some_and(circular_plan::ActorType::is_container) =>
-                {
-                    folded.validate_container_ref(&endpoint, Side::Inlet)?;
-                }
-                _ => return Err(boundary_leaf_unresolved()),
+            let endpoint = if folded
+                .actor_type(mount.actor())
+                .is_some_and(circular_plan::ActorType::is_container)
+            {
+                folded.container_ref(&endpoint, Side::Inlet)?
+            } else {
+                &endpoint
+            };
+            if folded.boundary_direction(endpoint.actor()) == Some(BoundaryPortDirection::Inlet) {
+                folded.validate_direct_ref(endpoint, Side::Inlet)?;
             }
+            let declaration = folded
+                .actors
+                .get(endpoint.actor())
+                .ok_or_else(boundary_leaf_unresolved)?;
+            crate::actor_registry::request_ingress_at(endpoint, declaration)
+                .map_err(|reason| FoldRejection::Boundary(BoundaryFault::RequestExport(reason)))?;
         }
         for role in [Role::Progress, Role::Result, Role::Error] {
             let Some(mount) = export.roles().get(&role) else {
@@ -1526,13 +1602,7 @@ impl BoundaryValidationFold {
             ),
             endpoint.port().as_str(),
         )?;
-        if side == circular_actors::Side::Inlet
-            || self.boundary_path_reaches_leaf(endpoint, side, &mut Vec::new())
-        {
-            Ok(())
-        } else {
-            Err(boundary_leaf_unresolved())
-        }
+        Ok(())
     }
 
     fn validate_container_ref(
@@ -1546,6 +1616,14 @@ impl BoundaryValidationFold {
         {
             return Ok(());
         }
+        self.validate_direct_ref(self.container_ref(endpoint, side)?, side)
+    }
+
+    fn container_ref(
+        &self,
+        endpoint: &circular_plan::Endpoint,
+        side: circular_actors::Side,
+    ) -> Result<&circular_plan::Endpoint, FoldRejection> {
         let key = (endpoint.actor().clone(), side, endpoint.port().clone());
         let Some(inner) = self.bindings.get(&key) else {
             return if self.stale_bindings.contains(&key) {
@@ -1554,93 +1632,7 @@ impl BoundaryValidationFold {
                 Err(boundary_leaf_unresolved())
             };
         };
-        if side == circular_actors::Side::Inlet {
-            return self.validate_direct_ref(inner, side);
-        }
-        if self.boundary_path_reaches_leaf(inner, side, &mut Vec::new()) {
-            Ok(())
-        } else {
-            Err(boundary_leaf_unresolved())
-        }
-    }
-
-    fn boundary_path_reaches_leaf(
-        &self,
-        endpoint: &circular_plan::Endpoint,
-        side: circular_actors::Side,
-        visited: &mut Vec<(circular_plan::Endpoint, circular_actors::Side)>,
-    ) -> bool {
-        use circular_actors::Side;
-
-        if visited
-            .iter()
-            .any(|(seen, seen_side)| seen == endpoint && *seen_side == side)
-        {
-            return false;
-        }
-        visited.push((endpoint.clone(), side));
-        let reaches = match side {
-            Side::Inlet => self
-                .edges
-                .iter()
-                .filter(|edge| edge.from() == endpoint)
-                .any(|edge| {
-                    if self.is_runtime_leaf(edge.to().actor())
-                        || (self.actor_type(edge.to().actor()) == Some(ActorType::Replicator)
-                            && edge.to().port().as_str() == "event")
-                    {
-                        return true;
-                    }
-                    if !self
-                        .actor_type(edge.to().actor())
-                        .is_some_and(ActorType::is_container)
-                    {
-                        return false;
-                    }
-                    self.bindings
-                        .get(&(
-                            edge.to().actor().clone(),
-                            Side::Inlet,
-                            edge.to().port().clone(),
-                        ))
-                        .is_some_and(|inner| {
-                            self.boundary_path_reaches_leaf(inner, Side::Inlet, visited)
-                        })
-                }),
-            Side::Outlet => self
-                .edges
-                .iter()
-                .filter(|edge| edge.to() == endpoint)
-                .any(|edge| {
-                    if self.is_runtime_leaf(edge.from().actor()) {
-                        return true;
-                    }
-                    if !self
-                        .actor_type(edge.from().actor())
-                        .is_some_and(ActorType::is_container)
-                    {
-                        return false;
-                    }
-                    self.bindings
-                        .get(&(
-                            edge.from().actor().clone(),
-                            Side::Outlet,
-                            edge.from().port().clone(),
-                        ))
-                        .is_some_and(|inner| {
-                            self.boundary_path_reaches_leaf(inner, Side::Outlet, visited)
-                        })
-                }),
-        };
-        visited.pop();
-        reaches
-    }
-
-    fn is_runtime_leaf(&self, actor: &NamedActorId) -> bool {
-        self.actor_type(actor).is_some_and(|actor_type| {
-            !actor_type.is_container()
-                && !matches!(actor_type, ActorType::Input | ActorType::Output)
-        })
+        Ok(inner)
     }
 }
 
@@ -1820,12 +1812,7 @@ fn relative(
 
 #[derive(Debug, Default)]
 struct ScopeTree {
-    actors: Vec<(
-        PlanActorKey,
-        ActorDeclaration,
-        u64,
-        Option<RefusedDeclaration>,
-    )>,
+    actors: Vec<(PlanActorKey, DeclaredActor, u64, Option<RefusedDeclaration>)>,
     edges: Vec<EdgeDeclaration>,
     presentations: Vec<(
         PresentationOwner<String, String>,
@@ -1834,6 +1821,7 @@ struct ScopeTree {
     exports: Vec<(String, ExportDeclaration)>,
     annotations: Vec<(String, AnnotationDeclaration)>,
     declaration: Option<ScopeDeclaration>,
+    boundary: ScopeBoundary,
     children: BTreeMap<Name, ScopeTree>,
 }
 
@@ -1881,7 +1869,20 @@ impl ScopeTree {
                 flags_of(&declaration),
                 generation,
             )
-            .map_err(FoldRejection::InvalidActorDeclaration)?;
+            .map_err(FoldRejection::InvalidActorDeclaration)?
+            .with_config_refs(
+                declaration
+                    .config_refs
+                    .iter()
+                    .map(|reference| {
+                        let from = endpoint_of(&reference.from, target)?;
+                        Ok(circular_protocol::declaration_payload::ConfigReference {
+                            slot: reference.slot.clone(),
+                            from: (from.actor().clone(), from.port().as_str().to_owned()),
+                        })
+                    })
+                    .collect::<Result<Vec<_>, FoldRejection>>()?,
+            );
             let actor = builder
                 .add_actor(name, decl)
                 .map_err(|error| FoldRejection::Build {
@@ -1893,7 +1894,7 @@ impl ScopeTree {
             }
         }
 
-        for (name, child) in self.children {
+        for (name, mut child) in self.children {
             let Some((key, container, generation, refused)) = containers.remove(&name) else {
                 return Err(FoldRejection::ScopeWithoutContainer { scope: name });
             };
@@ -1916,7 +1917,7 @@ impl ScopeTree {
             let container_actor = builder
                 .enter_scope_with_container(
                     name.clone(),
-                    if replicator {
+                    (if replicator {
                         ContainerActorDecl::replicator(config, flags_of(&container), generation)
                     } else {
                         ContainerActorDecl::pipeline_template(
@@ -1924,7 +1925,20 @@ impl ScopeTree {
                             flags_of(&container),
                             generation,
                         )
-                    },
+                    })
+                    .with_config_refs(
+                        container
+                            .config_refs
+                            .iter()
+                            .map(|reference| {
+                                let from = endpoint_of(&reference.from, target)?;
+                                Ok(circular_protocol::declaration_payload::ConfigReference {
+                                    slot: reference.slot.clone(),
+                                    from: (from.actor().clone(), from.port().as_str().to_owned()),
+                                })
+                            })
+                            .collect::<Result<Vec<_>, FoldRejection>>()?,
+                    ),
                 )
                 .map_err(|error| FoldRejection::Build {
                     step: BuildStep::OpenScope,
@@ -1936,10 +1950,7 @@ impl ScopeTree {
             let child_scope = scope
                 .append_segment(ScopeSeg::Child(name.clone()))
                 .map_err(|_| FoldRejection::ScopeDepthLimit)?;
-            let boundary = match child.declaration.as_ref() {
-                Some(payload) => boundary_of(&name, &payload.boundary, target)?,
-                None => ScopeBoundary::sealed(),
-            };
+            let boundary = std::mem::take(&mut child.boundary);
             child.build(builder, &child_scope, target)?;
             builder
                 .set_boundary(boundary)
@@ -2015,8 +2026,8 @@ impl ScopeTree {
         }
 
         for declaration in self.edges {
-            let from = endpoint_of(&declaration.from, scope)?;
-            let to = endpoint_of(&declaration.to, scope)?;
+            let from = endpoint_of(&declaration.from, target)?;
+            let to = endpoint_of(&declaration.to, target)?;
             builder
                 .add_edge(
                     from,
@@ -2069,50 +2080,6 @@ fn presentation_of(value: &WirePresentation<PlanActorKey>, scope: &ScopeId) -> P
         view: value.view.clone(),
         collapsed: value.collapsed,
     }
-}
-
-fn boundary_of(
-    name: &Name,
-    boundary: &circular_protocol::declaration_payload::ScopeBoundary,
-    target: &[ScopeSegment],
-) -> Result<ScopeBoundary, FoldRejection> {
-    let bind = |binding: &circular_protocol::declaration_payload::ScopeBinding| {
-        let path = relative(&binding.inner.0.scope, target, AddressUse::BoundaryBinding)?;
-        let mut inner = ScopeId::root();
-        for segment in path {
-            inner = inner
-                .append_segment(ScopeSeg::Child(segment))
-                .map_err(|_| FoldRejection::ScopeDepthLimit)?;
-        }
-        let local = Name::from_normalized(binding.inner.0.local.as_str());
-        let port = PortId::try_new(binding.inner.1.clone()).map_err(|_| {
-            FoldRejection::PortNotCanonical {
-                at: PortAt::BoundaryInner,
-                port: binding.inner.1.clone(),
-            }
-        })?;
-        let outer = PortId::try_new(binding.outer.clone()).map_err(|_| {
-            FoldRejection::PortNotCanonical {
-                at: PortAt::BoundaryOuter {
-                    scope: name.clone(),
-                },
-                port: binding.outer.clone(),
-            }
-        })?;
-        Ok::<_, FoldRejection>((Endpoint::new(NamedActorId::new(inner, local), port), outer))
-    };
-
-    let mut inlets = Vec::new();
-    for binding in &boundary.inlets {
-        let (endpoint, outer) = bind(binding)?;
-        inlets.push((outer, endpoint));
-    }
-    let mut outlets = Vec::new();
-    for binding in &boundary.outlets {
-        let (endpoint, outer) = bind(binding)?;
-        outlets.push((endpoint, outer));
-    }
-    Ok(ScopeBoundary::new(inlets, outlets))
 }
 
 fn export_of(
@@ -2215,19 +2182,22 @@ fn annotation_of(
 
 fn endpoint_of(
     (key, port): &(PlanActorKey, String),
-    scope: &ScopeId,
+    target: &[ScopeSegment],
 ) -> Result<Endpoint, FoldRejection> {
+    let path = relative(&key.scope, target, AddressUse::Edge)?;
+    let scope = ScopeId::from_segments(path.into_iter().map(ScopeSeg::Child).collect::<Vec<_>>())
+        .map_err(|_| FoldRejection::ScopeDepthLimit)?;
     let name = Name::from_normalized(key.local.as_str());
     let port = PortId::try_new(port.clone()).map_err(|_| FoldRejection::PortNotCanonical {
         at: PortAt::Edge,
         port: port.clone(),
     })?;
-    Ok(Endpoint::new(NamedActorId::new(scope.clone(), name), port))
+    Ok(Endpoint::new(NamedActorId::new(scope, name), port))
 }
 
 fn domain_of(
     actor: &PlanActorKey,
-    declaration: &ActorDeclaration,
+    declaration: &DeclaredActor,
 ) -> Result<ActorDomain, FoldRejection> {
     let actor_type = ActorType::from_str(&declaration.actor_type).ok_or_else(|| {
         FoldRejection::UnknownActorType {
@@ -2261,49 +2231,182 @@ pub fn binds_template(actor_type: ActorType, config: &Value) -> bool {
             .is_some_and(|config| config.contains_key("template"))
 }
 
+#[must_use]
+pub fn template_name(name: &str) -> Name {
+    Name::from_normalized(name)
+}
+
+pub fn bound_template(
+    actor_type: ActorType,
+    config: &Value,
+) -> Option<Result<Name, TemplateFault>> {
+    binds_template(actor_type, config).then(|| {
+        match config.as_object().and_then(|config| config.get("template")) {
+            Some(Value::String(name)) => Ok(template_name(name.as_str())),
+            _ => Err(TemplateFault::NotAName),
+        }
+    })
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct PlacedDeclaration {
+    pub command: usize,
+    pub template: Option<Name>,
+    pub actor: PlanActorKey,
+    pub declaration: ActorDeclaration,
+    pub replaces: Option<ActorDeclaration>,
+    pub moved_from: Option<PlanActorKey>,
+}
+
+#[must_use]
+pub fn placed_declarations(
+    contents: &[(usize, ContentVerb)],
+    tables: &DeclaredTables,
+) -> Vec<PlacedDeclaration> {
+    let templates = tables.templates();
+    let mut changed = BTreeMap::<PlanActorKey, Option<ActorDeclaration>>::new();
+    let standing = |changed: &BTreeMap<PlanActorKey, Option<ActorDeclaration>>,
+                    key: &PlanActorKey| {
+        changed.get(key).cloned().unwrap_or_else(|| {
+            tables
+                .actors()
+                .get(key)
+                .cloned()
+                .map(ActorDeclaration::from)
+        })
+    };
+    let mut bound = contents
+        .iter()
+        .filter_map(|(_, content)| match content {
+            ContentVerb::UpsertTemplate { name, .. } => Some(template_name(name)),
+            _ => None,
+        })
+        .collect::<BTreeSet<_>>();
+    let mut walk = contents
+        .iter()
+        .rev()
+        .map(|(command, content)| (*command, None, content.clone()))
+        .collect::<Vec<_>>();
+    let mut placed = Vec::new();
+    while let Some((command, template, content)) = walk.pop() {
+        let body = match content {
+            ContentVerb::UpsertActor { actor, declaration } => {
+                let stored = ActorType::from_str(&declaration.actor_type)
+                    .and_then(|kind| bound_template(kind, &declaration.config))
+                    .and_then(Result::ok)
+                    .and_then(|name| {
+                        let stored = templates.get(&name)?.commands();
+                        bound.insert(name.clone()).then_some((name, stored))
+                    });
+                let replaces = template.is_none().then(|| {
+                    let replaces = standing(&changed, &actor);
+                    changed.insert(actor.clone(), Some(declaration.clone()));
+                    replaces
+                });
+                placed.push(PlacedDeclaration {
+                    command,
+                    template,
+                    actor,
+                    declaration,
+                    replaces: replaces.flatten(),
+                    moved_from: None,
+                });
+                stored
+            }
+            ContentVerb::RetireActor { actor } if template.is_none() => {
+                changed.insert(actor, None);
+                None
+            }
+            ContentVerb::MoveToScope { actors, target } if template.is_none() => {
+                let mut seen = BTreeSet::new();
+                for from in actors {
+                    if !seen.insert(from.clone()) {
+                        continue;
+                    }
+                    let Some(declaration) = standing(&changed, &from) else {
+                        continue;
+                    };
+                    let actor = PlanActorKey {
+                        scope: target.clone(),
+                        local: from.local.clone(),
+                    };
+                    changed.insert(from.clone(), None);
+                    changed.insert(actor.clone(), Some(declaration.clone()));
+                    placed.push(PlacedDeclaration {
+                        command,
+                        template: None,
+                        actor,
+                        declaration,
+                        replaces: None,
+                        moved_from: Some(from),
+                    });
+                }
+                None
+            }
+            ContentVerb::UpsertTemplate { name, commands } => {
+                Some((template_name(&name), commands))
+            }
+            _ => None,
+        };
+        if let Some((name, commands)) = body {
+            walk.extend(
+                commands
+                    .iter()
+                    .rev()
+                    .filter_map(|item| ContentVerb::from_snapshot_item(item).ok())
+                    .map(|content| (command, Some(name.clone()), content)),
+            );
+        }
+    }
+    placed
+}
+
 fn admit_declared_config(
     actor_type: ActorType,
     key: &PlanActorKey,
     config: &Value,
+    references: &[circular_protocol::declaration_payload::ConfigReference<PlanActorKey>],
     generation: circular_protocol::boundary_port::BoundaryActorGeneration,
 ) -> Result<(), FoldRejection> {
-    if binds_template(actor_type, config) {
-        return Ok(());
-    }
     let actor = key.to_string();
-    circular_actors::admit_registered_create_at(actor_type, config, key, generation)
-        .map(|_| ())
-        .map_err(|error| {
-            let (detail, admission) = match error {
-                circular_actors::RegisteredCreateAdmissionError::Config(error) => (
-                    error.rejection_message(&actor, config),
-                    Some(Box::new(error)),
-                ),
-                other => (
-                    circular_actors::config::config_rejection(
-                        &actor,
-                        "config",
-                        Some(config),
-                        other,
-                    ),
-                    None,
-                ),
-            };
+    let reject =
+        |detail: String, admission: Option<Box<circular_actors::CreateInputAdmissionError>>| {
             FoldRejection::Registry(Box::new(
                 crate::actor_registry::PlanRegistryError::ConfigFold {
                     actor_type,
                     detail,
                     admission,
+                    slot: None,
                 },
             ))
-        })
+        };
+    if references.is_empty() && binds_template(actor_type, config) {
+        return Ok(());
+    }
+    circular_actors::admit_registered_config(
+        actor_type,
+        config,
+        &circular_actors::config_reference_paths(references),
+        Some((key, generation)),
+    )
+    .map(drop)
+    .map_err(|error| match error {
+        circular_actors::RegisteredCreateAdmissionError::Config(error) => reject(
+            error.rejection_message(&actor, config),
+            Some(Box::new(error)),
+        ),
+        other => reject(
+            circular_actors::config::config_rejection(&actor, "config", Some(config), other),
+            None,
+        ),
+    })
 }
 
 fn config_of(value: &Value) -> Result<Config, circular_plan::ConfigValueError> {
     Config::from_wire_value(value)
 }
 
-const fn flags_of(declaration: &ActorDeclaration) -> ActorFlags {
+const fn flags_of(declaration: &DeclaredActor) -> ActorFlags {
     ActorFlags::new(
         declaration.flags.bypass,
         declaration.flags.mute,
@@ -2313,32 +2416,14 @@ const fn flags_of(declaration: &ActorDeclaration) -> ActorFlags {
 
 fn attrs_of(attrs: &EdgeAttrs, actor: &str) -> Result<EdgeAttrs, FoldRejection> {
     for (index, step) in attrs.preprocess().steps().iter().enumerate() {
-        let reject = |fault| FoldRejection::Config {
-            actor: actor.to_owned(),
-            at: ConfigAt::Preprocess(index),
-            value: step.config().to_wire_value().ok(),
-            fault,
-        };
-        let value = crate::activation_config::fold_preprocess_config(step.config())
-            .map_err(|error| reject(ConfigFault::PreprocessFold(error)))?;
-        match step.kind() {
-            PreprocessKind::Map => circular_actors::map_config::accept_transform(&value)
-                .map(|_| ())
-                .map_err(ConfigFault::Map),
-            PreprocessKind::Filter => circular_actors::accept_predicate(&value)
-                .map(|_| ())
-                .map_err(ConfigFault::Filter),
-            PreprocessKind::Parse => circular_actors::parse_config::ParseConfig::from_value(&value)
-                .map(|_| ())
-                .map_err(ConfigFault::Parse),
-            PreprocessKind::Flatten => circular_actors::flatten::FlattenConfig::from_value(&value)
-                .map(|_| ())
-                .map_err(ConfigFault::Flatten),
-            PreprocessKind::Bang => {
-                circular_actors::reject_nonempty_config(&value).map_err(ConfigFault::Bang)
+        crate::inlet_preprocess::CompiledStep::compile(step).map_err(|fault| {
+            FoldRejection::Config {
+                actor: actor.to_owned(),
+                at: ConfigAt::Preprocess(index),
+                value: step.config().to_wire_value().ok(),
+                fault,
             }
-        }
-        .map_err(reject)?;
+        })?;
     }
     Ok(attrs.clone())
 }
@@ -2346,6 +2431,7 @@ fn attrs_of(attrs: &EdgeAttrs, actor: &str) -> Result<EdgeAttrs, FoldRejection> 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use circular_plan::PositiveCapacity;
     use circular_protocol::boundary_port::{
         BoundaryActorGeneration, BoundaryPortDirection, BoundaryPortId,
     };
@@ -2358,25 +2444,17 @@ mod tests {
 
     fn actor(actor_type: &str) -> ActorDeclaration {
         ActorDeclaration {
+            config_refs: Vec::new(),
             actor_type: actor_type.to_owned(),
             config: Value::Null,
-            flags: wire::ActorFlags {
-                bypass: false,
-                mute: false,
-                pause: false,
-            },
         }
     }
 
     fn actor_with_config(actor_type: &str, config: Value) -> ActorDeclaration {
         ActorDeclaration {
+            config_refs: Vec::new(),
             actor_type: actor_type.to_owned(),
             config,
-            flags: wire::ActorFlags {
-                bypass: false,
-                mute: false,
-                pause: false,
-            },
         }
     }
 
@@ -2418,8 +2496,8 @@ mod tests {
         Config::from_wire_value(&preprocess_config(fields)).expect("an object becomes a record")
     }
 
-    fn preprocess_candidate(steps: Vec<wire::PreprocessStep>) -> EpochCandidate {
-        let mut candidate = EpochCandidate::open(Vec::new()).unwrap();
+    fn preprocess_candidate(steps: Vec<wire::PreprocessStep>) -> EditCandidate {
+        let mut candidate = EditCandidate::open(Vec::new()).unwrap();
         candidate.add_actor(key(Vec::new(), "source"), actor("tap"));
         candidate.add_actor(key(Vec::new(), "sink"), actor("tap"));
         let mut declaration = edge(&[], "source", "sink");
@@ -2551,7 +2629,7 @@ mod tests {
 
     #[test]
     fn authored_input_projects_its_identity_derived_any_outlet() {
-        let mut candidate = EpochCandidate::open(Vec::new()).expect("root");
+        let mut candidate = EditCandidate::open(Vec::new()).expect("root");
         let input = key(Vec::new(), "request-input");
         candidate.add_actor(
             input.clone(),
@@ -2579,6 +2657,7 @@ mod tests {
         .unwrap();
         assert_eq!(outlet.id, expected.as_port_id().as_str());
         assert_eq!(outlet.label.as_deref(), Some("request"));
+        assert!(outlet.primary);
         assert_eq!(
             outlet.flow,
             AuthoringPortFlowFact::Known(circular_actors::Flow::Stream(
@@ -2592,7 +2671,7 @@ mod tests {
 
     #[test]
     fn pipeline_ports_are_the_derived_names_of_the_child_boundary() {
-        let mut candidate = EpochCandidate::open(Vec::new()).expect("root");
+        let mut candidate = EditCandidate::open(Vec::new()).expect("root");
         let container = key(Vec::new(), "cell");
         candidate.add_actor(container.clone(), actor("pipeline_actor"));
         let child_scope = vec![child("cell")];
@@ -2618,10 +2697,6 @@ mod tests {
             child_scope.clone(),
             wire::ScopeDeclaration {
                 role: wire::ScopeRole::Concrete,
-                boundary: wire::ScopeBoundary {
-                    inlets: Vec::new(),
-                    outlets: Vec::new(),
-                },
             },
         );
 
@@ -2649,6 +2724,7 @@ mod tests {
         assert_eq!(fact.in_ports[0].label.as_deref(), Some("request"));
         assert_eq!(fact.out_ports[0].label.as_deref(), Some("result"));
         for port in fact.in_ports.iter().chain(fact.out_ports.iter()) {
+            assert!(port.primary);
             assert_eq!(
                 port.flow,
                 AuthoringPortFlowFact::Known(circular_actors::Flow::Stream(
@@ -2656,11 +2732,23 @@ mod tests {
                 ))
             );
         }
+        candidate.add_actor(
+            key(child_scope, "second-output"),
+            actor_with_config(
+                "output",
+                Value::object([("label", Value::string("second"))]).unwrap(),
+            ),
+        );
+        let facts = candidate.actor_ports(&[]).unwrap();
+        let fact = facts.iter().find(|fact| fact.actor == container).unwrap();
+        assert!(fact.in_ports[0].primary);
+        assert_eq!(fact.out_ports.len(), 2);
+        assert!(fact.out_ports.iter().all(|port| !port.primary));
     }
 
     #[test]
     fn config_edit_preserves_generation_and_retire_advances_it() {
-        let mut candidate = EpochCandidate::open(Vec::new()).expect("root");
+        let mut candidate = EditCandidate::open(Vec::new()).expect("root");
         let input = key(Vec::new(), "input");
         candidate.add_actor(
             input.clone(),
@@ -2683,7 +2771,7 @@ mod tests {
 
     #[test]
     fn recreated_boundary_rejects_an_old_export_generation() {
-        let mut candidate = EpochCandidate::open(Vec::new()).expect("root");
+        let mut candidate = EditCandidate::open(Vec::new()).expect("root");
         let container = key(Vec::new(), "cell");
         let child_scope = vec![child("cell")];
         let input = key(child_scope.clone(), "input");
@@ -2693,10 +2781,6 @@ mod tests {
             child_scope.clone(),
             wire::ScopeDeclaration {
                 role: wire::ScopeRole::Concrete,
-                boundary: wire::ScopeBoundary {
-                    inlets: Vec::new(),
-                    outlets: Vec::new(),
-                },
             },
         );
         candidate.add_actor(
@@ -2775,7 +2859,7 @@ mod tests {
 
     #[test]
     fn request_boundary_can_be_declared_before_its_child_wires() {
-        let mut candidate = EpochCandidate::open(Vec::new()).expect("root");
+        let mut candidate = EditCandidate::open(Vec::new()).expect("root");
         let container = key(Vec::new(), "cell");
         let child_scope = vec![child("cell")];
         let input = key(child_scope.clone(), "input");
@@ -2784,10 +2868,6 @@ mod tests {
             child_scope,
             wire::ScopeDeclaration {
                 role: wire::ScopeRole::Concrete,
-                boundary: wire::ScopeBoundary {
-                    inlets: Vec::new(),
-                    outlets: Vec::new(),
-                },
             },
         );
         candidate.add_actor(
@@ -2824,6 +2904,53 @@ mod tests {
             .assemble()
             .expect("an existing boundary needs no downstream actor");
         assert_eq!(plan.exports().len(), 1);
+        let output = key(vec![child("cell")], "output");
+        candidate.add_actor(
+            output.clone(),
+            actor_with_config(
+                "output",
+                Value::object([("label", Value::string("out"))]).unwrap(),
+            ),
+        );
+        let output_port = candidate
+            .actor_ports(&[])
+            .unwrap()
+            .into_iter()
+            .find(|fact| fact.actor == output)
+            .unwrap()
+            .in_ports[0]
+            .id
+            .clone();
+        candidate.add_export(
+            wire::PlanExportKey {
+                scope: Vec::new(),
+                local: "back".to_owned(),
+            },
+            wire::ExportDeclaration {
+                surface: None,
+                roles: wire::ExportRoles {
+                    request: None,
+                    progress: None,
+                    result: Some((key(Vec::new(), "cell"), output_port.clone())),
+                    error: None,
+                },
+                operations: None,
+            },
+        );
+        candidate
+            .assemble()
+            .expect("an output boundary is itself the observation leaf");
+        let mut relay = edge(&[child("cell")], "input", "output");
+        relay.from.1 = port.as_str().to_owned();
+        relay.to.1 = output_port;
+        relay.attrs.preprocess = wire::PreprocessChain::new(vec![wire::PreprocessStep {
+            kind: wire::PreprocessKind::Map,
+            config: preprocess_record(&[("transform", "event")]),
+        }]);
+        candidate.add_edge(relay);
+        candidate
+            .assemble()
+            .expect("input to map to output has two runtime boundary actors");
         candidate.retire_actor(&input).unwrap();
         assert_eq!(
             candidate.assemble(),
@@ -2841,10 +2968,10 @@ mod tests {
                 key: wire::InstanceKey::Scalar(wire::ScalarKey::Int(7)),
             },
         ];
-        let reason = EpochCandidate::open(target).expect_err("an instance target does not open");
+        let reason = EditCandidate::open(target).expect_err("an instance target does not open");
         assert_eq!(reason, FoldRejection::TargetIsInstance);
         assert!(
-            EpochCandidate::open(vec![child("fleet")]).is_ok(),
+            EditCandidate::open(vec![child("fleet")]).is_ok(),
             "a plain child scope target opens; a refusal that blocks everything is a defect too"
         );
     }
@@ -2854,14 +2981,14 @@ mod tests {
         let target = vec![child("fleet")];
         let names = ["sink", "source", "relay", "other"];
 
-        let mut forward = EpochCandidate::open(target.clone()).expect("opens");
+        let mut forward = EditCandidate::open(target.clone()).expect("opens");
         for name in names {
             forward.add_actor(key(target.clone(), name), actor("tap"));
         }
         forward.add_edge(edge(&target, "source", "relay"));
         forward.add_edge(edge(&target, "relay", "sink"));
 
-        let mut backward = EpochCandidate::open(target.clone()).expect("opens");
+        let mut backward = EditCandidate::open(target.clone()).expect("opens");
         for name in names.iter().rev() {
             backward.add_actor(key(target.clone(), name), actor("tap"));
         }
@@ -2888,17 +3015,13 @@ mod tests {
                 .expect("one key"),
         );
 
-        let mut candidate = EpochCandidate::open(target.clone()).expect("opens");
+        let mut candidate = EditCandidate::open(target.clone()).expect("opens");
         candidate.add_actor(key(target.clone(), "cell"), container);
         candidate.add_actor(key(inner.clone(), "relay"), actor("tap"));
         candidate.add_scope(
             inner,
             ScopeDeclaration {
                 role: wire::ScopeRole::Concrete,
-                boundary: wire::ScopeBoundary {
-                    inlets: Vec::new(),
-                    outlets: Vec::new(),
-                },
             },
         );
 
@@ -2933,19 +3056,13 @@ mod tests {
     }
 
     fn scope_declaration(role: wire::ScopeRole) -> wire::ScopeDeclaration {
-        wire::ScopeDeclaration {
-            role,
-            boundary: wire::ScopeBoundary {
-                inlets: Vec::new(),
-                outlets: Vec::new(),
-            },
-        }
+        wire::ScopeDeclaration { role }
     }
 
-    fn fold_candidate() -> (EpochCandidate, PlanActorKey, Vec<ScopeSegment>) {
+    fn fold_candidate() -> (EditCandidate, PlanActorKey, Vec<ScopeSegment>) {
         let target = vec![child("group")];
         let moving = key(Vec::new(), "moving");
-        let mut candidate = EpochCandidate::open(Vec::new()).expect("root");
+        let mut candidate = EditCandidate::open(Vec::new()).expect("root");
         candidate.add_actor(key(Vec::new(), "group"), actor("pipeline_actor"));
         candidate.add_scope(target.clone(), scope_declaration(wire::ScopeRole::Concrete));
         candidate.add_actor(key(Vec::new(), "outside"), actor("tap"));
@@ -2993,7 +3110,10 @@ mod tests {
         candidate
             .tables
             .put::<t::Generations>(moving.clone(), BoundaryActorGeneration::new(11));
-        candidate.add_presentation(PresentationOwner::Actor(moving.clone()), presentation());
+        candidate.add_presentation(
+            PresentationOwner::Actor(moving.clone()),
+            presentation().into(),
+        );
         candidate.add_export(
             wire::PlanExportKey {
                 scope: Vec::new(),
@@ -3082,8 +3202,10 @@ mod tests {
         value.label = Some("same".to_owned());
 
         let mut presentation_first = before.clone();
-        presentation_first
-            .add_presentation(PresentationOwner::Actor(moving.clone()), value.clone());
+        presentation_first.add_presentation(
+            PresentationOwner::Actor(moving.clone()),
+            value.clone().into(),
+        );
         presentation_first
             .move_to_scope(vec![moving.clone()], target.clone())
             .expect("moves after presentation");
@@ -3092,7 +3214,7 @@ mod tests {
         move_first
             .move_to_scope(vec![moving], target)
             .expect("moves before presentation");
-        move_first.add_presentation(PresentationOwner::Actor(moved), value);
+        move_first.add_presentation(PresentationOwner::Actor(moved), value.into());
 
         assert_eq!(
             presentation_first.tables().actors().rows(),
@@ -3233,7 +3355,7 @@ mod tests {
     fn fold_wire_pair(wires: [EdgeDeclaration; 2]) -> (Vec<EdgeDeclaration>, Vec<EdgeDeclaration>) {
         let target = vec![child("group")];
         let moving = key(Vec::new(), "moving");
-        let mut candidate = EpochCandidate::open(Vec::new()).expect("root");
+        let mut candidate = EditCandidate::open(Vec::new()).expect("root");
         candidate.add_actor(key(Vec::new(), "group"), actor("pipeline_actor"));
         candidate.add_scope(target.clone(), scope_declaration(wire::ScopeRole::Concrete));
         candidate.add_actor(key(Vec::new(), "slow"), actor("tap"));
@@ -3349,7 +3471,7 @@ mod tests {
     #[test]
     fn what_the_plan_can_hold_is_actually_held() {
         let target = vec![child("fleet")];
-        let mut candidate = EpochCandidate::open(target.clone()).expect("opens");
+        let mut candidate = EditCandidate::open(target.clone()).expect("opens");
         candidate.add_actor(key(target.clone(), "meter"), actor("tap"));
 
         let mut value = presentation();
@@ -3365,7 +3487,7 @@ mod tests {
             kind: "meter".to_owned(),
             config: Value::Null,
         });
-        candidate.add_presentation(PresentationOwner::Actor(key(target, "meter")), value);
+        candidate.add_presentation(PresentationOwner::Actor(key(target, "meter")), value.into());
 
         let plan = candidate.assemble().expect("the plan builds");
         let (_, held) = plan
@@ -3392,7 +3514,7 @@ mod tests {
     #[test]
     fn board_set_presentation_round_trips_through_the_plan_losslessly() {
         let target = vec![child("fleet")];
-        let mut candidate = EpochCandidate::open(target.clone()).expect("opens");
+        let mut candidate = EditCandidate::open(target.clone()).expect("opens");
         candidate.add_actor(key(target.clone(), "meter"), actor("tap"));
         let expected = board(7, 11, 13, 17);
         let mut value = presentation();
@@ -3402,7 +3524,7 @@ mod tests {
             kind: "meter".to_owned(),
             config: Value::Null,
         });
-        candidate.add_presentation(PresentationOwner::Actor(key(target, "meter")), value);
+        candidate.add_presentation(PresentationOwner::Actor(key(target, "meter")), value.into());
 
         let plan = candidate.assemble().expect("board presentation assembles");
         let (_, held) = plan
@@ -3424,12 +3546,15 @@ mod tests {
     #[test]
     fn overlapping_board_cells_are_refused_by_assembly() {
         let target = vec![child("fleet")];
-        let mut candidate = EpochCandidate::open(target.clone()).expect("opens");
+        let mut candidate = EditCandidate::open(target.clone()).expect("opens");
         for (local, cell) in [("alpha", board(0, 1, 3, 2)), ("beta", board(2, 2, 4, 5))] {
             candidate.add_actor(key(target.clone(), local), actor("tap"));
             let mut value = presentation();
             value.board = Some(cell);
-            candidate.add_presentation(PresentationOwner::Actor(key(target.clone(), local)), value);
+            candidate.add_presentation(
+                PresentationOwner::Actor(key(target.clone(), local)),
+                value.into(),
+            );
         }
 
         let rejection = candidate
@@ -3453,12 +3578,15 @@ mod tests {
     #[test]
     fn board_cells_that_only_share_an_edge_pass_assembly() {
         let target = vec![child("fleet")];
-        let mut candidate = EpochCandidate::open(target.clone()).expect("opens");
+        let mut candidate = EditCandidate::open(target.clone()).expect("opens");
         for (local, cell) in [("left", board(0, 0, 2, 3)), ("right", board(2, 0, 2, 3))] {
             candidate.add_actor(key(target.clone(), local), actor("tap"));
             let mut value = presentation();
             value.board = Some(cell);
-            candidate.add_presentation(PresentationOwner::Actor(key(target.clone(), local)), value);
+            candidate.add_presentation(
+                PresentationOwner::Actor(key(target.clone(), local)),
+                value.into(),
+            );
         }
 
         let plan = candidate
@@ -3467,24 +3595,12 @@ mod tests {
         assert_eq!(plan.presentation().len(), 2);
     }
 
-    fn binding(
-        scope: Vec<ScopeSegment>,
-        local: &str,
-        inner: &str,
-        outer: &str,
-    ) -> wire::ScopeBinding {
-        wire::ScopeBinding {
-            inner: (key(scope, local), inner.to_owned()),
-            outer: outer.to_owned(),
-        }
-    }
-
     #[test]
     fn boundary_port_id_failure_names_its_own_cause() {
         let target = vec![child("fleet")];
         let inner = vec![child("fleet"), child("cell")];
 
-        let mut candidate = EpochCandidate::open(target.clone()).expect("opens");
+        let mut candidate = EditCandidate::open(target.clone()).expect("opens");
         candidate.add_actor(key(target, "cell"), actor("pipeline_actor"));
         candidate.add_actor(
             key(inner.clone(), ""),
@@ -3497,10 +3613,6 @@ mod tests {
             inner.clone(),
             ScopeDeclaration {
                 role: wire::ScopeRole::Concrete,
-                boundary: wire::ScopeBoundary {
-                    inlets: Vec::new(),
-                    outlets: Vec::new(),
-                },
             },
         );
 
@@ -3516,7 +3628,7 @@ mod tests {
         );
         assert_eq!(
             reason.to_string(),
-            "boundary port ids of scope fleet/cell cannot be derived from its input and output actors: boundary actor local identity is empty"
+            "cannot derive the boundary port IDs of scope fleet/cell from its input and output actors: boundary actor local identity is empty"
         );
         assert_eq!(
             reason.at(),

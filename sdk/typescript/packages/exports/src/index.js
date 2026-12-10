@@ -240,7 +240,7 @@ function validateGridSpec(input = EMPTY_OBJECT) {
 
 function validateBoundaryType(value, label) {
   if (value === "json" || value === "text") return value;
-  if (!isPlainObject(value) || (value.kind !== "stream" && value.kind !== "signal")) {
+  if (!isPlainObject(value) || !Object.hasOwn(value, "kind") || (value.kind !== "stream" && value.kind !== "signal")) {
     throw new TypeError(`${label} must be json, text, or a generated Flow`);
   }
   return immutableCopy(value);
@@ -254,7 +254,7 @@ function validateRoles(input = EMPTY_OBJECT) {
     if (!hasOwn(roles, role)) continue;
     const declaration = assertPlainObject(roles[role], `export role ${role}`);
     assertClosedKeys(declaration, new Set(["type"]), `export role ${role}`);
-    if (!hasOwn(declaration, "type")) throw new TypeError(`export role ${role} requires type`);
+    if (!hasOwn(declaration, "type")) throw new TypeError(`export role ${role} requires a type field`);
     result[role] = Object.freeze({ type: validateBoundaryType(declaration.type, `export role ${role} type`) });
   }
   return Object.freeze(result);
@@ -281,7 +281,7 @@ function validateParameterSchema(input = EMPTY_OBJECT) {
     const normalized = { type: declaration.type };
     if (hasOwn(declaration, "default")) {
       if (typeof declaration.default !== declaration.type) {
-        throw new TypeError(`export parameter ${JSON.stringify(name)} default does not match its type`);
+        throw new TypeError(`the default value for export parameter ${JSON.stringify(name)} does not match its type`);
       }
       if (declaration.type === "number") assertFiniteNumber(declaration.default, `export parameter ${name} default`);
       normalized.default = declaration.default;

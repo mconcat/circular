@@ -8,9 +8,13 @@
 use crate::daemon::query::{QueryHandler, RecordQueryHandler, handlers};
 use circular_core::Value;
 use circular_protocol::approval_payload::RUNTIME_APPROVALS_QUERY;
-use circular_protocol::declaration_payload::{PreprocessKind, QueryPage, Terminal};
+use circular_protocol::declaration_payload::{
+    PreprocessKind, Query, QueryPage, Rejected, Terminal,
+};
+use circular_protocol::rejection_code::RejectionReason::{self, Malformed, Unresolved};
 use circular_protocol::timeline::{TIMELINE_AT_QUERY, TIMELINE_BINS_QUERY};
 
+use crate::authoring_assembly::admission::AUTHORING_EDIT_ADMISSION_QUERY;
 use crate::daemon::actor_access::AUTHORING_ACTOR_ACCESS_QUERY;
 use crate::daemon::actor_catalog::{
     ACTOR_CATALOG_QUERY, ACTOR_CONFIGURATION_ADMISSION_QUERY, ACTOR_CREATE_ADMISSION_QUERY,
@@ -19,12 +23,15 @@ use crate::daemon::actor_catalog::{
 use crate::daemon::daemon_health::DAEMON_HEALTH_QUERY;
 pub(crate) const OBSERVATION_SCAN_QUERY: &str = "observation-scan";
 pub(crate) const ACTOR_EVENTS_QUERY: &str = "actor.events";
+pub(crate) const ACTOR_LATEST_EMISSIONS_QUERY: &str = "actor.latest-emissions";
 pub(crate) const QUERY_CATALOG_QUERY: &str = "query.catalog";
+pub(crate) const PIPELINE_HEALTH_QUERY: &str = "pipeline.health";
+pub(crate) const DAEMON_HARNESSES_QUERY: &str = "daemon.harnesses";
+pub(crate) const PIPELINE_ROOTS_QUERY: &str = "pipeline.roots";
 pub(crate) const AGENT_HARNESSES_QUERY: &str = "agent.harnesses";
 pub(crate) const AGENT_HARNESS_CANDIDATES_QUERY: &str = "agent.harness-candidates";
 pub(crate) const AUTHORING_SNAPSHOT_QUERY: &str = "authoring-snapshot";
 pub(crate) const PIPELINES_QUERY: &str = "pipelines";
-pub(crate) const TIMELINE_QUERY: &str = "timeline";
 pub(crate) const PRESENTATION_QUERY: &str = "structure.presentation";
 pub(crate) const ARRIVAL_SCAN_QUERY: &str = "arrival.scan";
 pub(crate) const DEAD_LETTERS_QUERY: &str = "dead.letters";
@@ -36,6 +43,7 @@ pub(crate) const ROLLUP_QUERY: &str = "display.rollup";
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum QueryId {
     AgentHarnesses,
+    AgentTerminals,
     Catalog,
     AuthoringSnapshot,
     AuthoringActorAccess,
@@ -45,7 +53,6 @@ pub(crate) enum QueryId {
     ActorCreateAdmission,
     ActorCreateInputs,
     Pipelines,
-    Timeline,
     RuntimeApprovals,
     Presentation,
     ArrivalScan,
@@ -54,16 +61,25 @@ pub(crate) enum QueryId {
     Rollup,
     ObservationScan,
     ActorEvents,
+    ActorLatestEmissions,
     Records,
     DaemonHealth,
+    PipelineHealth,
+    DaemonHarnesses,
+    PipelineRoots,
     TimelineBins,
     TimelineAt,
     AgentHarnessCandidates,
+    ArrivalPreprocess,
+    ActorLatestReceived,
+    AuthoringEditAdmission,
 }
 
 #[derive(Clone, Copy)]
 enum ArgumentSpec {
-    Null,
+    Null(RejectionReason),
+    /// The specialized client supplies the carrier. Discovery has no generic input control.
+    Specialized,
     Text {
         label: &'static str,
         nonempty: bool,
@@ -71,6 +87,7 @@ enum ArgumentSpec {
     ScopeObject,
     RecordsObject,
     Fields(&'static [ArgumentField]),
+    NullOrFields(&'static [ArgumentField]),
 }
 
 #[derive(Clone, Copy)]
@@ -85,6 +102,8 @@ struct ArgumentField {
 enum FieldKind {
     UInt,
     ActorIdentity,
+    ScopeIdentity,
+    Object(&'static [ArgumentField]),
 }
 
 const fn field(
@@ -108,7 +127,29 @@ const TIMELINE_BINS_FIELDS: &[ArgumentField] = &[
     field("actor", "Actor", FieldKind::ActorIdentity, false),
 ];
 
+const LOGIN_CHECK_FIELDS: &[ArgumentField] = &[field(
+    "login",
+    "Sign-in check",
+    FieldKind::Object(&[field("budget_ms", "Budget (ms)", FieldKind::UInt, true)]),
+    true,
+)];
+
 const TIMELINE_AT_FIELDS: &[ArgumentField] = &[field("at_ms", "At (ms)", FieldKind::UInt, true)];
+
+const ARRIVAL_PREPROCESS_FIELDS: &[ArgumentField] = &[
+    field("actor", "Actor", FieldKind::ActorIdentity, true),
+    field("index", "Arrival index", FieldKind::UInt, true),
+];
+
+const AUTHORING_FIELDS: &[ArgumentField] = &[
+    field("scope", "Scope", FieldKind::ScopeIdentity, true),
+    field(
+        "declaration_revision",
+        "Declaration revision",
+        FieldKind::UInt,
+        false,
+    ),
+];
 
 #[derive(Clone, Copy)]
 enum LifecycleRequirement {
@@ -128,11 +169,13 @@ enum AvailabilityDependency {
     None,
     StandingPipeline,
     SpecializedActorConfigurator,
+    AuthoringClient,
 }
 
 #[derive(Clone, Copy)]
 struct DescriptorSpec {
     id: QueryId,
+    target: circular_protocol::TargetRequirement,
     name: &'static str,
     label: &'static str,
     argument: ArgumentSpec,
@@ -143,277 +186,354 @@ struct DescriptorSpec {
     accepts_since: bool,
 }
 
-const DESCRIPTORS: &[DescriptorSpec] = &[
-    DescriptorSpec {
-        id: QueryId::ActorCatalog,
-        handler: QueryHandler::Immediate(handlers::actor_catalog),
+impl DescriptorSpec {
+    fn admit_query(&self, query: &Query) -> Result<(), Rejected> {
+        let no_page = matches!(self.paging, PagingSpec::None);
+        if let ArgumentSpec::Null(reason) = self.argument
+            && (query.args != Value::Null || (no_page && query.page.is_some()))
+        {
+            let suffix = if no_page { " and no page cursor" } else { "" };
+            return Err(reason.reject(
+                circular_protocol::Partition::Query,
+                format!("{} takes Null args{suffix}", self.name),
+            ));
+        }
+        if no_page && query.page.is_some() {
+            return Err(Malformed.reject(
+                circular_protocol::Partition::Query,
+                format!("{} does not take a page cursor", self.name),
+            ));
+        }
+        Ok(())
+    }
+}
+
+macro_rules! registrations {
+    ($($id:ident => $kind:ident $(($($body:ident),+))? { $($fields:tt)* }),+ $(,)?) => {
+        &[$({
+            const ROW: DescriptorSpec = DescriptorSpec {
+                id: QueryId::$id,
+                handler: registrations!(@handler ROW $kind $(($($body),+))?),
+                lifecycle_requirement: registrations!(@lifecycle $kind),
+                $($fields)*
+            };
+            ROW
+        }),+]
+    };
+    (@lifecycle Standing) => { LifecycleRequirement::StandingPipeline };
+    (@lifecycle $kind:ident) => { LifecycleRequirement::None };
+    (@handler $row:ident Catalog) => { QueryHandler::Catalog };
+    (@handler $row:ident Records($capture:ident $(, $admit:ident)?)) => {
+        QueryHandler::Records(RecordQueryHandler {
+            admit: |query| {
+                $row.admit_query(query)?;
+                $(handlers::$admit(query)?;)?
+                Ok(())
+            },
+            capture: handlers::$capture,
+        })
+    };
+    (@handler $row:ident Retained($body:ident)) => {
+        QueryHandler::Retained(|correlation, query, sources, open| match $row.admit_query(&query) {
+            Ok(()) => handlers::$body(correlation, query, sources, open),
+            Err(rejection) => circular_protocol::declaration_payload::QueryResult::Rejected(rejection),
+        })
+    };
+    (@handler $row:ident Standing($body:ident)) => {
+        QueryHandler::Immediate(|query, sources| {
+            let standing = handlers::standing(sources)?;
+            $row.admit_query(&query)?;
+            handlers::$body(query, sources, standing)
+        })
+    };
+    (@handler $row:ident $kind:ident($body:ident)) => {
+        QueryHandler::$kind(|query, sources| {
+            $row.admit_query(&query)?;
+            handlers::$body(query, sources)
+        })
+    };
+}
+
+const DESCRIPTORS: &[DescriptorSpec] = registrations![
+    ActorCatalog => Immediate(actor_catalog) {
+        target: circular_protocol::TargetRequirement::Pipeline,
         accepts_since: false,
         name: ACTOR_CATALOG_QUERY,
-        label: "Actor Catalog",
-        argument: ArgumentSpec::Null,
-        lifecycle_requirement: LifecycleRequirement::None,
+        label: "Actor catalog",
+        argument: ArgumentSpec::Null(Malformed),
         paging: PagingSpec::None,
         availability: AvailabilityDependency::None,
     },
-    DescriptorSpec {
-        id: QueryId::ActorConfigurationAdmission,
-        handler: QueryHandler::Immediate(handlers::actor_configuration_admission),
+    ActorConfigurationAdmission => Immediate(actor_configuration_admission) {
+        target: circular_protocol::TargetRequirement::Pipeline,
         accepts_since: false,
         name: ACTOR_CONFIGURATION_ADMISSION_QUERY,
-        label: "Actor Configuration Admission",
-        argument: ArgumentSpec::Null,
-        lifecycle_requirement: LifecycleRequirement::None,
+        label: "Actor configuration check",
+        argument: ArgumentSpec::Specialized,
         paging: PagingSpec::None,
         availability: AvailabilityDependency::SpecializedActorConfigurator,
     },
-    DescriptorSpec {
-        id: QueryId::ActorCreateAdmission,
-        handler: QueryHandler::Immediate(handlers::actor_create_admission),
+    ActorCreateAdmission => Immediate(actor_create_admission) {
+        target: circular_protocol::TargetRequirement::Pipeline,
         accepts_since: false,
         name: ACTOR_CREATE_ADMISSION_QUERY,
-        label: "Actor Create Admission",
-        argument: ArgumentSpec::Null,
-        lifecycle_requirement: LifecycleRequirement::None,
+        label: "Actor creation check",
+        argument: ArgumentSpec::Specialized,
         paging: PagingSpec::None,
         availability: AvailabilityDependency::SpecializedActorConfigurator,
     },
-    DescriptorSpec {
-        id: QueryId::ActorCreateInputs,
-        handler: QueryHandler::Immediate(handlers::actor_create_inputs),
+    ActorCreateInputs => Immediate(actor_create_inputs) {
+        target: circular_protocol::TargetRequirement::Pipeline,
         accepts_since: false,
         name: ACTOR_CREATE_INPUTS_QUERY,
-        label: "Actor Create Inputs",
-        argument: ArgumentSpec::Null,
-        lifecycle_requirement: LifecycleRequirement::None,
+        label: "Inputs for actor creation",
+        argument: ArgumentSpec::Null(Malformed),
         paging: PagingSpec::None,
         availability: AvailabilityDependency::None,
     },
-    DescriptorSpec {
-        id: QueryId::ActorEvents,
-        handler: QueryHandler::Projection(handlers::actor_events),
+    ActorEvents => Projection(actor_events) {
+        target: circular_protocol::TargetRequirement::Pipeline,
         accepts_since: true,
         name: ACTOR_EVENTS_QUERY,
-        label: "Actor Events",
-        argument: ArgumentSpec::Null,
-        lifecycle_requirement: LifecycleRequirement::None,
+        label: "Actor events",
+        argument: ArgumentSpec::Null(Unresolved),
         paging: PagingSpec::OptionalImmutableCursor,
         availability: AvailabilityDependency::None,
     },
-    DescriptorSpec {
-        id: QueryId::AgentHarnessCandidates,
-        handler: QueryHandler::Immediate(handlers::agent_harness_candidates),
+    ActorLatestEmissions => Projection(actor_latest_emissions) {
+        target: circular_protocol::TargetRequirement::Pipeline,
+        accepts_since: false,
+        name: ACTOR_LATEST_EMISSIONS_QUERY,
+        label: "Latest actor emissions",
+        argument: ArgumentSpec::Null(Unresolved),
+        paging: PagingSpec::OptionalImmutableCursor,
+        availability: AvailabilityDependency::None,
+    },
+    ActorLatestReceived => ImmediateCheck(actor_latest_received) {
+        target: circular_protocol::TargetRequirement::Pipeline,
+        accepts_since: false,
+        name: "actor.latest-received",
+        label: "Latest received value",
+        argument: ArgumentSpec::Fields(&[field("actor", "Actor", FieldKind::ActorIdentity, true)]),
+        paging: PagingSpec::None,
+        availability: AvailabilityDependency::None,
+    },
+    AgentHarnessCandidates => DaemonCheck(agent_harness_candidates) {
+        target: circular_protocol::TargetRequirement::Daemon,
         accepts_since: false,
         name: AGENT_HARNESS_CANDIDATES_QUERY,
-        label: "Agent Harness Candidates",
-        argument: ArgumentSpec::Null,
-        lifecycle_requirement: LifecycleRequirement::None,
+        label: "Agent harness candidates",
+        argument: ArgumentSpec::NullOrFields(LOGIN_CHECK_FIELDS),
         paging: PagingSpec::None,
         availability: AvailabilityDependency::None,
     },
-    DescriptorSpec {
-        id: QueryId::AgentHarnesses,
-        handler: QueryHandler::Immediate(handlers::agent_harnesses),
+    AgentHarnesses => ImmediateCheck(agent_harnesses) {
+        target: circular_protocol::TargetRequirement::Pipeline,
         accepts_since: false,
         name: AGENT_HARNESSES_QUERY,
-        label: "Agent Harnesses",
-        argument: ArgumentSpec::Null,
-        lifecycle_requirement: LifecycleRequirement::None,
+        label: "Agent harnesses",
+        argument: ArgumentSpec::NullOrFields(LOGIN_CHECK_FIELDS),
         paging: PagingSpec::None,
         availability: AvailabilityDependency::None,
     },
-    DescriptorSpec {
-        id: QueryId::ArrivalScan,
-        handler: QueryHandler::Projection(handlers::arrival_scan),
+    AgentTerminals => Daemon(agent_terminals) {
+        target: circular_protocol::TargetRequirement::Daemon,
+        accepts_since: false,
+        name: circular_protocol::agent_terminal_payload::AGENT_TERMINALS_QUERY,
+        label: "Agent terminals",
+        argument: ArgumentSpec::Null(Malformed),
+        paging: PagingSpec::None,
+        availability: AvailabilityDependency::None,
+    },
+    ArrivalPreprocess => ImmediateCheck(arrival_preprocess) {
+        target: circular_protocol::TargetRequirement::Pipeline,
+        accepts_since: false,
+        name: "arrival.preprocess",
+        label: "Arrival preprocessing",
+        argument: ArgumentSpec::Fields(ARRIVAL_PREPROCESS_FIELDS),
+        paging: PagingSpec::None,
+        availability: AvailabilityDependency::None,
+    },
+    ArrivalScan => Projection(arrival_scan) {
+        target: circular_protocol::TargetRequirement::Pipeline,
         accepts_since: true,
         name: ARRIVAL_SCAN_QUERY,
-        label: "Arrival Scan",
+        label: "Arrival scan",
         argument: ArgumentSpec::Text {
             label: "Mount",
             nonempty: true,
         },
-        lifecycle_requirement: LifecycleRequirement::None,
         paging: PagingSpec::OptionalImmutableCursor,
         availability: AvailabilityDependency::None,
     },
-    DescriptorSpec {
-        id: QueryId::AuthoringSnapshot,
-        handler: QueryHandler::Retained(handlers::authoring_snapshot),
+    AuthoringSnapshot => Retained(authoring_snapshot) {
+        target: circular_protocol::TargetRequirement::Pipeline,
         accepts_since: false,
         name: AUTHORING_SNAPSHOT_QUERY,
-        label: "Authoring Snapshot",
-        argument: ArgumentSpec::ScopeObject,
-        lifecycle_requirement: LifecycleRequirement::None,
+        label: "Authoring snapshot",
+        argument: ArgumentSpec::Fields(AUTHORING_FIELDS),
         paging: PagingSpec::OptionalRetainedCursor,
         availability: AvailabilityDependency::None,
     },
-    DescriptorSpec {
-        id: QueryId::AuthoringActorAccess,
-        handler: QueryHandler::Immediate(handlers::authoring_actor_access),
+    AuthoringActorAccess => Immediate(authoring_actor_access) {
+        target: circular_protocol::TargetRequirement::Pipeline,
         accepts_since: false,
         name: AUTHORING_ACTOR_ACCESS_QUERY,
-        label: "Authored Actor Access",
+        label: "Authored actor access",
         argument: ArgumentSpec::ScopeObject,
-        lifecycle_requirement: LifecycleRequirement::None,
         paging: PagingSpec::None,
         availability: AvailabilityDependency::None,
     },
-    DescriptorSpec {
-        id: QueryId::AuthoringActorPorts,
-        handler: QueryHandler::Immediate(handlers::authoring_actor_ports),
+    AuthoringActorPorts => Immediate(authoring_actor_ports) {
+        target: circular_protocol::TargetRequirement::Pipeline,
         accepts_since: false,
         name: AUTHORING_ACTOR_PORTS_QUERY,
-        label: "Authored Actor Ports",
-        argument: ArgumentSpec::ScopeObject,
-        lifecycle_requirement: LifecycleRequirement::None,
+        label: "Authored actor ports",
+        argument: ArgumentSpec::Fields(AUTHORING_FIELDS),
         paging: PagingSpec::None,
         availability: AvailabilityDependency::None,
     },
-    DescriptorSpec {
-        id: QueryId::DaemonHealth,
-        handler: QueryHandler::Immediate(handlers::daemon_health),
+    AuthoringEditAdmission => Immediate(authoring_edit_admission) {
+        target: circular_protocol::TargetRequirement::Pipeline,
+        accepts_since: false,
+        name: AUTHORING_EDIT_ADMISSION_QUERY,
+        label: "Edit admission",
+        argument: ArgumentSpec::Specialized,
+        paging: PagingSpec::None,
+        availability: AvailabilityDependency::AuthoringClient,
+    },
+    DaemonHarnesses => DaemonCheck(daemon_harnesses) {
+        target: circular_protocol::TargetRequirement::Daemon,
+        accepts_since: false,
+        name: DAEMON_HARNESSES_QUERY,
+        label: "Daemon harnesses",
+        argument: ArgumentSpec::NullOrFields(LOGIN_CHECK_FIELDS),
+        paging: PagingSpec::None,
+        availability: AvailabilityDependency::None,
+    },
+    DaemonHealth => Daemon(daemon_health) {
+        target: circular_protocol::TargetRequirement::Daemon,
         accepts_since: false,
         name: DAEMON_HEALTH_QUERY,
-        label: "Daemon Health",
-        argument: ArgumentSpec::Null,
-        lifecycle_requirement: LifecycleRequirement::None,
+        label: "Daemon health",
+        argument: ArgumentSpec::Null(Malformed),
         paging: PagingSpec::None,
         availability: AvailabilityDependency::None,
     },
-    DescriptorSpec {
-        id: QueryId::DeadLetters,
-        handler: QueryHandler::Projection(handlers::dead_letters),
+    DeadLetters => Projection(dead_letters) {
+        target: circular_protocol::TargetRequirement::Pipeline,
         accepts_since: false,
         name: DEAD_LETTERS_QUERY,
-        label: "Dead Letters",
-        argument: ArgumentSpec::Null,
-        lifecycle_requirement: LifecycleRequirement::None,
+        label: "Rejected inputs",
+        argument: ArgumentSpec::Null(Unresolved),
         paging: PagingSpec::OptionalImmutableCursor,
         availability: AvailabilityDependency::None,
     },
-    DescriptorSpec {
-        id: QueryId::Rollup,
-        handler: QueryHandler::Immediate(handlers::rollup),
+    Rollup => Standing(rollup) {
+        target: circular_protocol::TargetRequirement::Pipeline,
         accepts_since: true,
         name: ROLLUP_QUERY,
-        label: "Display Rollup",
-        argument: ArgumentSpec::Null,
-        lifecycle_requirement: LifecycleRequirement::StandingPipeline,
+        label: "Display rollup",
+        argument: ArgumentSpec::Null(Malformed),
         paging: PagingSpec::None,
         availability: AvailabilityDependency::StandingPipeline,
     },
-    DescriptorSpec {
-        id: QueryId::Transitions,
-        handler: QueryHandler::Projection(handlers::transitions),
+    Transitions => Projection(transitions) {
+        target: circular_protocol::TargetRequirement::Pipeline,
         accepts_since: false,
         name: TRANSITION_QUERY,
-        label: "Instance Transitions",
-        argument: ArgumentSpec::Null,
-        lifecycle_requirement: LifecycleRequirement::None,
+        label: "Instance transitions",
+        argument: ArgumentSpec::Null(Unresolved),
         paging: PagingSpec::OptionalImmutableCursor,
         availability: AvailabilityDependency::None,
     },
-    DescriptorSpec {
-        id: QueryId::ObservationScan,
-        handler: QueryHandler::Records(RecordQueryHandler {
-            admit: handlers::admit_observation_scan,
-            capture: handlers::read_observations,
-        }),
+    ObservationScan => Records(read_observations) {
+        target: circular_protocol::TargetRequirement::Pipeline,
         accepts_since: false,
         name: OBSERVATION_SCAN_QUERY,
-        label: "Restart Records",
-        argument: ArgumentSpec::Null,
-        lifecycle_requirement: LifecycleRequirement::None,
+        label: "Restart records",
+        argument: ArgumentSpec::Null(Malformed),
         paging: PagingSpec::OptionalImmutableCursor,
         availability: AvailabilityDependency::None,
     },
-    DescriptorSpec {
-        id: QueryId::Pipelines,
-        handler: QueryHandler::Immediate(handlers::pipelines),
+    PipelineHealth => Immediate(pipeline_health) {
+        target: circular_protocol::TargetRequirement::Pipeline,
+        accepts_since: false,
+        name: PIPELINE_HEALTH_QUERY,
+        label: "Pipeline health",
+        argument: ArgumentSpec::Null(Malformed),
+        paging: PagingSpec::None,
+        availability: AvailabilityDependency::None,
+    },
+    PipelineRoots => Daemon(pipeline_roots) {
+        target: circular_protocol::TargetRequirement::Daemon,
+        accepts_since: false,
+        name: PIPELINE_ROOTS_QUERY,
+        label: "Pipeline roots",
+        argument: ArgumentSpec::Null(Malformed),
+        paging: PagingSpec::None,
+        availability: AvailabilityDependency::None,
+    },
+    Pipelines => Standing(pipelines) {
+        target: circular_protocol::TargetRequirement::Pipeline,
         accepts_since: false,
         name: PIPELINES_QUERY,
-        label: "Standing Pipelines",
-        argument: ArgumentSpec::Null,
-        lifecycle_requirement: LifecycleRequirement::StandingPipeline,
+        label: "Standing pipelines",
+        argument: ArgumentSpec::Null(Malformed),
         paging: PagingSpec::None,
         availability: AvailabilityDependency::StandingPipeline,
     },
-    DescriptorSpec {
-        id: QueryId::Catalog,
-        handler: QueryHandler::Immediate(handlers::catalog),
+    Catalog => Catalog {
+        target: circular_protocol::TargetRequirement::Either,
         accepts_since: false,
         name: QUERY_CATALOG_QUERY,
-        label: "Query Catalog",
-        argument: ArgumentSpec::Null,
-        lifecycle_requirement: LifecycleRequirement::None,
+        label: "Query catalog",
+        argument: ArgumentSpec::Null(Malformed),
         paging: PagingSpec::None,
         availability: AvailabilityDependency::None,
     },
-    DescriptorSpec {
-        id: QueryId::Records,
-        handler: QueryHandler::Records(RecordQueryHandler {
-            admit: handlers::admit_records,
-            capture: handlers::read_records,
-        }),
+    Records => Records(read_records, admit_records) {
+        target: circular_protocol::TargetRequirement::Pipeline,
         accepts_since: false,
         name: crate::daemon::subscription_catalog::RECORDS_TARGET,
         label: "Records",
         argument: ArgumentSpec::RecordsObject,
-        lifecycle_requirement: LifecycleRequirement::None,
         paging: PagingSpec::OptionalImmutableCursor,
         availability: AvailabilityDependency::None,
     },
-    DescriptorSpec {
-        id: QueryId::RuntimeApprovals,
-        handler: QueryHandler::Immediate(handlers::runtime_approvals),
+    RuntimeApprovals => Projection(runtime_approvals) {
+        target: circular_protocol::TargetRequirement::Pipeline,
         accepts_since: false,
         name: RUNTIME_APPROVALS_QUERY,
-        label: "Runtime Approvals",
-        argument: ArgumentSpec::Null,
-        lifecycle_requirement: LifecycleRequirement::None,
-        paging: PagingSpec::None,
+        label: "Runtime approvals",
+        argument: ArgumentSpec::Null(Malformed),
+        paging: PagingSpec::OptionalImmutableCursor,
         availability: AvailabilityDependency::None,
     },
-    DescriptorSpec {
-        id: QueryId::Presentation,
-        handler: QueryHandler::Immediate(handlers::presentation),
+    Presentation => Standing(presentation) {
+        target: circular_protocol::TargetRequirement::Pipeline,
         accepts_since: false,
         name: PRESENTATION_QUERY,
-        label: "Structure Presentation",
-        argument: ArgumentSpec::Null,
-        lifecycle_requirement: LifecycleRequirement::StandingPipeline,
+        label: "Structure presentation",
+        argument: ArgumentSpec::Null(Malformed),
         paging: PagingSpec::None,
         availability: AvailabilityDependency::StandingPipeline,
     },
-    DescriptorSpec {
-        id: QueryId::Timeline,
-        handler: QueryHandler::Projection(handlers::timeline),
-        accepts_since: true,
-        name: TIMELINE_QUERY,
-        label: "Timeline",
-        argument: ArgumentSpec::Null,
-        lifecycle_requirement: LifecycleRequirement::None,
-        paging: PagingSpec::OptionalImmutableCursor,
-        availability: AvailabilityDependency::None,
-    },
-    DescriptorSpec {
-        id: QueryId::TimelineAt,
-        handler: QueryHandler::Immediate(handlers::timeline_at),
+    TimelineAt => Immediate(timeline_at) {
+        target: circular_protocol::TargetRequirement::Pipeline,
         accepts_since: false,
         name: TIMELINE_AT_QUERY,
-        label: "Timeline At",
+        label: "Timeline position at a given time",
         argument: ArgumentSpec::Fields(TIMELINE_AT_FIELDS),
-        lifecycle_requirement: LifecycleRequirement::None,
         paging: PagingSpec::None,
         availability: AvailabilityDependency::None,
     },
-    DescriptorSpec {
-        id: QueryId::TimelineBins,
-        handler: QueryHandler::Immediate(handlers::timeline_bins),
+    TimelineBins => Immediate(timeline_bins) {
+        target: circular_protocol::TargetRequirement::Pipeline,
         accepts_since: false,
         name: TIMELINE_BINS_QUERY,
-        label: "Timeline Bins",
+        label: "Timeline bins",
         argument: ArgumentSpec::Fields(TIMELINE_BINS_FIELDS),
-        lifecycle_requirement: LifecycleRequirement::None,
         paging: PagingSpec::None,
         availability: AvailabilityDependency::None,
     },
@@ -421,6 +541,7 @@ const DESCRIPTORS: &[DescriptorSpec] = &[
 
 #[derive(Clone, Copy)]
 pub(crate) struct QueryCatalogState {
+    pub(crate) target: circular_protocol::SessionTarget,
     pub(crate) pipeline_available: bool,
 }
 
@@ -428,6 +549,9 @@ pub(crate) struct QueryCatalogState {
 pub(crate) struct QueryRegistration(&'static DescriptorSpec);
 
 impl QueryRegistration {
+    pub(crate) fn target(self) -> circular_protocol::TargetRequirement {
+        self.0.target
+    }
     pub(crate) fn id(self) -> QueryId {
         self.0.id
     }
@@ -438,10 +562,7 @@ impl QueryRegistration {
         self.0.accepts_since
     }
     pub(crate) fn uses_immutable_pager(self) -> bool {
-        matches!(
-            self.0.handler,
-            QueryHandler::Projection(_) | QueryHandler::Records(_)
-        )
+        matches!(self.0.paging, PagingSpec::OptionalImmutableCursor)
     }
 }
 
@@ -478,16 +599,25 @@ pub(crate) fn uses_immutable_pager(id: QueryId) -> bool {
     matches!(descriptor(id).paging, PagingSpec::OptionalImmutableCursor)
 }
 
+#[cfg(test)]
 pub(crate) fn is_immutable_record_reader(id: QueryId) -> bool {
     let descriptor = descriptor(id);
     matches!(descriptor.paging, PagingSpec::OptionalImmutableCursor)
         && descriptor.handler.record_reader().is_some()
 }
 
-pub(crate) fn catalog_page(state: QueryCatalogState) -> Result<QueryPage, String> {
+pub(crate) fn admit_catalog(query: &Query) -> Result<(), Rejected> {
+    descriptor(QueryId::Catalog).admit_query(query)
+}
+
+pub(crate) fn catalog_page(
+    state: QueryCatalogState,
+    harnesses: &crate::harness_adapter::HarnessRegistry,
+) -> Result<QueryPage, String> {
     validate_descriptor_order(DESCRIPTORS)?;
     let items = DESCRIPTORS
         .iter()
+        .filter(|descriptor| descriptor.target.allows(state.target))
         .map(|descriptor| descriptor_value(*descriptor, state))
         .collect::<Result<Vec<_>, _>>()?;
     Ok(QueryPage {
@@ -495,12 +625,13 @@ pub(crate) fn catalog_page(state: QueryCatalogState) -> Result<QueryPage, String
         folded_from: None,
         reached: None,
         anchor: Value::object([
-            ("preprocess", preprocess_value()?),
+            ("preprocess", preprocess_value(harnesses)?),
             (
                 "queries",
                 Value::Array(
                     DESCRIPTORS
                         .iter()
+                        .filter(|descriptor| descriptor.target.allows(state.target))
                         .map(|descriptor| Value::String(descriptor.name.to_owned()))
                         .collect(),
                 ),
@@ -512,21 +643,23 @@ pub(crate) fn catalog_page(state: QueryCatalogState) -> Result<QueryPage, String
     })
 }
 
-fn preprocess_value() -> Result<Value, String> {
+fn preprocess_value(harnesses: &crate::harness_adapter::HarnessRegistry) -> Result<Value, String> {
     PreprocessKind::ALL
         .into_iter()
         .map(|kind| {
             let mut slots = circular_actors::preprocess_schema::config_slots(kind);
             slots.sort_by(|(left, _), (right, _)| left.cmp(right));
+            let draft = circular_actors::preprocess_schema::draft(&slots);
             let slots = slots
                 .iter()
                 .map(|(path, slot)| {
-                    crate::daemon::actor_catalog::create_input_slot_value(path, slot)
+                    crate::daemon::actor_catalog::create_input_slot_value(path, slot, harnesses)
                 })
                 .collect::<Result<Vec<_>, _>>()?;
             Value::object([
                 ("kind", Value::String(kind.as_str().to_owned())),
                 ("slots", Value::Array(slots)),
+                ("draft", draft),
             ])
             .map_err(|error| format!("preprocess kind {:?}: {error:?}", kind.as_str()))
         })
@@ -538,7 +671,7 @@ fn validate_descriptor_order(descriptors: &[DescriptorSpec]) -> Result<(), Strin
     for pair in descriptors.windows(2) {
         if pair[0].name >= pair[1].name {
             return Err(format!(
-                "query descriptors are not in unique canonical order at {:?}, {:?}",
+                "query descriptors are duplicated or out of canonical order at {:?}, {:?}",
                 pair[0].name, pair[1].name
             ));
         }
@@ -572,7 +705,9 @@ fn descriptor_value(descriptor: DescriptorSpec, state: QueryCatalogState) -> Res
 
 fn argument_value(argument: ArgumentSpec) -> Result<Value, String> {
     match argument {
-        ArgumentSpec::Null => Value::object([("kind", Value::String("null".to_owned()))]),
+        ArgumentSpec::Null(_) | ArgumentSpec::Specialized => {
+            Value::object([("kind", Value::String("null".to_owned()))])
+        }
         ArgumentSpec::Text { label, nonempty } => Value::object([
             ("kind", Value::String("text".to_owned())),
             ("label", Value::String(label.to_owned())),
@@ -604,33 +739,46 @@ fn argument_value(argument: ArgumentSpec) -> Result<Value, String> {
                 ("kind", Value::String("object".to_owned())),
             ])
         }
-        ArgumentSpec::Fields(fields) => {
-            let fields = fields
-                .iter()
-                .map(|field| {
-                    Value::object([
-                        ("kind", Value::string(field_kind(field.kind))),
-                        ("label", Value::string(field.label)),
-                        ("name", Value::string(field.name)),
-                        ("required", Value::Bool(field.required)),
-                    ])
-                })
-                .collect::<Result<Vec<_>, _>>()
-                .map_err(|error| format!("query argument field: {error:?}"))?;
-            Value::object([
-                ("additional_fields", Value::Bool(false)),
-                ("fields", Value::Array(fields)),
-                ("kind", Value::String("object".to_owned())),
-            ])
-        }
+        ArgumentSpec::Fields(fields) => Value::object([
+            ("additional_fields", Value::Bool(false)),
+            ("fields", fields_value(fields)?),
+            ("kind", Value::String("object".to_owned())),
+        ]),
+        ArgumentSpec::NullOrFields(fields) => Value::object([
+            ("additional_fields", Value::Bool(false)),
+            ("fields", fields_value(fields)?),
+            ("kind", Value::String("null_or_object".to_owned())),
+        ]),
     }
     .map_err(|error| format!("query argument contract: {error:?}"))
+}
+
+fn fields_value(fields: &[ArgumentField]) -> Result<Value, String> {
+    fields
+        .iter()
+        .map(|field| {
+            let mut entries = vec![
+                ("kind", Value::string(field_kind(field.kind))),
+                ("label", Value::string(field.label)),
+                ("name", Value::string(field.name)),
+                ("required", Value::Bool(field.required)),
+            ];
+            if let FieldKind::Object(nested) = field.kind {
+                entries.push(("additional_fields", Value::Bool(false)));
+                entries.push(("fields", fields_value(nested)?));
+            }
+            Value::object(entries).map_err(|error| format!("query argument field: {error:?}"))
+        })
+        .collect::<Result<Vec<_>, _>>()
+        .map(Value::Array)
 }
 
 const fn field_kind(kind: FieldKind) -> &'static str {
     match kind {
         FieldKind::UInt => "uint",
         FieldKind::ActorIdentity => "actor_identity",
+        FieldKind::ScopeIdentity => "scope_identity",
+        FieldKind::Object(_) => "object",
     }
 }
 
@@ -666,7 +814,11 @@ fn availability_value(
         }
         AvailabilityDependency::SpecializedActorConfigurator => Some((
             "specialized_actor_configurator_required",
-            "This query accepts a registry-owned opaque config carrier and is available only through the actor configurator.",
+            "The query editor cannot supply the encoded actor configuration this query requires.",
+        )),
+        AvailabilityDependency::AuthoringClient => Some((
+            "authoring_client_required",
+            "This query accepts encoded declaration commands and is available only through an authoring client.",
         )),
         AvailabilityDependency::StandingPipeline => None,
     };
@@ -700,9 +852,13 @@ mod tests {
     }
 
     fn full_page() -> QueryPage {
-        catalog_page(QueryCatalogState {
-            pipeline_available: true,
-        })
+        catalog_page(
+            QueryCatalogState {
+                target: circular_protocol::SessionTarget::Pipeline([1; 32]),
+                pipeline_available: true,
+            },
+            &Default::default(),
+        )
         .expect("catalog")
     }
 
@@ -752,8 +908,12 @@ mod tests {
             for (published, (path, slot)) in slots.iter().zip(&owned) {
                 assert_eq!(
                     published,
-                    &crate::daemon::actor_catalog::create_input_slot_value(path, slot)
-                        .expect("slot"),
+                    &crate::daemon::actor_catalog::create_input_slot_value(
+                        path,
+                        slot,
+                        &Default::default()
+                    )
+                    .expect("slot"),
                     "{kind:?}"
                 );
             }
@@ -784,9 +944,13 @@ mod tests {
 
     #[test]
     fn projection_descriptors_publish_the_existing_retained_cursor_contract() {
-        let page = catalog_page(QueryCatalogState {
-            pipeline_available: true,
-        })
+        let page = catalog_page(
+            QueryCatalogState {
+                target: circular_protocol::SessionTarget::Pipeline([1; 32]),
+                pipeline_available: true,
+            },
+            &Default::default(),
+        )
         .unwrap();
         let expected = Value::object([
             ("cursor", Value::String("opaque_record".into())),
@@ -801,6 +965,7 @@ mod tests {
             "instance.transitions",
             "observation-scan",
             "records",
+            "runtime.approvals",
         ] {
             let descriptor = page
                 .items
@@ -813,9 +978,13 @@ mod tests {
 
     #[test]
     fn create_admission_is_discoverable_but_never_claims_a_generic_editor() {
-        let page = catalog_page(QueryCatalogState {
-            pipeline_available: true,
-        })
+        let page = catalog_page(
+            QueryCatalogState {
+                target: circular_protocol::SessionTarget::Pipeline([1; 32]),
+                pipeline_available: true,
+            },
+            &Default::default(),
+        )
         .expect("catalog");
         let descriptor = page
             .items

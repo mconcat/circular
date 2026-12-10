@@ -8,14 +8,14 @@ use std::collections::BTreeMap;
 
 use circular_core::{ActorType, Boundary, Ceilings, Value, encode};
 use circular_plan::NamedActorId;
-use circular_protocol::authoring_snapshot::scope_identity_value;
 use circular_protocol::declaration_payload::{PlanActorKey, ScopeSegment};
+use circular_protocol::scope_identity::{AddressRef, plan_actor_key_value};
 use engine::execution_profile::{
-    ProductCapabilityAccess, ProductCapabilityAuthority, ProductCapabilityCondition,
-    ProductCapabilityDecision, ProductCapabilitySubject, ProductExecutionProfile,
+    ProductCapabilityAccess, ProductCapabilityDecision, ProductCapabilitySubject,
+    ProductExecutionProfile,
 };
 
-use engine::authoring_assembly::fold::EpochCandidate;
+use engine::authoring_assembly::fold::EditCandidate;
 
 pub(crate) const AUTHORING_ACTOR_ACCESS_QUERY: &str = "authoring.actor-access";
 
@@ -26,7 +26,7 @@ struct AuthoringActorAccessFact {
 }
 
 pub(crate) fn authoring_access_items(
-    current: &EpochCandidate,
+    current: &EditCandidate,
     execution: &ProductExecutionProfile,
     target: &[ScopeSegment],
 ) -> Result<Vec<Value>, String> {
@@ -72,18 +72,14 @@ fn access_items(facts: Vec<AuthoringActorAccessFact>) -> Result<Vec<Value>, Stri
     let items = facts
         .into_iter()
         .map(|fact| {
-            let actor = Value::object([
-                ("local", Value::String(fact.actor.local.as_str().to_owned())),
-                ("scope", scope_identity_value(&fact.actor.scope)),
-            ])
-            .map_err(|error| format!("authoring access actor identity: {error:?}"))?;
+            let actor = AddressRef::Absolute(fact.actor).to_value_with(plan_actor_key_value);
             let requirements = fact
                 .requirements
                 .into_iter()
                 .map(access_value)
                 .collect::<Result<Vec<_>, _>>()?;
             Value::object([
-                ("actor", Value::array([Value::Int(1), actor])),
+                ("actor", actor),
                 ("requirements", Value::Array(requirements)),
             ])
             .map_err(|error| format!("authoring access item: {error:?}"))
@@ -102,35 +98,30 @@ fn access_items(facts: Vec<AuthoringActorAccessFact>) -> Result<Vec<Value>, Stri
 }
 
 fn access_value(access: ProductCapabilityAccess) -> Result<Value, String> {
-    let condition = match access.condition {
-        ProductCapabilityCondition::Always => Value::Int(1),
-        ProductCapabilityCondition::ConfigPresent => Value::Int(2),
-        ProductCapabilityCondition::ConfigEquals => Value::Int(3),
-    };
-    let authority = match access.authority {
-        ProductCapabilityAuthority::ProductExecutionProfile => Value::Int(1),
-        ProductCapabilityAuthority::UnconditionalRequirementResolver => Value::Int(2),
-    };
+    let condition = Value::Int(access.condition.tag());
+    let authority = Value::Int(access.authority.tag());
+    let decision_tag = Value::Int(access.decision.arm().tag());
     let decision = match access.decision {
-        ProductCapabilityDecision::Allowed => Value::array([Value::Int(1)]),
+        ProductCapabilityDecision::Allowed => Value::array([decision_tag]),
         ProductCapabilityDecision::Denied { reason } if !reason.is_empty() => {
-            Value::array([Value::Int(2), Value::String(reason)])
+            Value::array([decision_tag, Value::String(reason)])
         }
         ProductCapabilityDecision::Denied { .. } => {
             return Err("denied capability access has an empty reason".to_owned());
         }
     };
-    let subject = match access.subject {
+    let subject = match &access.subject {
         None => Value::Null,
-        Some(ProductCapabilitySubject::AgentHarness(harness)) => {
-            Value::array([Value::Int(1), Value::String(harness.as_str().to_owned())])
-        }
+        Some(subject @ ProductCapabilitySubject::AgentHarness(harness)) => Value::array([
+            Value::Int(subject.arm().tag()),
+            Value::String(harness.as_str().to_owned()),
+        ]),
     };
     Value::object([
         ("authority", authority),
         (
             "capability",
-            Value::String(capability_name(access.capability).to_owned()),
+            Value::String(access.capability.wire_name().to_owned()),
         ),
         ("condition", condition),
         ("decision", decision),
@@ -138,29 +129,6 @@ fn access_value(access: ProductCapabilityAccess) -> Result<Value, String> {
         ("subject", subject),
     ])
     .map_err(|error| format!("authoring access requirement: {error:?}"))
-}
-
-fn capability_name(capability: circular_runtime::Capability) -> &'static str {
-    use circular_runtime::Capability;
-    match capability {
-        Capability::HttpFetch => "http_fetch",
-        Capability::NetworkOutbound => "network_outbound",
-        Capability::NetworkListen => "network_listen",
-        Capability::FsRead => "fs_read",
-        Capability::FsWrite => "fs_write",
-        Capability::ProcessSpawn => "process_spawn",
-        Capability::UserNotify => "user_notify",
-        Capability::PeerConnect => "peer_connect",
-        Capability::ApprovalRequest => "approval_request",
-        Capability::CivilTime => "civil_time",
-        Capability::HostedDelegation => "hosted_delegation",
-        Capability::AgentHarness => "agent_harness",
-        Capability::ModelProvider => "model_provider",
-        Capability::PeerDiscover => "peer_discover",
-        Capability::PeerSend => "peer_send",
-        Capability::PeerAdvertise => "peer_advertise",
-        Capability::PeerReceive => "peer_receive",
-    }
 }
 
 fn plan_actor_id(actor: &PlanActorKey) -> Result<NamedActorId, String> {
@@ -172,7 +140,7 @@ fn plan_actor_id(actor: &PlanActorKey) -> Result<NamedActorId, String> {
 mod tests {
     use super::*;
     use engine::execution_profile::{
-        CONDITIONAL_CAPABILITY_REQUIREMENT_REASON, ProductCapabilityAccess,
+        ProductCapabilityAccess, ProductCapabilityAuthority, ProductCapabilityCondition,
     };
 
     fn key(local: &str) -> PlanActorKey {
@@ -185,7 +153,7 @@ mod tests {
     }
 
     #[test]
-    fn empty_allowed_and_resolver_denied_rows_encode_without_opaque_config() {
+    fn empty_allowed_and_config_denied_rows_encode_without_opaque_config() {
         let facts = vec![
             AuthoringActorAccessFact {
                 actor: key("empty"),
@@ -198,9 +166,9 @@ mod tests {
                     capability: circular_runtime::Capability::PeerConnect,
                     condition: ProductCapabilityCondition::ConfigEquals,
                     decision: ProductCapabilityDecision::Denied {
-                        reason: CONDITIONAL_CAPABILITY_REQUIREMENT_REASON.to_owned(),
+                        reason: "actor config does not require this capability".to_owned(),
                     },
-                    authority: ProductCapabilityAuthority::UnconditionalRequirementResolver,
+                    authority: ProductCapabilityAuthority::ProductExecutionProfile,
                     subject: None,
                 }],
             },
@@ -238,12 +206,5 @@ mod tests {
                 );
             }
         }
-    }
-
-    #[test]
-    fn all_runtime_capabilities_have_one_closed_wire_name() {
-        let names = circular_runtime::Capability::ALL.map(capability_name);
-        let unique = names.into_iter().collect::<std::collections::BTreeSet<_>>();
-        assert_eq!(unique.len(), circular_runtime::Capability::COUNT);
     }
 }

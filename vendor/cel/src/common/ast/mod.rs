@@ -53,6 +53,7 @@ pub enum LiteralValue {
 
 impl LiteralValue {
     pub fn to_val<'a>(&'a self) -> Cow<'a, dyn Val> {
+        // todo refactor to return Cow::Borrowed
         match &self {
             LiteralValue::Boolean(b) => Cow::Borrowed(b),
             LiteralValue::Bytes(b) => Cow::Borrowed(b),

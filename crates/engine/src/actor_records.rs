@@ -35,7 +35,7 @@ pub(crate) struct ActorHealth {
     awaited: BTreeMap<circular_runtime::EffectId, RecordedInstant>,
     failures: Vec<(ActorHealthReason, RecordedInstant)>,
     arrived: Option<RecordedInstant>,
-    harness: Option<ActorHealthReason>,
+    condition: Option<(ActorHealthReason, RecordedInstant)>,
 }
 
 impl ActorHealth {
@@ -88,32 +88,39 @@ impl ActorHealth {
         self.recorded = Some(fact);
     }
 
-    fn awaited_since(&self) -> Option<RecordedInstant> {
-        self.awaited.values().min().copied()
+    fn blocked(&self) -> Option<(ActorHealthState, Option<ActorHealthReason>, RecordedInstant)> {
+        if let Some((reason, since)) = &self.condition {
+            let state = if reason.code.waits() {
+                ActorHealthState::Waiting
+            } else {
+                ActorHealthState::Failed
+            };
+            return Some((state, Some(reason.clone()), *since));
+        }
+        self.awaited
+            .values()
+            .min()
+            .map(|since| (ActorHealthState::Waiting, None, *since))
     }
 
-    fn waiting_reason(&self) -> Option<ActorHealthReason> {
-        self.harness.clone()
-    }
-
-    pub(crate) fn harness_wait(&mut self, harness: Option<ActorHealthReason>) -> bool {
-        let changed = self.harness != harness;
-        self.harness = harness;
+    pub(crate) fn set_condition(
+        &mut self,
+        condition: Option<(ActorHealthReason, RecordedInstant)>,
+    ) -> bool {
+        let changed = self.condition != condition;
+        self.condition = condition;
         changed
     }
 
-    pub(crate) fn waiting(&mut self, restated: bool) -> Vec<HealthEntry> {
+    pub(crate) fn waiting(&mut self, restated: bool, at: RecordedInstant) -> Vec<HealthEntry> {
         let mut out = Vec::new();
-        if let Some(since) = self.awaited_since() {
+        if let Some((state, reason, since)) = self.blocked() {
             if restated {
                 self.recorded = None;
             }
-            self.record(
-                ActorHealthState::Waiting,
-                self.waiting_reason(),
-                since,
-                &mut out,
-            );
+            self.record(state, reason, since, &mut out);
+        } else if matches!(self.recorded, Some((ActorHealthState::Waiting, _))) {
+            self.record(ActorHealthState::Running, None, at, &mut out);
         }
         out
     }
@@ -152,13 +159,8 @@ impl ActorHealth {
         } else if self.depths.values().all(|depth| *depth == 0)
             && matches!(self.recorded, Some((ActorHealthState::Backpressure, _)))
         {
-            match self.awaited_since() {
-                Some(since) => self.record(
-                    ActorHealthState::Waiting,
-                    self.waiting_reason(),
-                    since,
-                    &mut out,
-                ),
+            match self.blocked() {
+                Some((state, reason, since)) => self.record(state, reason, since, &mut out),
                 None => self.record(ActorHealthState::Running, None, last, &mut out),
             }
         }
@@ -177,13 +179,11 @@ impl ActorHealth {
                 &mut out,
             );
         }
-        if let Some(since) = self.awaited_since() {
-            self.record(
-                ActorHealthState::Waiting,
-                self.waiting_reason(),
-                since,
-                &mut out,
-            );
+        if !failures.is_empty() {
+            return out;
+        }
+        if let Some((state, reason, since)) = self.blocked() {
+            self.record(state, reason, since, &mut out);
             return out;
         }
         let queued_under_pressure =
@@ -209,8 +209,132 @@ pub(crate) fn dead_letter_actor_failure(reason: &DeadLetterReason) -> Option<Act
         | DeadLetterReason::DestinationGone
         | DeadLetterReason::ActorDeclared(_)
         | DeadLetterReason::Processing(_)
-        | DeadLetterReason::Capacity => None,
+        | DeadLetterReason::Capacity
+        | DeadLetterReason::SenderRetired => None,
     }
+}
+
+/// The selected observation kind and its subject's canonical spelling.
+/// Preparation and point readers use this same classification; storage owns subject numbers.
+pub(crate) fn selection_subject(
+    record: &circular_store::Record<circular_store::ProductStore>,
+) -> Result<Option<(u8, Option<Vec<u8>>)>, String> {
+    use circular_core::{Boundary, BuiltinObservationName as Kind, Ceilings, Value};
+    use circular_store::{ClassKey, ObservationFact, ObservationKey, Record};
+    let Record::Observation(observation) = record else {
+        return Ok(None);
+    };
+    let ClassKey::Observation(ObservationKey::StreamItem(_, _, item)) = record.header().key()
+    else {
+        return Ok(None);
+    };
+    let kind = *item.kind();
+    let subject = match (kind, observation.fact()) {
+        (Kind::DiagnosticOccurrence, ObservationFact::Diagnostic(payload)) => {
+            let body =
+                circular_core::decode(payload.body(), Ceilings::for_boundary(Boundary::Journal))
+                    .map_err(|error| format!("pipeline health diagnostic body: {error:?}"))?;
+            if !matches!(body.as_object().and_then(|fields| fields.get("kind")),
+                Some(Value::String(kind)) if kind == circular_protocol::actor_events::ACTOR_HEALTH_TRANSITION_KIND)
+            {
+                return Ok(None);
+            }
+            let transition = circular_protocol::actor_events::decode_actor_health_transition(body)
+                .map_err(|error| format!("pipeline health transition: {error:?}"))?
+                .ok_or("recorded diagnostic is not a health transition")?;
+            let actor =
+                circular_protocol::boundary_port::encode_boundary_actor_key(&transition.actor)
+                    .map_err(|error| format!("pipeline health actor: {error:?}"))?;
+            Some(
+                circular_core::encode(&actor, Ceilings::for_boundary(Boundary::Identity))
+                    .map_err(|error| format!("pipeline health actor identity: {error:?}"))?,
+            )
+        }
+        (Kind::DeadLetterEntry, ObservationFact::DeadLetter(_)) => {
+            let actor = circular_runtime::product_identity::record_actor_value(
+                record.header().at().producer(),
+            )
+            .map_err(|error| format!("rejected input producer: {error:?}"))?;
+            Some(
+                circular_runtime::product_identity::identity_bytes(&actor)
+                    .map_err(|error| format!("rejected input producer identity: {error:?}"))?,
+            )
+        }
+        (Kind::DeadLetterEntry, _) => {
+            return Err("expected a DeadLetter observation in the rejected input record".into());
+        }
+        (Kind::InstanceTransition | Kind::IncarnationTransition, ObservationFact::Lifecycle(_)) => {
+            return Ok(None);
+        }
+        (Kind::InstanceTransition | Kind::IncarnationTransition, _) => {
+            return Err(format!("{kind:?} has no lifecycle fact"));
+        }
+        (Kind::StreamStart, ObservationFact::Lifecycle(_))
+        | (Kind::Restart, ObservationFact::Restart(_)) => None,
+        (
+            Kind::SystemActivationOutcome
+            | Kind::SystemRevisionAdoptionOutcome
+            | Kind::SystemRecoveryOutcome
+            | Kind::SystemPauseAccepted
+            | Kind::SystemResumeAccepted,
+            _,
+        ) if record.header().at().producer()
+            == &ActorId::System(circular_plan::SystemActor::Pipeline) =>
+        {
+            None
+        }
+        (Kind::EditAccepted, ObservationFact::Lifecycle(_))
+        | (Kind::EditRejected, ObservationFact::Diagnostic(_))
+            if record.header().at().producer()
+                == &ActorId::System(circular_plan::SystemActor::Edit) =>
+        {
+            None
+        }
+        _ => return Ok(None),
+    };
+    Ok(Some((kind.tag(), subject)))
+}
+
+pub(crate) type SelectedRecord = (
+    circular_store::SelectionAddress,
+    circular_store::Record<circular_store::ProductStore>,
+);
+
+/// Rebuild each selected commit once, then check every address against its original record.
+pub(crate) fn read_selected_records(
+    journal: &circular_store::SqliteJournal,
+    selections: Vec<circular_store::SelectionAddress>,
+) -> Result<Vec<SelectedRecord>, String> {
+    let mut commits = BTreeMap::<_, Vec<_>>::new();
+    for selection in selections {
+        commits
+            .entry(selection.sequence)
+            .or_default()
+            .push(selection);
+    }
+    let mut reader = circular_store::ProductJournalReader::default();
+    let mut records = Vec::new();
+    for (sequence, selections) in commits {
+        let transaction = reader
+            .read_commit(journal, sequence)
+            .map_err(|error| error.to_string())?;
+        let rows = circular_store::ArrivalProjection::new()
+            .project_positions(&transaction)
+            .map_err(|error| format!("selected record projection: {error:?}"))?;
+        let mut rows = rows.into_iter().collect::<BTreeMap<_, _>>();
+        for selection in selections {
+            let record = rows
+                .remove(&selection.operation)
+                .ok_or("selected operation has no record")?
+                .into_record();
+            if selection_subject(&record)? != Some((selection.kind, selection.subject.clone())) {
+                return Err("selected address and record disagree".into());
+            }
+            records.push((selection, record));
+        }
+    }
+    records.sort_unstable_by_key(|(selection, _)| selection.ordinal);
+    Ok(records)
 }
 
 pub fn actor_health_record(
@@ -252,7 +376,7 @@ pub fn health_transition(fact: &HealthFact) -> Result<ActorHealthTransition, Str
                 .map(|(edge, depth)| {
                     Ok(MailboxDepth {
                         edge: circular_store::edge_value(edge)
-                            .map_err(|error| format!("mailbox edge: {error}"))?,
+                            .map_err(|error| format!("mailbox wire: {error}"))?,
                         depth: u64::try_from(*depth).map_err(|_| "mailbox depth exceeds u64")?,
                     })
                 })

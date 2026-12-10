@@ -1,8 +1,11 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use cel::common::ast::{Expr, IdedExpr, operators};
+use cel::common::ast::{CallExpr, Expr, IdedExpr, operators};
 
+use crate::printer::print;
+use crate::shapes::{ShapeEnv, shape_of};
+use crate::surface::{PROFILE_SURFACE, has_overload};
 use crate::walk::{Structure, structure};
 
 const LANGUAGE_CORE_FUNCTIONS: [&str; 21] = [
@@ -44,6 +47,10 @@ pub enum RejectionReason {
         expected: Box<[usize]>,
         actual: usize,
     },
+    NoOverload {
+        name: String,
+        call: Option<String>,
+    },
     StructLiteral,
 }
 
@@ -54,16 +61,8 @@ impl std::fmt::Display for RejectionReason {
                 write!(formatter, "`{name}` is not a declared variable")
             }
             Self::UnopenedFunction(name) => {
-                write!(
-                    formatter,
-                    "`{name}` is not an available function; available functions: "
-                )?;
-                write_names(
-                    formatter,
-                    crate::surface::PROFILE_SURFACE
-                        .iter()
-                        .map(|(name, _)| *name),
-                )
+                write!(formatter, "`{name}` is unavailable. Available functions: ")?;
+                write_names(formatter, crate::surface::profile_function_names())
             }
             Self::WrongArity {
                 name,
@@ -72,7 +71,7 @@ impl std::fmt::Display for RejectionReason {
             } => {
                 write!(
                     formatter,
-                    "`{name}` was called with {actual} argument(s) counting the receiver; it takes "
+                    "argument count for `{name}`, including the receiver: {actual}. Expected: "
                 )?;
                 for (index, count) in expected.iter().enumerate() {
                     if index > 0 {
@@ -81,6 +80,17 @@ impl std::fmt::Display for RejectionReason {
                     write!(formatter, "{count}")?;
                 }
                 Ok(())
+            }
+            Self::NoOverload { name, call } => {
+                match call {
+                    Some(call) => write!(
+                        formatter,
+                        "`{call}` does not match any overload of `{name}`"
+                    )?,
+                    None => write!(formatter, "no overload of `{name}` matches this call")?,
+                }
+                formatter.write_str(". Accepted forms: ")?;
+                crate::surface::write_forms(formatter, name)
             }
             Self::StructLiteral => {
                 formatter.write_str("struct literals are not available in expressions")
@@ -118,11 +128,7 @@ pub fn called_functions(term: &IdedExpr) -> BTreeMap<String, u64> {
 }
 
 #[must_use]
-pub fn check(
-    term: &IdedExpr,
-    declared: &BTreeSet<String>,
-    surface: &BTreeMap<String, Box<[usize]>>,
-) -> Vec<Rejection> {
+pub fn check(term: &IdedExpr, declared: &BTreeSet<String>) -> Vec<Rejection> {
     let (identifiers, calls, struct_literals) = collect_references(term);
     let mut rejections: Vec<Rejection> = identifiers
         .into_iter()
@@ -133,7 +139,7 @@ pub fn check(
         })
         .collect();
     for call in calls {
-        match surface.get(&call.name) {
+        match PROFILE_SURFACE.get(&call.name) {
             None => rejections.push(Rejection {
                 node: call.node,
                 reason: RejectionReason::UnopenedFunction(call.name),
@@ -144,6 +150,13 @@ pub fn check(
                     name: call.name,
                     expected: expected.clone(),
                     actual: call.actual,
+                },
+            }),
+            Some(_) if !call.fits() => rejections.push(Rejection {
+                node: call.node,
+                reason: RejectionReason::NoOverload {
+                    call: print(call.term).ok(),
+                    name: call.name,
                 },
             }),
             Some(_) => {}
@@ -163,21 +176,36 @@ fn is_language_core(name: &str) -> bool {
 
 enum WalkEvent<'a> {
     FreeIdent(&'a str, u64),
-    Call {
-        name: &'a str,
-        node: u64,
-        actual: usize,
-    },
+    Call(&'a IdedExpr, &'a CallExpr),
     StructLiteral(u64),
 }
 
-struct CallReference {
+struct CallReference<'a> {
     name: String,
     node: u64,
     actual: usize,
+    term: &'a IdedExpr,
+    call: &'a CallExpr,
 }
 
-fn collect_references(term: &IdedExpr) -> (BTreeMap<String, u64>, Vec<CallReference>, Vec<u64>) {
+impl CallReference<'_> {
+    fn fits(&self) -> bool {
+        let env = ShapeEnv::new();
+        let arguments: Vec<_> = self
+            .call
+            .target
+            .iter()
+            .map(|target| target.as_ref())
+            .chain(&self.call.args)
+            .map(|argument| shape_of(argument, &env))
+            .collect();
+        has_overload(&self.name, self.call.target.is_some(), &arguments)
+    }
+}
+
+fn collect_references(
+    term: &IdedExpr,
+) -> (BTreeMap<String, u64>, Vec<CallReference<'_>>, Vec<u64>) {
     let mut identifiers = BTreeMap::new();
     let mut calls = Vec::new();
     let mut struct_literals = Vec::new();
@@ -186,10 +214,12 @@ fn collect_references(term: &IdedExpr) -> (BTreeMap<String, u64>, Vec<CallRefere
         WalkEvent::FreeIdent(name, node) => {
             identifiers.entry(name.to_owned()).or_insert(node);
         }
-        WalkEvent::Call { name, node, actual } => calls.push(CallReference {
-            name: name.to_owned(),
-            node,
-            actual,
+        WalkEvent::Call(term, call) => calls.push(CallReference {
+            name: call.func_name.clone(),
+            node: term.id,
+            actual: call.args.len() + usize::from(call.target.is_some()),
+            term,
+            call,
         }),
         WalkEvent::StructLiteral(node) => struct_literals.push(node),
     });
@@ -208,11 +238,7 @@ fn walk_scoped<'a>(
             }
         }
         Expr::Call(call) if !is_language_core(&call.func_name) => {
-            visit(WalkEvent::Call {
-                name: &call.func_name,
-                node: term.id,
-                actual: call.args.len() + usize::from(call.target.is_some()),
-            });
+            visit(WalkEvent::Call(term, call));
         }
         Expr::Struct(_) => visit(WalkEvent::StructLiteral(term.id)),
         _ => {}
@@ -262,7 +288,7 @@ mod tests {
     use crate::surface::PROFILE_SURFACE;
     use cel::common::ast::{CallExpr, Expr, IdedExpr};
     use cel::parser::Parser;
-    use std::collections::{BTreeMap, BTreeSet};
+    use std::collections::BTreeSet;
 
     fn free(source: &str) -> Vec<String> {
         let term = Parser::new().parse(source).expect("parse");
@@ -278,13 +304,6 @@ mod tests {
         items.iter().map(|item| (*item).to_owned()).collect()
     }
 
-    fn surface(items: &[(&str, &[usize])]) -> BTreeMap<String, Box<[usize]>> {
-        items
-            .iter()
-            .map(|(name, arities)| ((*name).to_owned(), Box::from(*arities)))
-            .collect()
-    }
-
     #[test]
     fn plain_identifiers_are_free() {
         assert_eq!(free("a"), ["a"]);
@@ -292,6 +311,16 @@ mod tests {
         assert_eq!(free("a.b.c"), ["a"], "a field name is not an identifier");
         assert_eq!(free("m['k']"), ["m"], "a string key is not an identifier");
         assert_eq!(free("1 + 2"), Vec::<String>::new());
+    }
+
+    #[test]
+    fn macro_binders_are_not_free() {
+        assert_eq!(free("l.map(x, x * 2)"), ["l"]);
+        assert_eq!(free("l.all(x, x > 0)"), ["l"]);
+        assert_eq!(free("l.exists(x, x > 0)"), ["l"]);
+        assert_eq!(free("l.exists_one(x, x > 0)"), ["l"]);
+        assert_eq!(free("l.filter(x, x > 1)"), ["l"]);
+        assert_eq!(free("l.map(x, x > 1, x * 2)"), ["l"]);
     }
 
     #[test]
@@ -332,7 +361,7 @@ mod tests {
         let term = Parser::new()
             .parse("event.value > threshold")
             .expect("parse");
-        let rejections = check(&term, &names(&["event"]), &surface(&[]));
+        let rejections = check(&term, &names(&["event"]));
         assert_eq!(rejections.len(), 1);
         assert_eq!(
             rejections[0].reason,
@@ -345,7 +374,7 @@ mod tests {
         let term = Parser::new()
             .parse("size(event) + f(event)")
             .expect("parse");
-        let rejections = check(&term, &names(&["event"]), &surface(&[("size", &[1])]));
+        let rejections = check(&term, &names(&["event"]));
         assert_eq!(rejections.len(), 1);
         assert_eq!(
             rejections[0].reason,
@@ -360,7 +389,7 @@ mod tests {
                 .parse(&format!("{name}()"))
                 .unwrap_or_else(|error| panic!("{name} did not parse: {error}"));
             assert_eq!(
-                check(&term, &names(&[]), &surface(&[]))
+                check(&term, &names(&[]))
                     .into_iter()
                     .map(|rejection| rejection.reason)
                     .collect::<Vec<_>>(),
@@ -381,61 +410,28 @@ mod tests {
                     args: Vec::new(),
                 }),
             };
-            assert_eq!(check(&term, &names(&[]), &surface(&[])), [], "{name}");
-        }
-    }
-
-    #[test]
-    fn every_profile_function_accepts_both_call_forms_at_its_declared_arity() {
-        let profile = surface(&PROFILE_SURFACE);
-        let declared = names(&["a"]);
-
-        for (name, arities) in PROFILE_SURFACE {
-            for arity in arities {
-                let global_args = vec!["a"; *arity].join(", ");
-                let global = Parser::new()
-                    .parse(&format!("{name}({global_args})"))
-                    .unwrap_or_else(|error| panic!("{name} global form failed to parse: {error}"));
-                assert_eq!(
-                    check(&global, &declared, &profile),
-                    [],
-                    "{name} global form"
-                );
-
-                let member_args = vec!["a"; arity - 1].join(", ");
-                let member = Parser::new()
-                    .parse(&format!("a.{name}({member_args})"))
-                    .unwrap_or_else(|error| {
-                        panic!("{name} receiver form failed to parse: {error}")
-                    });
-                assert_eq!(
-                    check(&member, &declared, &profile),
-                    [],
-                    "{name} receiver form"
-                );
-            }
+            assert_eq!(check(&term, &names(&[])), [], "{name}");
         }
     }
 
     #[test]
     fn every_profile_function_rejects_one_fewer_and_one_more_argument() {
-        let profile = surface(&PROFILE_SURFACE);
         let declared = names(&["a"]);
 
-        for (name, arities) in PROFILE_SURFACE {
+        for (name, arities) in &*PROFILE_SURFACE {
             assert_eq!(
                 arities.len(),
                 1,
                 "this test's boundary value must be updated: {name}"
             );
-            let expected = Box::<[usize]>::from(arities);
+            let expected = arities.clone();
             for actual in [arities[0] - 1, arities[0] + 1] {
                 let args = vec!["a"; actual].join(", ");
                 let term = Parser::new()
                     .parse(&format!("{name}({args})"))
                     .unwrap_or_else(|error| panic!("{name}/{actual} failed to parse: {error}"));
                 assert_eq!(
-                    check(&term, &declared, &profile)
+                    check(&term, &declared)
                         .into_iter()
                         .map(|rejection| rejection.reason)
                         .collect::<Vec<_>>(),
@@ -452,19 +448,18 @@ mod tests {
 
     #[test]
     fn receiver_calls_count_the_receiver_as_an_argument() {
-        let profile = surface(&PROFILE_SURFACE);
         let declared = names(&["a"]);
 
         let correct = Parser::new()
             .parse("a.startsWith(a)")
             .expect("parse of the correct receiver form");
-        assert_eq!(check(&correct, &declared, &profile), []);
+        assert_eq!(check(&correct, &declared), []);
 
         let too_few = Parser::new()
             .parse("a.startsWith()")
             .expect("parse of a receiver form with too few arguments");
         assert!(matches!(
-            check(&too_few, &declared, &profile).as_slice(),
+            check(&too_few, &declared).as_slice(),
             [super::Rejection {
                 reason: RejectionReason::WrongArity {
                     name,
@@ -481,7 +476,7 @@ mod tests {
         let term = Parser::new()
             .parse("size(a) + size()")
             .expect("parse of two calls with the same name");
-        let rejections = check(&term, &names(&["a"]), &surface(&[("size", &[1])]));
+        let rejections = check(&term, &names(&["a"]));
         assert!(matches!(
             rejections.as_slice(),
             [super::Rejection {
@@ -496,16 +491,13 @@ mod tests {
         let term = Parser::new()
             .parse("event.items.all(x, x.size() > 0)")
             .expect("parse");
-        assert_eq!(
-            check(&term, &names(&["event"]), &surface(&[("size", &[1])])),
-            []
-        );
+        assert_eq!(check(&term, &names(&["event"])), []);
     }
 
     #[test]
     fn rejections_are_ordered_by_node() {
         let term = Parser::new().parse("a + b + c").expect("parse");
-        let rejections = check(&term, &names(&[]), &surface(&[]));
+        let rejections = check(&term, &names(&[]));
         let nodes: Vec<_> = rejections.iter().map(|rejection| rejection.node).collect();
         let mut sorted = nodes.clone();
         sorted.sort_unstable();

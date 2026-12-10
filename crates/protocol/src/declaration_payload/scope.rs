@@ -1,7 +1,6 @@
 
 use circular_core::{Ceilings, CodecError, Value, decode, encode};
 
-use super::edge::{PortId, decode_endpoint};
 use crate::scope_identity::{
     AddressContext, AddressRef, PlanActorKey, ScopeAddress, decode_actor_address,
     decode_scope_address, plan_actor_key_value, scope_identity_value,
@@ -9,7 +8,7 @@ use crate::scope_identity::{
 #[cfg(test)]
 use crate::scope_identity::{InstanceKey, ScalarKey, ScopeSegment};
 use crate::wire_value::{
-    PayloadRejection, decode_arm, exhausted, object_fields, object_from_value, take, text_of,
+    PayloadRejection, decode_arm, exhausted, object_fields, object_from_value, take,
 };
 
 circular_core::closed_table! {
@@ -20,21 +19,8 @@ circular_core::closed_table! {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub struct ScopeBinding {
-    pub inner: (PlanActorKey, PortId),
-    pub outer: PortId,
-}
-
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct ScopeBoundary {
-    pub inlets: Vec<ScopeBinding>,
-    pub outlets: Vec<ScopeBinding>,
-}
-
-#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ScopeDeclaration {
     pub role: ScopeRole,
-    pub boundary: ScopeBoundary,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -62,51 +48,11 @@ fn decode_scope_role(value: Value) -> Result<ScopeRole, PayloadRejection> {
     ScopeRole::from_tag(tag).ok_or(PayloadRejection::UnknownArm { tag })
 }
 
-fn decode_scope_binding(value: Value) -> Result<ScopeBinding, PayloadRejection> {
-    let mut fields = object_fields(value, "binding")?;
-    let inner = decode_endpoint(take(&mut fields, "inner")?)?;
-    let outer = text_of(take(&mut fields, "outer")?, "outer")?;
-    exhausted(fields)?;
-    Ok(ScopeBinding { inner, outer })
-}
-
-fn decode_boundary_side(
-    value: Value,
-    key: &'static str,
-) -> Result<Vec<ScopeBinding>, PayloadRejection> {
-    let Value::Array(items) = value else {
-        return Err(PayloadRejection::WrongCarrier { key });
-    };
-    let mut previous: Option<String> = None;
-    let mut bindings = Vec::with_capacity(items.len());
-    for item in items {
-        let binding = decode_scope_binding(item)?;
-        if previous
-            .as_ref()
-            .is_some_and(|before| before.as_bytes() >= binding.outer.as_bytes())
-        {
-            return Err(PayloadRejection::NotCanonical { key });
-        }
-        previous = Some(binding.outer.clone());
-        bindings.push(binding);
-    }
-    Ok(bindings)
-}
-
-fn decode_scope_boundary(value: Value) -> Result<ScopeBoundary, PayloadRejection> {
-    let mut fields = object_fields(value, "boundary")?;
-    let inlets = decode_boundary_side(take(&mut fields, "inlets")?, "inlets")?;
-    let outlets = decode_boundary_side(take(&mut fields, "outlets")?, "outlets")?;
-    exhausted(fields)?;
-    Ok(ScopeBoundary { inlets, outlets })
-}
-
 fn decode_scope_declaration(value: Value) -> Result<ScopeDeclaration, PayloadRejection> {
     let mut fields = object_fields(value, "declaration")?;
-    let boundary = decode_scope_boundary(take(&mut fields, "boundary")?)?;
     let role = decode_scope_role(take(&mut fields, "role")?)?;
     exhausted(fields)?;
-    Ok(ScopeDeclaration { role, boundary })
+    Ok(ScopeDeclaration { role })
 }
 
 pub fn decode_upsert_scope(
@@ -151,21 +97,12 @@ pub fn retire_scope_from_value(
     Ok(RetireScope { scope })
 }
 
-fn address_value<I>(address: &AddressRef<I>, encode_identity: impl FnOnce(&I) -> Value) -> Value {
-    let (tag, addressed_identity) = match address {
-        AddressRef::Absolute(identity) => (1, identity),
-        AddressRef::EpochLocal(identity) => (2, identity),
-        AddressRef::Relative(identity) => (3, identity),
-    };
-    Value::array([Value::Int(tag), encode_identity(addressed_identity)])
-}
-
 fn actor_address_value(actor: &AddressRef<PlanActorKey>) -> Value {
-    address_value(actor, plan_actor_key_value)
+    actor.to_value_with(plan_actor_key_value)
 }
 
 fn scope_address_value(scope: &ScopeAddress) -> Value {
-    address_value(scope, |segments| scope_identity_value(segments))
+    scope.to_value_with(|segments| scope_identity_value(segments))
 }
 
 impl MoveToScope {
@@ -237,74 +174,10 @@ mod scope_tests {
 
     const CEILINGS: Ceilings = Ceilings::for_boundary(circular_core::Boundary::Wire);
 
-    fn actor_key(scope: &[&str], local: &str) -> Value {
+    fn declaration(role: i64) -> Value {
         Value::Object(
-            ObjectValue::try_from_entries([
-                ("local".to_owned(), Value::String(local.to_owned())),
-                (
-                    "scope".to_owned(),
-                    Value::Array(
-                        scope
-                            .iter()
-                            .map(|name| {
-                                Value::Array(vec![Value::Int(1), Value::String((*name).to_owned())])
-                            })
-                            .collect(),
-                    ),
-                ),
-            ])
-            .expect("two keys"),
-        )
-    }
-
-    fn binding(scope: &[&str], local: &str, port: &str, outer: &str) -> Value {
-        Value::Object(
-            ObjectValue::try_from_entries([
-                (
-                    "inner".to_owned(),
-                    Value::Array(vec![
-                        actor_key(scope, local),
-                        Value::String(port.to_owned()),
-                    ]),
-                ),
-                ("outer".to_owned(), Value::String(outer.to_owned())),
-            ])
-            .expect("two keys"),
-        )
-    }
-
-    fn sorted(mut items: Vec<Value>) -> Value {
-        items.sort_by_key(outer_of);
-        Value::Array(items)
-    }
-
-    fn outer_of(item: &Value) -> String {
-        let Value::Object(object) = item else {
-            panic!("it is an object");
-        };
-        let Some(Value::String(outer)) = object.clone().into_map().remove("outer") else {
-            panic!("the outer name is a string");
-        };
-        outer
-    }
-
-    fn boundary(inlets: Vec<Value>, outlets: Vec<Value>) -> Value {
-        Value::Object(
-            ObjectValue::try_from_entries([
-                ("inlets".to_owned(), sorted(inlets)),
-                ("outlets".to_owned(), sorted(outlets)),
-            ])
-            .expect("two keys"),
-        )
-    }
-
-    fn declaration(role: i64, boundary_value: Value) -> Value {
-        Value::Object(
-            ObjectValue::try_from_entries([
-                ("boundary".to_owned(), boundary_value),
-                ("role".to_owned(), Value::Int(role)),
-            ])
-            .expect("two keys"),
+            ObjectValue::try_from_entries([("role".to_owned(), Value::Int(role))])
+                .expect("one key"),
         )
     }
 
@@ -349,7 +222,7 @@ mod scope_tests {
                 ]),
             ]),
         ]);
-        let bytes = upsert_body(scope, declaration(1, boundary(Vec::new(), Vec::new())));
+        let bytes = upsert_body(scope, declaration(1));
         let decoded =
             decode_upsert_scope(&bytes, AddressContext::Mutation, CEILINGS).expect("decodes");
 
@@ -366,33 +239,10 @@ mod scope_tests {
     }
 
     #[test]
-    fn a_repeated_binding_is_rejected() {
-        let one = binding(&["cell"], "a", "in", "alpha");
-        let doubled = Value::Object(
-            ObjectValue::try_from_entries([
-                ("inlets".to_owned(), Value::Array(vec![one.clone(), one])),
-                ("outlets".to_owned(), Value::Array(Vec::new())),
-            ])
-            .expect("two keys"),
-        );
-        assert_eq!(
-            decode_upsert_scope(
-                &upsert_body(address(1, &["cell"]), declaration(1, doubled)),
-                AddressContext::Mutation,
-                CEILINGS
-            ),
-            Err(PayloadRejection::NotCanonical { key: "inlets" })
-        );
-    }
-
-    #[test]
     fn an_unassigned_role_tag_is_rejected() {
         assert_eq!(
             decode_upsert_scope(
-                &upsert_body(
-                    address(1, &["cell"]),
-                    declaration(3, boundary(Vec::new(), Vec::new()))
-                ),
+                &upsert_body(address(1, &["cell"]), declaration(3)),
                 AddressContext::Mutation,
                 CEILINGS
             ),
@@ -400,76 +250,8 @@ mod scope_tests {
         );
     }
 
-    fn declaration_with_role(role: Value, boundary_value: Value) -> Value {
-        Value::Object(
-            ObjectValue::try_from_entries([
-                ("boundary".to_owned(), boundary_value),
-                ("role".to_owned(), role),
-            ])
-            .expect("two keys"),
-        )
-    }
-
-    #[test]
-    fn a_missing_boundary_list_is_not_an_empty_one() {
-        let half = Value::Object(
-            ObjectValue::try_from_entries([("inlets".to_owned(), Value::Array(Vec::new()))])
-                .expect("one key"),
-        );
-        assert_eq!(
-            decode_upsert_scope(
-                &upsert_body(address(1, &["cell"]), declaration(1, half)),
-                AddressContext::Mutation,
-                CEILINGS
-            ),
-            Err(PayloadRejection::MissingKey("outlets"))
-        );
-    }
-
-    #[test]
-    fn the_inner_side_is_the_published_endpoint_carrier() {
-        let flat = Value::Object(
-            ObjectValue::try_from_entries([
-                ("inner".to_owned(), Value::String("ingest.in".to_owned())),
-                ("outer".to_owned(), Value::String("event".to_owned())),
-            ])
-            .expect("two keys"),
-        );
-        let boundary_value = Value::Object(
-            ObjectValue::try_from_entries([
-                ("inlets".to_owned(), Value::Array(vec![flat])),
-                ("outlets".to_owned(), Value::Array(Vec::new())),
-            ])
-            .expect("two keys"),
-        );
-        assert_eq!(
-            decode_upsert_scope(
-                &upsert_body(address(1, &["cell"]), declaration(1, boundary_value)),
-                AddressContext::Mutation,
-                CEILINGS
-            ),
-            Err(PayloadRejection::WrongCarrier { key: "endpoint" })
-        );
-    }
-
-    #[test]
-    fn the_inner_actor_keeps_its_segments() {
-        let bytes = upsert_body(
-            address(1, &["fleet", "cell"]),
-            declaration(
-                2,
-                boundary(
-                    vec![binding(&["fleet", "cell"], "ingest", "in", "event")],
-                    Vec::new(),
-                ),
-            ),
-        );
-        let decoded =
-            decode_upsert_scope(&bytes, AddressContext::Mutation, CEILINGS).expect("decodes");
-        assert_eq!(
-            decoded.declaration.boundary.inlets[0].inner.0.scope.len(),
-            2
-        );
+    fn declaration_with_role(role: Value) -> Value {
+        Value::Object(ObjectValue::try_from_entries([("role".to_owned(), role)]).expect("one key"))
     }
 
     #[test]
@@ -488,10 +270,7 @@ mod scope_tests {
             ])
         );
 
-        let with_declaration = upsert_body(
-            address(1, &["fleet", "cell"]),
-            declaration(1, boundary(Vec::new(), Vec::new())),
-        );
+        let with_declaration = upsert_body(address(1, &["fleet", "cell"]), declaration(1));
         assert_eq!(
             decode_retire_scope(&with_declaration, AddressContext::Mutation, CEILINGS),
             Err(PayloadRejection::UnknownKey("declaration".to_owned()))
@@ -499,24 +278,35 @@ mod scope_tests {
     }
 
     #[test]
-    fn the_context_partitions_the_arms() {
-        let bytes = upsert_body(
-            address(2, &["draft"]),
-            declaration(1, boundary(Vec::new(), Vec::new())),
-        );
-        assert!(decode_upsert_scope(&bytes, AddressContext::Mutation, CEILINGS).is_ok());
+    fn the_context_admits_its_arm_and_arm_two_is_vacant() {
+        let relative = upsert_body(address(3, &["draft"]), declaration(1));
         assert_eq!(
-            decode_upsert_scope(&bytes, AddressContext::AcceptedHistory, CEILINGS),
+            decode_upsert_scope(&relative, AddressContext::Mutation, CEILINGS),
             Err(PayloadRejection::ArmNotAdmitted)
         );
-        assert_eq!(
-            decode_retire_scope(
-                &retire_body(address(2, &["draft"])),
-                AddressContext::AcceptedHistory,
-                CEILINGS
-            ),
-            Err(PayloadRejection::ArmNotAdmitted)
+        assert!(
+            decode_upsert_scope(&relative, AddressContext::AuthoringSnapshot, CEILINGS).is_ok()
         );
+        for context in [
+            AddressContext::Mutation,
+            AddressContext::AcceptedHistory,
+            AddressContext::AuthoringSnapshot,
+        ] {
+            assert_eq!(
+                decode_upsert_scope(
+                    &upsert_body(address(2, &["draft"]), declaration(1)),
+                    context,
+                    CEILINGS
+                ),
+                Err(PayloadRejection::UnknownArm { tag: 2 }),
+                "{context:?}"
+            );
+            assert_eq!(
+                decode_retire_scope(&retire_body(address(2, &["draft"])), context, CEILINGS),
+                Err(PayloadRejection::UnknownArm { tag: 2 }),
+                "{context:?}"
+            );
+        }
     }
     fn scope(tag: i64, names: &[&str]) -> ScopeAddress {
         let segments = names
@@ -525,7 +315,6 @@ mod scope_tests {
             .collect();
         match tag {
             1 => AddressRef::Absolute(segments),
-            2 => AddressRef::EpochLocal(segments),
             3 => AddressRef::Relative(segments),
             _ => panic!("test address tag is assigned"),
         }
@@ -543,26 +332,27 @@ mod scope_tests {
         };
         match tag {
             1 => AddressRef::Absolute(key),
-            2 => AddressRef::EpochLocal(key),
             3 => AddressRef::Relative(key),
             _ => panic!("test address tag is assigned"),
         }
     }
 
     #[test]
-    fn move_to_scope_round_trips_the_published_address_carriers() {
-        let command = MoveToScope {
-            actors: vec![
-                actor(1, &["fleet"], "ingest"),
-                actor(2, &["draft"], "meter"),
-            ],
-            target: scope(2, &["folded"]),
-        };
-        let bytes = command.encode(CEILINGS).expect("encodes");
-        assert_eq!(
-            decode_move_to_scope(&bytes, AddressContext::Mutation, CEILINGS),
-            Ok(command)
-        );
+    fn generated_move_to_scope_commands_round_trip_canonically() {
+        for seed in 0..64 {
+            let command = MoveToScope {
+                actors: (0..seed % 6)
+                    .map(|i| actor(1, &[&format!("fleet{seed}")], &format!("actor{i}")))
+                    .collect(),
+                target: scope(1, &[&format!("folded{seed}")]),
+            };
+            let context = format!("seed={seed} input={command:?}");
+            let bytes = command.encode(CEILINGS).expect(&context);
+            let decoded =
+                decode_move_to_scope(&bytes, AddressContext::Mutation, CEILINGS).expect(&context);
+            assert_eq!(decoded, command, "{context}");
+            assert_eq!(decoded.encode(CEILINGS), Ok(bytes), "{context}");
+        }
     }
 
     #[test]
@@ -585,7 +375,7 @@ mod scope_tests {
     fn target_and_every_actor_must_be_admitted_by_the_context() {
         let disallowed_target = MoveToScope {
             actors: vec![actor(1, &["root"], "one")],
-            target: scope(2, &["draft"]),
+            target: scope(3, &["draft"]),
         };
         assert_eq!(
             decode_move_to_scope(
@@ -597,7 +387,7 @@ mod scope_tests {
         );
 
         let disallowed_second_actor = MoveToScope {
-            actors: vec![actor(1, &["root"], "one"), actor(2, &["draft"], "two")],
+            actors: vec![actor(1, &["root"], "one"), actor(3, &["draft"], "two")],
             target: scope(1, &["target"]),
         };
         assert_eq!(

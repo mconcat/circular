@@ -1,11 +1,34 @@
-//! One owned stdio app-server child. Requests wait for acceptance, never for a turn.
+//! App-server handshake and endpoint request policy.
+use super::super::jsonrpc::{
+    Client, Connection, Dialect, Incoming, IncomingReceiver, Reply, RpcFailure,
+};
 use circular_runtime::PeerFailure;
 use serde_json::{Value, json};
-use std::collections::VecDeque;
-use std::io::{BufRead, BufReader, Write};
-use std::process::{Child, Command, Stdio};
-use std::sync::{Arc, Mutex, mpsc};
-use std::task::Waker;
+use std::{future::Future, sync::Arc, task::Waker};
+#[cfg(test)]
+use std::{
+    io::{BufRead, Write},
+    process::Child,
+};
+use tokio::sync::mpsc as asynchronous;
+
+pub(super) const DIALECT: Dialect = Dialect {
+    jsonrpc_2_0: false,
+    thread_prefix: "codex",
+};
+
+pub(super) fn initialize(client: &Client) -> Reply {
+    client.request(
+        "initialize",
+        json!({
+            "clientInfo":{"name":"circular","version":env!("CARGO_PKG_VERSION")},
+            "capabilities":{"experimentalApi":true}
+        }),
+    )
+}
+fn peer<T>(result: Result<T, RpcFailure>) -> Result<T, PeerFailure> {
+    result.map_err(|_| PeerFailure::AdapterUnavailable)
+}
 
 pub(super) trait Transport: Send {
     fn open(&mut self) -> Result<(), PeerFailure>;
@@ -14,204 +37,173 @@ pub(super) trait Transport: Send {
     fn notifications(&mut self) -> Result<Vec<Value>, PeerFailure>;
     fn close(&mut self);
 }
-
-#[derive(Default)]
 pub(super) struct Proxy {
-    connection: Option<Connection>,
+    binding: crate::harness_session::SessionBinding,
+    actor: circular_plan::ActorId,
+    args: Vec<String>,
+    output: crate::diagnostics::StderrCollector,
+    connection: Option<EndpointConnection>,
     waker: Option<Waker>,
 }
-
 impl Proxy {
-    fn connect(&mut self) -> Result<&mut Connection, PeerFailure> {
-        if self.connection.is_none() {
-            let mut child = Command::new("codex")
-                .args(["app-server"])
-                .stdin(Stdio::piped())
-                .stdout(Stdio::piped())
-                .spawn()
-                .map_err(|_| PeerFailure::AdapterUnavailable)?;
-            let writer = child.stdin.take().expect("piped stdin");
-            let reader = BufReader::new(child.stdout.take().expect("piped stdout"));
-            let mut connection = Connection::new(reader, writer, Some(child), self.waker.clone())?;
-            connection.request(
-                "initialize",
-                json!({
-                    "clientInfo": {"name": "circular", "version": env!("CARGO_PKG_VERSION")},
-                    "capabilities": {"experimentalApi": true}
-                }),
-            )?;
-            connection.write(&json!({"method": "initialized"}))?;
-            self.connection = Some(connection);
+    pub(super) fn new(
+        binding: crate::harness_session::SessionBinding,
+        actor: circular_plan::ActorId,
+        args: Vec<String>,
+        output: crate::diagnostics::StderrCollector,
+    ) -> Self {
+        Self {
+            binding,
+            actor,
+            args,
+            output,
+            connection: None,
+            waker: None,
         }
-        Ok(self.connection.as_mut().expect("connected above"))
+    }
+    fn connect(&mut self) -> Result<&mut EndpointConnection, PeerFailure> {
+        if self.connection.is_none() {
+            let (mut command, _, window) = crate::harness_session::prepare_command(
+                &self.binding,
+                &self.actor,
+                None,
+                |_, _| Ok(Vec::new()),
+                |_| Ok(None),
+            )
+            .map_err(|_| PeerFailure::AdapterUnavailable)?;
+            command.args(&self.args);
+            let (connection, incoming) = peer(Connection::spawn(DIALECT, command, &self.output))?;
+            let mut endpoint =
+                EndpointConnection::attach(connection, incoming, self.waker.clone(), Some(window));
+            let reply = initialize(&endpoint.connection.client);
+            endpoint.wait(reply)?;
+            peer(
+                blocking(
+                    endpoint
+                        .connection
+                        .client
+                        .write(json!({"method":"initialized"})),
+                )
+                .unwrap_or(Err(RpcFailure::Terminal)),
+            )?;
+            self.connection = Some(endpoint);
+        }
+        Ok(self.connection.as_mut().unwrap())
     }
 }
-
 impl Transport for Proxy {
     fn open(&mut self) -> Result<(), PeerFailure> {
         self.connect().map(|_| ())
     }
-
     fn set_waker(&mut self, waker: Waker) {
-        if let Some(connection) = &mut self.connection {
-            *connection.waker.lock().expect("waker lock") = Some(waker.clone());
+        if let Some(c) = &self.connection {
+            c.connection.set_waker(Some(waker.clone()));
         }
         self.waker = Some(waker);
     }
-
     fn request(&mut self, method: &str, params: Value) -> Result<Value, PeerFailure> {
         self.connect()?.request(method, params)
     }
-
     fn notifications(&mut self) -> Result<Vec<Value>, PeerFailure> {
-        match &mut self.connection {
-            Some(connection) => connection.notifications(),
-            None => Ok(Vec::new()),
-        }
+        self.connection
+            .as_mut()
+            .map_or(Ok(Vec::new()), EndpointConnection::notifications)
     }
-
     fn close(&mut self) {
         self.connection = None;
     }
 }
 
-/// The reader only demultiplexes this connection. It neither drives actors nor
-/// acknowledges provider items. EOF wakes the owner just like a notification.
-struct Connection {
-    writer: Box<dyn Write + Send>,
-    incoming: mpsc::Receiver<Result<Value, PeerFailure>>,
-    pending: VecDeque<Value>,
-    waker: Arc<Mutex<Option<Waker>>>,
-    child: Option<Child>,
-    reader: Option<std::thread::JoinHandle<()>>,
-    next_id: u64,
+struct EndpointConnection {
+    connection: Connection,
+    incoming: IncomingReceiver,
+    pending: Vec<Value>,
+    _window: Option<crate::harness_boundary::EgressWindow>,
 }
-
-impl Connection {
-    fn new(
-        mut reader: impl BufRead + Send + 'static,
-        writer: impl Write + Send + 'static,
-        mut child: Option<Child>,
-        waker: Option<Waker>,
-    ) -> Result<Self, PeerFailure> {
-        let (send, incoming) = mpsc::channel();
-        let waker = Arc::new(Mutex::new(waker));
-        let wake = waker.clone();
-        let worker = std::thread::Builder::new()
-            .name("codex-peer-read".into())
-            .spawn(move || {
-                loop {
-                    let mut line = String::new();
-                    let frame = match reader.read_line(&mut line) {
-                        Ok(0) | Err(_) => Err(PeerFailure::AdapterUnavailable),
-                        Ok(_) => {
-                            serde_json::from_str(&line).map_err(|_| PeerFailure::AdapterUnavailable)
-                        }
-                    };
-                    let ended = frame.is_err();
-                    if send.send(frame).is_err() {
-                        break;
-                    }
-                    let waker = wake.lock().expect("waker lock").clone();
-                    if let Some(waker) = waker {
-                        waker.wake();
-                    }
-                    if ended {
-                        break;
-                    }
-                }
-            });
-        let reader = match worker {
-            Ok(worker) => worker,
-            Err(_) => {
-                if let Some(child) = &mut child {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                }
-                return Err(PeerFailure::AdapterUnavailable);
-            }
-        };
-        Ok(Self {
-            writer: Box::new(writer),
-            incoming,
-            pending: VecDeque::new(),
-            waker,
-            child,
-            reader: Some(reader),
-            next_id: 1,
-        })
-    }
-
-    fn write(&mut self, frame: &Value) -> Result<(), PeerFailure> {
-        serde_json::to_writer(&mut self.writer, frame)
-            .map_err(|_| PeerFailure::AdapterUnavailable)?;
-        self.writer
-            .write_all(b"\n")
-            .and_then(|()| self.writer.flush())
-            .map_err(|_| PeerFailure::AdapterUnavailable)
-    }
-
-    fn request(&mut self, method: &str, params: Value) -> Result<Value, PeerFailure> {
-        let id = self.next_id;
-        self.next_id += 1;
-        self.write(&json!({"id": id, "method": method, "params": params}))?;
-        loop {
-            let frame = self
-                .incoming
-                .recv()
-                .map_err(|_| PeerFailure::AdapterUnavailable)??;
-            if frame.get("method").is_some() {
-                if frame.get("id").is_some() {
-                    self.write(&json!({"id": frame["id"], "error": {
-                        "code": -32601, "message": "Method not found"
-                    }}))?;
-                } else {
-                    self.pending.push_back(frame);
-                }
-                continue;
-            }
-            if frame["id"].as_u64() != Some(id) {
-                return Err(PeerFailure::AdapterUnavailable);
-            }
-            if frame.get("error").is_some() {
-                return Err(PeerFailure::AdapterUnavailable);
-            }
-            return frame
-                .get("result")
-                .cloned()
-                .ok_or(PeerFailure::AdapterUnavailable);
+fn blocking<F: Future>(future: F) -> F::Output {
+    struct WakeThread(std::thread::Thread);
+    impl std::task::Wake for WakeThread {
+        fn wake(self: Arc<Self>) {
+            self.0.unpark();
         }
     }
-
+    let waker = Waker::from(Arc::new(WakeThread(std::thread::current())));
+    let mut cx = std::task::Context::from_waker(&waker);
+    let mut future = std::pin::pin!(future);
+    loop {
+        if let std::task::Poll::Ready(result) = future.as_mut().poll(&mut cx) {
+            return result;
+        }
+        std::thread::park();
+    }
+}
+impl EndpointConnection {
+    #[cfg(test)]
+    fn new(
+        reader: impl BufRead + Send + 'static,
+        writer: impl Write + Send + 'static,
+        child: Option<Child>,
+        waker: Option<Waker>,
+    ) -> Result<Self, PeerFailure> {
+        let (connection, incoming) = peer(Connection::new(DIALECT, reader, writer, child))?;
+        Ok(Self::attach(connection, incoming, waker, None))
+    }
+    fn attach(
+        connection: Connection,
+        incoming: IncomingReceiver,
+        waker: Option<Waker>,
+        window: Option<crate::harness_boundary::EgressWindow>,
+    ) -> Self {
+        connection.set_waker(waker);
+        Self {
+            connection,
+            incoming,
+            pending: Vec::new(),
+            _window: window,
+        }
+    }
+    fn accept(&mut self, frame: Value) -> Result<(), PeerFailure> {
+        if let Some(id) = frame.get("id") {
+            peer(
+                blocking(
+                    self.connection.client.write(
+                        json!({"id":id,"error":{"code":-32601,"message":"Method not found"}}),
+                    ),
+                )
+                .unwrap_or(Err(RpcFailure::Terminal)),
+            )?;
+        } else {
+            self.pending.push(frame);
+        }
+        Ok(())
+    }
+    fn wait(&mut self, reply: Reply) -> Result<Value, PeerFailure> {
+        loop {
+            match peer(blocking(self.incoming.recv()).unwrap_or(Err(RpcFailure::Terminal)))? {
+                Incoming::Frame(frame) => self.accept(frame)?,
+                Incoming::Response => {
+                    return peer(blocking(reply).unwrap_or(Err(RpcFailure::Terminal)));
+                }
+            }
+        }
+    }
+    fn request(&mut self, method: &str, params: Value) -> Result<Value, PeerFailure> {
+        self.wait(self.connection.client.request(method, params))
+    }
     fn notifications(&mut self) -> Result<Vec<Value>, PeerFailure> {
         loop {
             match self.incoming.try_recv() {
-                Ok(Ok(frame)) if frame.get("method").is_some() => {
-                    if frame.get("id").is_some() {
-                        self.write(&json!({"id": frame["id"], "error": {
-                            "code": -32601, "message": "Method not found"
-                        }}))?;
-                    } else {
-                        self.pending.push_back(frame);
-                    }
-                }
-                Ok(Ok(_)) | Ok(Err(_)) | Err(mpsc::TryRecvError::Disconnected) => {
+                Ok(Ok(Incoming::Frame(frame))) => self.accept(frame)?,
+                Ok(Ok(Incoming::Response)) | Ok(Err(_)) => {
                     return Err(PeerFailure::AdapterUnavailable);
                 }
-                Err(mpsc::TryRecvError::Empty) => return Ok(self.pending.drain(..).collect()),
+                Err(asynchronous::error::TryRecvError::Empty) => {
+                    return Ok(std::mem::take(&mut self.pending));
+                }
+                Err(asynchronous::error::TryRecvError::Disconnected) => {
+                    return Err(PeerFailure::AdapterUnavailable);
+                }
             }
-        }
-    }
-}
-
-impl Drop for Connection {
-    fn drop(&mut self) {
-        if let Some(child) = &mut self.child {
-            let _ = child.kill();
-            let _ = child.wait();
-        }
-        if let Some(reader) = self.reader.take() {
-            let _ = reader.join();
         }
     }
 }
@@ -219,7 +211,10 @@ impl Drop for Connection {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::io::{self, Read};
+    use std::{
+        io::{self, BufReader, Read},
+        sync::mpsc,
+    };
 
     struct Input {
         chunks: mpsc::Receiver<Vec<u8>>,
@@ -271,6 +266,79 @@ mod tests {
         writer.write_all(b"\n").unwrap();
     }
 
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn app_server_uses_the_bound_program() {
+        use std::os::unix::fs::PermissionsExt;
+        let directory = circular_testkit::temp::StateDir::new("bound-app-server");
+        let state = directory.path().join("state");
+        std::fs::create_dir(&state).unwrap();
+        let program = directory.path().join("selected-harness");
+        std::fs::write(
+            &program,
+            r#"#!/bin/sh
+[ "$1" = app-server ] || exit 42
+[ -d "$CODEX_HOME" ] || exit 43
+printf '%s' "$CODEX_HOME" > "$CODEX_HOME/observed-home"
+read -r request
+printf '%s\n' '{"id":1,"result":{}}'
+while read -r request; do :; done
+"#,
+        )
+        .unwrap();
+        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let declaration = crate::harness_adapter::declaration("codex").unwrap();
+        let settings = declaration
+            .clause::<String>(|_| Ok(Some("circular".into())))
+            .unwrap()
+            .resolve(directory.path(), &state)
+            .unwrap();
+        let binding = crate::harness_session::SessionBinding::new(
+            declaration.session.as_ref().unwrap(),
+            program,
+            state.clone(),
+            state.clone(),
+            directory.path().to_path_buf(),
+            settings,
+            std::time::Duration::from_secs(10),
+        )
+        .unwrap();
+        let args = super::super::session::declared_args(
+            &binding
+                .declaration
+                .transport(circular_actors::agent_actor::AgentTransport::Pipe)
+                .unwrap()
+                .settings,
+        )
+        .unwrap();
+        let actor = circular_plan::NamedActorId::new(
+            circular_plan::ScopeId::root(),
+            circular_plan::Name::from_normalized("endpoint"),
+        );
+        let mut proxy = Proxy::new(
+            binding,
+            actor.as_actor_id(),
+            args,
+            crate::diagnostics::StderrCollector::new(Default::default(), "test app-server"),
+        );
+        proxy
+            .open()
+            .expect("the configured program answers initialize");
+        proxy.close();
+        assert_eq!(
+            std::fs::read_to_string(state.join("harnesses/codex/observed-home")).unwrap(),
+            state.join("harnesses/codex").to_str().unwrap(),
+        );
+        assert_eq!(
+            std::fs::metadata(state.join("harnesses/codex"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o700
+        );
+    }
+
     struct WakeSignal(mpsc::Sender<()>);
     impl std::task::Wake for WakeSignal {
         fn wake(self: Arc<Self>) {
@@ -283,7 +351,7 @@ mod tests {
         let (client_out, _server_in) = pipe();
         let (mut server_out, client_in) = pipe();
         let (wake, woken) = mpsc::channel();
-        let mut connection = Connection::new(
+        let mut connection = EndpointConnection::new(
             client_in,
             client_out,
             None,

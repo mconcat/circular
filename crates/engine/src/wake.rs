@@ -46,6 +46,34 @@ impl Wake {
     }
 }
 
+pub struct WakeReply<T> {
+    answer: Option<tokio::sync::oneshot::Sender<T>>,
+    wake: std::sync::Arc<Wake>,
+}
+
+impl<T> WakeReply<T> {
+    #[must_use]
+    pub fn new(answer: tokio::sync::oneshot::Sender<T>, wake: std::sync::Arc<Wake>) -> Self {
+        Self {
+            answer: Some(answer),
+            wake,
+        }
+    }
+
+    pub fn answer(mut self, value: T) {
+        if let Some(answer) = self.answer.take() {
+            let _ = answer.send(value);
+        }
+    }
+}
+
+impl<T> Drop for WakeReply<T> {
+    fn drop(&mut self) {
+        drop(self.answer.take());
+        self.wake.notify();
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct Woke(u64);
 

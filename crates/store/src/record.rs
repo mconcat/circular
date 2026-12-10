@@ -84,9 +84,12 @@ pub trait StoreSchema: ManifestSchema + 'static {
     /// both opaque values but interprets neither.
     type ObservationIdentityKey: Clone + Debug + Eq + std::hash::Hash;
     type ExternalOrigin: Clone + Debug + Eq + std::hash::Hash;
+    type CapabilitySender: Clone + Debug + Eq + std::hash::Hash;
+    type CapabilityQuestion: Clone + Debug + Eq + std::hash::Hash;
+    type CapabilityRight: Clone + Debug + Eq;
+    fn capability_is_answer(right: &Self::CapabilityRight) -> bool;
     type EffectTerm: Clone + Debug + Eq;
     type EffectOutcome: Clone + Debug + Eq;
-    type GraphRevision: Clone + Debug + Eq;
     type DisplayPayload: Clone + Debug + Eq;
     type ObservationPayload: Clone + Debug + Eq;
 }
@@ -103,46 +106,6 @@ pub enum Class {
 pub enum RecordOrigin<S: StoreSchema> {
     Actor(S::Incarnation),
     Stream,
-}
-
-#[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
-pub struct OperationCoordinate {
-    namespace: String,
-    commit: u64,
-    operation: u32,
-    at: u64,
-}
-
-impl OperationCoordinate {
-    #[must_use]
-    pub const fn new(namespace: String, commit: u64, operation: u32, at: u64) -> Self {
-        Self {
-            namespace,
-            commit,
-            operation,
-            at,
-        }
-    }
-
-    #[must_use]
-    pub fn namespace(&self) -> &str {
-        &self.namespace
-    }
-
-    #[must_use]
-    pub const fn commit(&self) -> u64 {
-        self.commit
-    }
-
-    #[must_use]
-    pub const fn operation(&self) -> u32 {
-        self.operation
-    }
-
-    #[must_use]
-    pub const fn at(&self) -> u64 {
-        self.at
-    }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -172,30 +135,6 @@ impl<P: circular_core::ProducerIdentity> ArrivalBody<P> {
     }
 }
 
-#[derive(Clone, Debug, Eq, Hash, PartialEq)]
-pub enum RecordPosition<S: StoreSchema> {
-    Stamped(Stamp<S::Producer>),
-    OperationCoordinate(OperationCoordinate),
-}
-
-impl<S: StoreSchema> RecordPosition<S> {
-    #[must_use]
-    pub const fn stamp(&self) -> Option<&Stamp<S::Producer>> {
-        match self {
-            Self::Stamped(stamp) => Some(stamp),
-            Self::OperationCoordinate(_) => None,
-        }
-    }
-
-    #[must_use]
-    pub const fn coordinate(&self) -> Option<&OperationCoordinate> {
-        match self {
-            Self::Stamped(_) => None,
-            Self::OperationCoordinate(coordinate) => Some(coordinate),
-        }
-    }
-}
-
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum ArrivalOrigin<S: StoreSchema> {
     EdgeDelivery {
@@ -209,6 +148,13 @@ pub enum ArrivalOrigin<S: StoreSchema> {
         outcome: S::EffectOutcome,
     },
     ExternalInject { origin: S::ExternalOrigin },
+    Capability {
+        sender: S::CapabilitySender,
+        life: (),
+        question: S::CapabilityQuestion,
+        right: S::CapabilityRight,
+        correlation: Option<circular_core::ArrivalIndex>,
+    },
 }
 
 impl<S: StoreSchema> ArrivalOrigin<S> {
@@ -234,6 +180,18 @@ impl<S: StoreSchema> ArrivalOrigin<S> {
                 origin: origin.clone(),
                 route_edge: None,
             },
+            Self::Capability {
+                sender,
+                life,
+                question,
+                right,
+                ..
+            } => ArrivalKey::Capability {
+                sender: sender.clone(),
+                life: *life,
+                question: question.clone(),
+                answer: S::capability_is_answer(right),
+            },
         }
     }
 
@@ -258,6 +216,12 @@ pub enum ArrivalKey<S: StoreSchema> {
     ExternalInject {
         origin: S::ExternalOrigin,
         route_edge: Option<S::EdgeId>,
+    },
+    Capability {
+        sender: S::CapabilitySender,
+        life: (),
+        question: S::CapabilityQuestion,
+        answer: bool,
     },
 }
 
@@ -293,9 +257,8 @@ pub enum BoundaryKey<S: StoreSchema> {
 }
 
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
-pub enum StructureKey<S: StoreSchema> {
+pub enum StructureKey {
     Manifest,
-    Revision(S::ScopeId, Stamp<S::Producer>),
 }
 
 /// The part of an Observation key owned by its registration.
@@ -350,29 +313,20 @@ impl ObservationBucket {
 pub enum ObservationKey<S: StoreSchema> {
     StreamItem(Stamp<S::Producer>, ObservationBucket, ObservationItemKey<S>),
     GlobalItem(Stamp<S::Producer>, ObservationBucket, ObservationItemKey<S>),
-    CheckpointItem(
-        OperationCoordinate,
-        ObservationBucket,
-        ObservationItemKey<S>,
-    ),
 }
 
 impl<S: StoreSchema> ObservationKey<S> {
     #[must_use]
     pub const fn item(&self) -> &ObservationItemKey<S> {
         match self {
-            Self::StreamItem(_, _, item)
-            | Self::GlobalItem(_, _, item)
-            | Self::CheckpointItem(_, _, item) => item,
+            Self::StreamItem(_, _, item) | Self::GlobalItem(_, _, item) => item,
         }
     }
 
     #[must_use]
     pub const fn bucket(&self) -> ObservationBucket {
         match self {
-            Self::StreamItem(_, bucket, _)
-            | Self::GlobalItem(_, bucket, _)
-            | Self::CheckpointItem(_, bucket, _) => *bucket,
+            Self::StreamItem(_, bucket, _) | Self::GlobalItem(_, bucket, _) => *bucket,
         }
     }
 }
@@ -380,7 +334,7 @@ impl<S: StoreSchema> ObservationKey<S> {
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
 pub enum ClassKey<S: StoreSchema> {
     Boundary(BoundaryKey<S>),
-    Structure(StructureKey<S>),
+    Structure(StructureKey),
     Display {
         key: S::DisplayKey,
         at: Stamp<S::Producer>,
@@ -399,7 +353,7 @@ impl<S: StoreSchema> ClassKey<S> {
         }
     }
 
-    pub const ARM_COUNT: usize = 9;
+    pub const ARM_COUNT: usize = 8;
 
     #[must_use]
     pub const fn arm(&self) -> (Class, u8) {
@@ -410,17 +364,13 @@ impl<S: StoreSchema> ClassKey<S> {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct RecordHeader<S: StoreSchema> {
     class: Class,
-    at: RecordPosition<S>,
+    at: Stamp<S::Producer>,
     by: RecordOrigin<S>,
     key: ClassKey<S>,
 }
 
 impl<S: StoreSchema> RecordHeader<S> {
     fn new(at: Stamp<S::Producer>, by: RecordOrigin<S>, key: ClassKey<S>) -> Self {
-        Self::positioned(RecordPosition::Stamped(at), by, key)
-    }
-
-    fn positioned(at: RecordPosition<S>, by: RecordOrigin<S>, key: ClassKey<S>) -> Self {
         Self {
             class: key.class(),
             at,
@@ -435,15 +385,8 @@ impl<S: StoreSchema> RecordHeader<S> {
     }
 
     #[must_use]
-    pub const fn position(&self) -> &RecordPosition<S> {
+    pub const fn at(&self) -> &Stamp<S::Producer> {
         &self.at
-    }
-
-    #[must_use]
-    pub fn at(&self) -> &Stamp<S::Producer> {
-        self.at
-            .stamp()
-            .expect("the append boundary refuses to record an operation coordinate")
     }
 
     #[must_use]
@@ -463,6 +406,8 @@ pub enum BoundaryFact<S: StoreSchema> {
         port: PortId,
         cause: ArrivalIndex,
         observed_at: RecordedInstant,
+        result: circular_runtime::EnvelopeResult,
+        /// The producer's encoded shape and value, shared by all referencing arrivals.
         payload: EncodedPayload,
     },
     ScheduleReservation {
@@ -496,6 +441,7 @@ pub struct EmissionFact {
     pub port: PortId,
     pub cause: ArrivalIndex,
     pub observed_at: RecordedInstant,
+    pub result: circular_runtime::EnvelopeResult,
     pub payload: EncodedPayload,
 }
 
@@ -520,6 +466,7 @@ impl<S: StoreSchema> BoundaryRecord<S> {
             port,
             cause,
             observed_at,
+            result,
             payload,
         } = emission;
         Self {
@@ -528,6 +475,7 @@ impl<S: StoreSchema> BoundaryRecord<S> {
                 port,
                 cause,
                 observed_at,
+                result,
                 payload,
             },
         }
@@ -735,7 +683,6 @@ impl<S: StoreSchema> BoundaryRecord<S> {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum StructureFact<S: StoreSchema> {
     RunManifest(RunManifest<S>),
-    GraphRevision(S::GraphRevision),
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -754,22 +701,6 @@ impl<S: StoreSchema> StructureRecord<S> {
                 ClassKey::Structure(StructureKey::Manifest),
             ),
             fact: StructureFact::RunManifest(manifest),
-        }
-    }
-
-    #[must_use]
-    pub fn graph_revision(
-        scope: S::ScopeId,
-        at: Stamp<S::Producer>,
-        revision: S::GraphRevision,
-    ) -> Self {
-        Self {
-            header: RecordHeader::new(
-                at.clone(),
-                RecordOrigin::Stream,
-                ClassKey::Structure(StructureKey::Revision(scope, at)),
-            ),
-            fact: StructureFact::GraphRevision(revision),
         }
     }
 
@@ -823,7 +754,6 @@ pub enum ObservationFact<S: StoreSchema> {
     DeadLetter(S::ObservationPayload),
     ReplaySessionTransition(S::ObservationPayload),
     Restart(S::ObservationPayload),
-    Checkpoint(S::ObservationPayload),
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -861,25 +791,6 @@ impl<S: StoreSchema> ObservationRecord<S> {
                 ClassKey::Observation(ObservationKey::GlobalItem(at, bucket, item)),
             ),
             fact,
-        }
-    }
-
-    #[must_use]
-    pub fn checkpoint(
-        at: OperationCoordinate,
-        bucket: ObservationBucket,
-        by: RecordOrigin<S>,
-        item: ObservationItemKey<S>,
-        payload: S::ObservationPayload,
-    ) -> Self {
-        let key = ObservationKey::CheckpointItem(at.clone(), bucket, item);
-        Self {
-            header: RecordHeader::positioned(
-                RecordPosition::OperationCoordinate(at),
-                by,
-                ClassKey::Observation(key),
-            ),
-            fact: ObservationFact::Checkpoint(payload),
         }
     }
 

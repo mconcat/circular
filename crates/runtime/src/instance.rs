@@ -1,6 +1,5 @@
 
 use crate::{AdmittedTemplate, InstanceKey, Name, ScopeId};
-use std::collections::{BTreeMap, BTreeSet};
 use std::marker::PhantomData;
 
 #[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
@@ -121,102 +120,10 @@ impl InstanceMutationSpec {
     }
 }
 
-pub trait InstanceGovernor<S> {
-    fn apply(
-        &mut self,
-        authority: &InstanceAuthority<S>,
-        intent: InstanceIntent,
-    ) -> InstanceDisposition;
-
-    fn live(&self, authority: &InstanceAuthority<S>) -> impl Iterator<Item = &InstanceKey>;
-}
-
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct InstanceRegistry<S> {
-    live: BTreeMap<(ScopeId, Name), BTreeSet<InstanceKey>>,
-    capacity: BTreeMap<(ScopeId, Name), u64>,
-    seal: PhantomData<fn() -> S>,
-}
-
-impl<S> Default for InstanceRegistry<S> {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl<S> InstanceRegistry<S> {
-    #[must_use]
-    pub const fn new() -> Self {
-        Self {
-            live: BTreeMap::new(),
-            capacity: BTreeMap::new(),
-            seal: PhantomData,
-        }
-    }
-
-    pub fn set_capacity(&mut self, authority: &InstanceAuthority<S>, max: u64) {
-        self.capacity.insert(Self::coordinate(authority), max);
-    }
-
-    #[must_use]
-    pub fn count(&self, authority: &InstanceAuthority<S>) -> usize {
-        self.live
-            .get(&Self::coordinate(authority))
-            .map_or(0, BTreeSet::len)
-    }
-
-    fn coordinate(authority: &InstanceAuthority<S>) -> (ScopeId, Name) {
-        (authority.container().clone(), authority.template().clone())
-    }
-}
-
-impl<S> InstanceGovernor<S> for InstanceRegistry<S> {
-    fn apply(
-        &mut self,
-        authority: &InstanceAuthority<S>,
-        intent: InstanceIntent,
-    ) -> InstanceDisposition {
-        let coordinate = Self::coordinate(authority);
-        match intent {
-            InstanceIntent::Instantiate { key } => {
-                let live = self.live.entry(coordinate.clone()).or_default();
-                if live.contains(&key) {
-                    return InstanceDisposition::AlreadyLive;
-                }
-                if let Some(&max) = self.capacity.get(&coordinate)
-                    && u64::try_from(live.len()).is_ok_and(|count| count >= max)
-                {
-                    return InstanceDisposition::RejectedCapacity { max };
-                }
-                live.insert(key);
-                InstanceDisposition::Minted
-            }
-            InstanceIntent::Retire { key } => {
-                if self
-                    .live
-                    .get_mut(&coordinate)
-                    .is_some_and(|live| live.remove(&key))
-                {
-                    InstanceDisposition::Retired
-                } else {
-                    InstanceDisposition::NotLive
-                }
-            }
-        }
-    }
-
-    fn live(&self, authority: &InstanceAuthority<S>) -> impl Iterator<Item = &InstanceKey> {
-        self.live
-            .get(&Self::coordinate(authority))
-            .into_iter()
-            .flatten()
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use circular_plan::{InstanceScalar, ScopeRole, ScopeSeg, admit_template};
+    use circular_plan::{InstanceScalar, ScopeSeg, admit_template};
 
     #[derive(Clone, Copy, Debug, Eq, PartialEq)]
     enum TestSeal {}
@@ -256,9 +163,7 @@ mod tests {
     }
 
     fn authority(plan: &circular_plan::ScopeRoleTable) -> InstanceAuthority<TestSeal> {
-        InstanceAuthority::granted(
-            &admit_template(&fleet_roles(), &fleet_scope(), &name("cell")).unwrap(),
-        )
+        InstanceAuthority::granted(&admit_template(plan, &fleet_scope(), &name("cell")).unwrap())
     }
 
     #[test]
@@ -268,93 +173,6 @@ mod tests {
         assert_eq!(authority.container(), &fleet_scope());
         assert_eq!(authority.template(), &name("cell"));
         assert_eq!(authority.clone(), authority);
-    }
-
-    #[test]
-    fn a_repeated_instantiate_is_idempotent() {
-        let plan = fleet_roles();
-        let authority = authority(&plan);
-        let mut registry = InstanceRegistry::<TestSeal>::new();
-
-        assert_eq!(
-            registry.apply(&authority, InstanceIntent::Instantiate { key: key("s1") }),
-            InstanceDisposition::Minted
-        );
-        assert_eq!(
-            registry.apply(&authority, InstanceIntent::Instantiate { key: key("s1") }),
-            InstanceDisposition::AlreadyLive
-        );
-        assert_eq!(registry.count(&authority), 1);
-        assert!(!InstanceDisposition::AlreadyLive.changed_the_set());
-    }
-
-    #[test]
-    fn retiring_an_absent_key_is_a_no_op_and_retiring_a_live_one_is_not() {
-        let plan = fleet_roles();
-        let authority = authority(&plan);
-        let mut registry = InstanceRegistry::<TestSeal>::new();
-
-        assert_eq!(
-            registry.apply(&authority, InstanceIntent::Retire { key: key("s1") }),
-            InstanceDisposition::NotLive
-        );
-        registry.apply(&authority, InstanceIntent::Instantiate { key: key("s1") });
-        assert_eq!(
-            registry.apply(&authority, InstanceIntent::Retire { key: key("s1") }),
-            InstanceDisposition::Retired
-        );
-        assert_eq!(registry.count(&authority), 0);
-        assert_eq!(
-            registry.apply(&authority, InstanceIntent::Instantiate { key: key("s1") }),
-            InstanceDisposition::Minted
-        );
-    }
-
-    #[test]
-    fn two_cells_of_one_template_keep_separate_sets() {
-        let plan = {
-            let mut table = circular_plan::ScopeRoleTable::new();
-            let at = |segments: &[&str]| {
-                ScopeId::from_segments(
-                    segments
-                        .iter()
-                        .map(|s| ScopeSeg::Child(name(s)))
-                        .collect::<Vec<_>>(),
-                )
-                .unwrap()
-            };
-            table.declare(at(&["outer"]), circular_plan::ScopeRole::Template);
-            table.declare(at(&["outer", "inner"]), circular_plan::ScopeRole::Template);
-            table
-        };
-
-        let cell = |at: &str| {
-            ScopeId::from_segments(vec![ScopeSeg::Instance {
-                of: name("outer"),
-                key: key(at),
-            }])
-            .unwrap()
-        };
-        let left = InstanceAuthority::<TestSeal>::granted(
-            &admit_template(&plan, &cell("a"), &name("inner")).unwrap(),
-        );
-        let right = InstanceAuthority::<TestSeal>::granted(
-            &admit_template(&plan, &cell("b"), &name("inner")).unwrap(),
-        );
-        assert_ne!(left, right);
-
-        let mut registry = InstanceRegistry::<TestSeal>::new();
-        registry.apply(&left, InstanceIntent::Instantiate { key: key("x") });
-        assert_eq!(registry.count(&left), 1);
-        assert_eq!(
-            registry.count(&right),
-            0,
-            "the inner set of one cell does not pollute another cell's set"
-        );
-        assert_eq!(
-            registry.apply(&right, InstanceIntent::Retire { key: key("x") }),
-            InstanceDisposition::NotLive
-        );
     }
 
     #[test]

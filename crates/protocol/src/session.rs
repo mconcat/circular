@@ -4,6 +4,29 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+pub enum SessionTarget {
+    Daemon,
+    Pipeline([u8; 32]),
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum TargetRequirement {
+    Either,
+    Daemon,
+    Pipeline,
+}
+impl TargetRequirement {
+    pub const fn allows(self, target: SessionTarget) -> bool {
+        matches!(
+            (self, target),
+            (Self::Either, _)
+                | (Self::Daemon, SessionTarget::Daemon)
+                | (Self::Pipeline, SessionTarget::Pipeline(_))
+        )
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub enum TransportTrust {
     Remote,
     LocalUser,
@@ -136,6 +159,7 @@ impl<M: Clone + Ord> FeatureSet<M> {
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Hello<V, M, S> {
+    target: SessionTarget,
     protocol_version: V,
     features: FeatureSet<M>,
     requested_roles: SessionRoles<S>,
@@ -144,15 +168,22 @@ pub struct Hello<V, M, S> {
 impl<V, M, S> Hello<V, M, S> {
     #[must_use]
     pub const fn new(
+        target: SessionTarget,
         protocol_version: V,
         features: FeatureSet<M>,
         requested_roles: SessionRoles<S>,
     ) -> Self {
         Self {
+            target,
             protocol_version,
             features,
             requested_roles,
         }
+    }
+
+    #[must_use]
+    pub const fn target(&self) -> SessionTarget {
+        self.target
     }
 
     #[must_use]
@@ -173,6 +204,7 @@ impl<V, M, S> Hello<V, M, S> {
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct EstablishedSession<V, M, S, T> {
+    target: SessionTarget,
     protocol_version: V,
     features: FeatureSet<M>,
     roles: SessionRoles<S>,
@@ -192,6 +224,7 @@ impl<V, M, S, T> EstablishedSessionValue for EstablishedSession<V, M, S, T> {}
 impl<V, M, S, T> EstablishedSession<V, M, S, T> {
     #[must_use]
     pub(crate) const fn new(
+        target: SessionTarget,
         protocol_version: V,
         features: FeatureSet<M>,
         roles: SessionRoles<S>,
@@ -199,12 +232,18 @@ impl<V, M, S, T> EstablishedSession<V, M, S, T> {
         token: T,
     ) -> Self {
         Self {
+            target,
             protocol_version,
             features,
             roles,
             trust,
             token,
         }
+    }
+
+    #[must_use]
+    pub const fn target(&self) -> SessionTarget {
+        self.target
     }
 
     #[must_use]

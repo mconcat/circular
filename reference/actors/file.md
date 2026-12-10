@@ -1,49 +1,47 @@
 # file
 
-A two-way actor bound to one real file on disk. A write replaces the whole file; a pulse on
-`read` reads the whole thing back. The file itself holds the content — the actor does not
-copy it into its state or a checkpoint, so after a restart a `read` simply reads the real
-file again.
+Reads and writes one file on disk (`mode: "rw"`, the default), or subscribes to lines appended to files matching a path/glob (`mode: "tail"`).
 
 ## Ports
 
+When `mode` is `"rw"` (default):
+
 | Direction | Name | Payload | Required |
 | --- | --- | --- | --- |
-| Inlet | `write` **(primary)** | `Bytes` or `String`, submitted as a whole-file replacement | Yes |
-| Inlet | `read` | Any value; the content is not read — it is a pulse | No — optional |
+| Inlet | `write` **(primary)** | `Bytes` or `String`, submitted as a whole-file replacement | No — optional |
+| Inlet | `read` **(injectable)** | Any value; the content is not read — it is a pulse | No — optional |
 | Outlet | `content` **(primary)** | `Bytes`: what was read, undecoded | — |
-| Outlet | `written` | Int: how many bytes were written | Wire by name |
-| Outlet | `_error` | The failure | Wire by name |
 
-Configuration does not expand the port set.
+When `mode` is `"tail"`:
 
-There is no `encoding` key: `Bytes` are written as they are, a `String` is written as its
-UTF-8 bytes, and anything else is refused. `content` is bytes with no text decoding applied.
-There is no `mode`, no size cap and no flush period.
+| Direction | Name | Payload | Required |
+| --- | --- | --- | --- |
+| Inlet | `control` **(primary, injectable)** | `{ op: "replay_from_start" }` control pulse | No — optional |
+| Outlet | `line` **(primary)** | `{ path: String, offset: Int, body: String }` | — |
 
 ## Configuration
 
 | Key | Type | Required | Meaning |
 | --- | --- | --- | --- |
-| `path` | String | **Yes — no default** | The file this actor is bound to, as an absolute path. |
-| `capabilities` | `{ FsRead: { approval, roots }, FsWrite: { approval, roots } }` | **Yes — no default** | The grants for reading and for writing. Both entries must be written, each with `approval` (`"none"` or `"required"`) and `roots` (an array of absolute directories). Without the key the declaration is refused with `config.capabilities = <missing>`, and without an entry with, for example, `config.capabilities.FsRead.approval = <missing>`. |
+| `mode` | `"rw" \| "tail"` | No — default `"rw"` | `"rw"` treats `path` as a whole-file read/write handle; `"tail"` tails lines appended to `path` (supports `*` and `**` globs). |
+| `path` | String | **Yes — no default** | Absolute file path (`"rw"`) or absolute file/glob pattern (`"tail"`). |
+| `poll` | Int (`NonZeroMilliseconds`) | Optional when `mode: "tail"` (default `1000n`); forbidden in `"rw"` | Poll interval in milliseconds for `"tail"` mode. |
+| `capabilities` | `{ FsRead: { approval, roots }, FsWrite?: { approval, roots } }` | **Yes — no default** | `FsRead` is required in both modes; `FsWrite` is also required when `mode` is `"rw"`. |
 
 `path` must be absolute. Activation normalises `..` segments and refuses a path that
 escapes the filesystem root; the grant’s `roots` are checked when a read or write runs. A
 relative path, or one that escapes the root, passes the create-input schema but is refused
-before the change commits, with `ConfigRejected` at `config.path`. The allowed range is checked by the
-grant on every execution: a path outside `roots` is accepted too, and each read or write of
-it leaves on `_error` as
-`file failed: parameter_denied`. A read or write waits for approval when the matching grant's
-`approval` is `"required"`. There is no top-level `approval` key; a declaration that writes one is
-refused.
+before the change commits, with `ConfigRejected` at `config.path`. A path outside `roots` is
+accepted at activation. The actor checks the grant for each `read` or `write` before submitting an effect. If the path is outside the grant, a `read` emits a `parameter_denied` Err on `content`. For a `write`, the actor records the input as rejected with reason `parameter_denied`. Neither submits an effect. A path under `roots` that resolves outside them through a
+symbolic link fails at settlement with `parameter_denied`. A read or write waits for approval
+when the matching grant's `approval` is `"required"`. There is no top-level `approval` key; a
+declaration that writes one is refused.
 
-Editing `path` means a different file, so it replaces the incarnation.
+Changing `path` switches the actor to a different file and starts a new incarnation.
 
 A replacing write opens the file with create-and-truncate: **a file that does not exist is
 created by the write itself**, and an existing file is replaced with no old tail left behind.
-There is no separate create step, existence check or retry. Parent directories are not
-created for you, and the replacement is not promised to be atomic.
+There is no separate create step, existence check or retry. Parent directories are not created for you, and a write can leave a partially replaced file.
 
 ## State
 
@@ -52,40 +50,47 @@ destination inlet.
 
 This actor is **single-flight**. While one effect is pending, wired inputs wait at the
 inlet. The inlet releases them after the actor consumes the previous effect's outcome.
-A read wired after a write therefore runs after that write settles. It does not block other
-processes from changing the file.
+A read already waiting behind a write runs after that write settles. A read sent on a separate wire can reach the actor first. Write completion is recorded in the journal and emits nothing on `content`. Other processes can change the file between operations.
 
 Waiting wired inputs are subject to inlet capacity and delivery policy. The actor has no
 internal input queue. Restart reconstructs its execution state by replaying its recorded
-arrival column. The replay starts after the actor's checkpoint cache when that cache matches
-the recorded arrivals, and from the beginning otherwise. The file's contents remain on disk.
+arrival column. If the actor's cached checkpoint matches the recorded arrivals, replay resumes where the checkpoint left off. Otherwise it starts with the first arrival. The file's contents remain on disk.
 
 ## Rejections
 
 | Code / name | When |
 | --- | --- |
 | `ConfigRejected` | `path` is missing or does not satisfy the schema. |
-| `InputOutOfDomain` | A `write` payload that is neither `Bytes` nor `String`. It is recorded as a dead letter regardless of `_error` wiring. The current pending effect is untouched. |
+| `input_out_of_domain` | A `write` payload that is neither `Bytes` nor `String`. The actor records the payload as a rejected input. The current pending effect is untouched. |
 | Unknown inlet | An arrival on an inlet this actor does not have. The current pending effect is untouched. |
-| Missing grant | The capability grant needed to read or write is not present. |
-| Terminal failure | The file to read is missing, the write failed, or the path is outside the allowed range. The failure kind is preserved. |
-| Outcome kind mismatch | A settlement whose kind does not match the effect that was submitted. |
-| Written length out of range | The number of bytes written does not fit the integer outlet. It is refused rather than truncated. |
+| `parameter_denied` before the effect | The path is not under the matching grant's `roots` when the input is processed. A read emits a `parameter_denied` Err on `content`. For a write, the actor records the input as rejected with reason `parameter_denied`. No effect is submitted. |
+| Terminal failure | The file to read is missing, the write failed, or the path resolves outside `roots` through a symbolic link (`parameter_denied`). A read answers on `content` with an Err carrying the failure's code; a write's settlement records the failure. The failure kind is preserved. |
+| Outcome kind mismatch | A settlement whose kind does not match the effect that was submitted. A read emits an `input_out_of_domain` Err on `content`. For a write, the actor records a rejected input with reason `input_out_of_domain`. |
 
-Invalid write payloads are recorded as dead letters. Explicit file failure diagnostics
-use `_error`. Consuming a failed effect outcome also lets the inlet release waiting inputs.
+The actor records the original input as rejected for invalid write payloads, writes outside the grant's `roots`, and arrivals on an unknown inlet. A failed read, including
+a read whose path is outside its grant's `roots`, answers on `content` as an Err carrying the
+failure's code; its body is null, because `read` does not read its input. Write settlements
+emit nothing. A successful write is recorded
+with `body.ok: true`, `body.kind: "written_length"` and the byte count in `body.value` as
+UInt (`CircularUInt` in the SDK). The settlement's `occasion` identifies its causing arrival;
+the settlement and input have separate record positions.
+A readable settlement for a failed write carries the full failure body.
+Consuming a failed effect outcome also lets the inlet release waiting inputs.
 
 Watching a file for changes, appending, a set of encoders, and checkpointing file contents
 are all outside this actor's scope.
 
 ## Example
 
-```ts
-import { json, file } from "@circular/core";
+Replace `/path/to/reports` with an existing absolute directory you want this actor to
+read and write. Use the same directory in `path` and both grants’ `roots`.
 
-export const report = json({ initial: "last report" });
+```ts
+import { file, text } from "@circular/core";
+
+export const report = text({ emit_on_start: true, text: '{"status":"ready"}' });
 export const scratch = file({
-  path: "/path/to/reports/last-report.txt",
+  path: "/path/to/reports/last-report.json",
   capabilities: {
     FsRead: { approval: "none", roots: ["/path/to/reports"] },
     FsWrite: { approval: "none", roots: ["/path/to/reports"] },
@@ -93,11 +98,13 @@ export const scratch = file({
 });
 
 report.into(scratch.in.write);
-export const written = scratch.out.written;
-export const contents = scratch.out.content;
+scratch.in.read.mount("read-report", "request");
+export const contents = scratch.out.content
+  .map("{'body': event}")
+  .parse({ decoder: "json", field: "body" })
+  .tap();
 ```
 
-Replace `/path/to/reports` with an absolute directory you own that already exists; the
-actor does not create parent directories. Configuration values are literals, so write the
-absolute directory out in each place; a `const` shared between them is refused by the
-prepass.
+After the write settles, send a pulse to `read-report` to read the file. `content` emits the file as raw Bytes. The map puts them in `body`, the object field that `parse` reads. For the report above, `contents` emits `{ status: "ready" }`.
+
+Write the paths as string literals in each config field. A shared constant, string interpolation or concatenation produces `authoring.prepass.config-not-literal`.

@@ -1,20 +1,12 @@
+//! Registration binds each actor to its admitted declaration and grant bundle.
+//! The assembly consumes this unbound authority when standing the actor.
 
 use crate::activation::ActivationAuthoritySeal;
-use circular_core::{ArrivalIndex, Event, EventPayload, OperationIdentity, StreamIdentity, Tick};
-use circular_plan::{ActorDecl, ActorFlags, ActorId, ActorType, Config, Incarnation, NamedActorId};
 #[cfg(test)]
-use circular_runtime::{Actor, ActorState};
-use circular_runtime::{
-    ActorArrivals, ActorContext, ActorTypes, CapabilitySet, CheckpointRestore, EditableActor,
-    EffectOutcome, EmittingActor, IncarnationState, IncarnationTransition,
-    IncarnationTransitionError, IngressEdges, RestartBudget, RestartController,
-    RestartableActorFailure,
-};
-use std::collections::BTreeMap;
-#[cfg(test)]
-use std::collections::BTreeSet;
+use circular_plan::Config;
+use circular_plan::{ActorDecl, ActorFlags, ActorType, NamedActorId};
+use circular_runtime::CapabilitySet;
 use std::fmt;
-use std::panic::{AssertUnwindSafe, catch_unwind};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum InvocationLifecycle {

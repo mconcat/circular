@@ -69,23 +69,25 @@ export function collectExportSurface(actor, imported, fail) {
 }
 
 /** Accumulate one complete Export; the shared declaration codec carries its optional surface Value. */
-export function createExportCollector(scope, fail) {
+export function createExportCollector(scope, fail, origins) {
   const mounts = new Map();
   const get = (activeScope, name) => {
     const id = JSON.stringify([activeScope, name]);
     if (!mounts.has(id)) mounts.set(id, { kind: 'UpsertExportMount', mount: {
-      arm: 'epochLocal', value: { scope: [...scope, ...activeScope], local: name } }, declaration: { roles: {} } });
-    return mounts.get(id).declaration;
+      arm: 'absolute', value: { scope: [...scope, ...activeScope], local: name } }, declaration: { roles: {} } });
+    return mounts.get(id);
   };
   return {
-    role(activeScope, name, role, endpoint) {
-      const d = get(activeScope, name);
+    role(activeScope, name, role, endpoint, origin) {
+      const command = get(activeScope, name), d = command.declaration;
+      if (origin) origins.set(command, origin);
       if (Object.hasOwn(d.roles, role)) return fail('authoring.export.role-bound-twice');
       d.roles[role] = endpoint;
     },
-    surface(activeScope, name, value) {
-      const d = get(activeScope, name);
-      if (Object.hasOwn(d, 'surface')) return fail('authoring.export.surface-bound-twice');
+    surface(activeScope, name, value, origin) {
+      const command = get(activeScope, name), d = command.declaration;
+      if (origin) origins.set(command, origin);
+      if (Object.hasOwn(d, 'surface')) return fail('authoring.export.surface-bound-twice', name, origin);
       d.surface = value;
       if (value.operations !== null) d.operations = value.operations;
     },

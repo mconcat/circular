@@ -128,6 +128,8 @@ fn optional_of_non_zero_value<'a>(
 }
 
 fn optional_value<'a>(args: Vec<Cow<'a, dyn Val>>) -> Result<Cow<'a, dyn Val>, ExecutionError> {
+    // TODO: This can be optimized to avoid cloning and "just" pass the `Cow`
+    // but we either need to deal with the `Arc` case or wait until that's all ripped out!
     let mut args = args;
     args.remove(0)
         .downcast_ref::<Optional>()
@@ -162,6 +164,8 @@ fn optional_or_optional<'a>(
 }
 
 fn optional_or_value<'a>(args: Vec<Cow<'a, dyn Val>>) -> Result<Cow<'a, dyn Val>, ExecutionError> {
+    // TODO: This can be optimized to avoid cloning and "just" pass the `Cow`
+    // but we either need to deal with the `Arc` case or wait until that's all ripped out!
     let mut args = args;
     let other = args.remove(1);
     Ok(args

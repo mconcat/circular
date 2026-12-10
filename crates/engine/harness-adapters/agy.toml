@@ -1,0 +1,96 @@
+name = "agy"
+
+[detect]
+candidates = ["~/.local/bin/agy", "/opt/homebrew/bin/agy", "/usr/local/bin/agy"]
+
+[version]
+args = ["--version"]
+minimum = "1.5.0"
+
+[instructions]
+file = "AGENTS.md"
+
+[model]
+args = ["--model", "{model}"]
+transports = ["pty"]
+
+[skills]
+root = ".agents"
+
+[working_folder]
+transports = ["pipe"]
+
+[env]
+set = { AGY_CLI_DISABLE_AUTO_UPDATE = "true" }
+
+[endpoint]
+bridge = "acp"
+
+[session.pipe]
+bridge = "acp"
+args = ["acp", "--disable-telemetry"]
+resume_refused = [{ code = -32002 }]
+
+[[accounts.signals]]
+source = "rpc_error"
+path = "/error/code"
+equals = -32000
+status = "authentication_required"
+scope = "account"
+
+[boundary]
+egress = [
+  "aicode.googleapis.com", "daily-cloudcode-pa.googleapis.com", "www.googleapis.com",
+  "lh3.googleusercontent.com", "oauth2.googleapis.com",
+]
+write = ["~/.gemini", "~/Library/Application Support/antigravity"]
+write_denied = [
+  "~/.gemini/settings.json", "~/.gemini/antigravity-cli/settings.json", "~/.gemini/config",
+  "~/.gemini/GEMINI.md", "~/.gemini/AGENTS.md",
+]
+login = ["~/Library/Keychains/login.keychain-db"]
+loopback = "listen"
+pseudo_terminals = true
+
+[session]
+default = "pty"
+
+[session.pty]
+bridge = "hooks"
+args = ["--conversation", "{session}", "--settings", '{"trustedWorkspaces":[{node_folder_json}]}', "--add-dir", "{node_folder}"]
+paste_prefix = "\u001b[200~"
+paste_suffix = "\u001b[201~"
+submit = "\r"
+interrupt = "\u0003"
+ready = "auth_idle"
+idle = "program_state"
+event = "/hookEventName"
+session = "/conversationId"
+files = { ".agents/hooks.json" = "hooks.json" }
+
+[session.pty.new]
+bridge = "acp"
+resume = "load"
+
+[session.pty.events]
+SessionStart = { kind = "session_started" }
+PreInvocation = { kind = "prompt_submitted", when = "/invocationNum", equals = 0, prompt = "/lastUserInput" }
+PostInvocation = { kind = "observe" }
+PreToolUse = { kind = "progress", phase = "start", item = "/toolCall/id", tool = "/toolCall/name", summary = "/toolCall/args/CommandLine", ask_mapped = true }
+PostToolUse = { kind = "progress", phase = "end", item = "/toolCall/id", tool = "/toolCall/name" }
+Stop = { kind = "turn_stopped", status = "/terminationReason", statuses = { ERROR = "failed", USER_CANCELED = "interrupted" } }
+
+[session.pty.permissions]
+tools = { run_command = "command", write_to_file = "file_change", edit_file = "file_change", create_file = "file_change", delete_file = "file_change" }
+allow = '{"decision":"allow"}'
+deny = '{"decision":"deny","reason":{reason}}'
+pass = '{}'
+
+[session.pty.transcript]
+hint = "/transcriptPath"
+root = "~/.gemini/antigravity-cli/brain"
+file = "{session}/.system_generated/logs/transcript.jsonl"
+kind = "/type"
+user = "USER_INPUT"
+assistant = "PLANNER_RESPONSE"
+text = "/content"

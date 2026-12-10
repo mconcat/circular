@@ -1,9 +1,9 @@
 
 #[cfg(test)]
 use crate::Shape;
-use crate::actor_support::error_payload;
+use crate::actor_support::{answer_err, outcome_subject};
 use crate::config::{ConfigRejection, Slot, Spelled};
-use crate::{ActorType, ERROR_PORT_NAME, Flow, GroundShape, ProductPayload, ProductValue};
+use crate::{ActorType, Flow, GroundShape, ProductPayload, ProductValue};
 #[cfg(test)]
 use circular_core::Tick;
 use circular_core::{Fields, PortId};
@@ -12,7 +12,7 @@ use circular_runtime::{
     EditableActor, Effect, EffectFailure, EffectOutcome, EmittingActor, EmittingActorFactory,
     FoldedConfig, HttpFetchAuthorityBearer, HttpHeader, HttpHeaderError, HttpHeaderValue,
     HttpMethod, HttpRequestSpec, HttpResponse, HttpUrl, HttpUrlError, OutcomePayload,
-    ProcessingCause,
+    ProcessingCause, classify_effect_failure,
 };
 use std::error::Error;
 use std::fmt;
@@ -27,23 +27,6 @@ fn port(name: &str) -> PortId {
 fn payload_shape(shape: Shape) -> GroundShape {
     GroundShape::try_new(shape).expect("request product shapes contain no variables")
 }
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum RequestPayloadError {
-    PostBodyOutOfDomain,
-}
-
-impl fmt::Display for RequestPayloadError {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::PostBodyOutOfDomain => {
-                formatter.write_str("request POST body must be bytes or string")
-            }
-        }
-    }
-}
-
-impl Error for RequestPayloadError {}
 
 pub(crate) const METHOD: Slot<Spelled<HttpMethod>> =
     Slot::new("method", Spelled::new(&HttpMethod::ALL, HttpMethod::as_str));
@@ -96,42 +79,6 @@ impl<V, I> RequestActor<V, I> {
     pub const fn pending(&self) -> usize {
         self.pending
     }
-
-    fn failure_text(&self, failure: &EffectFailure) -> String {
-        let code = failure.kind_tag();
-        if !matches!(
-            failure,
-            EffectFailure::ParameterDenied {
-                capability: Capability::HttpFetch
-            }
-        ) {
-            return format!("request failed: {code}");
-        }
-        let authority = self.config.url.host();
-        let every_port = circular_runtime::authority_host(authority);
-        let mut text = format!(
-            "request failed: {code}; hint: at least one of these does not hold: [http] hosts in config.toml lists \"{authority}\" or \"{every_port}:*\""
-        );
-        if self.config.url.as_str().starts_with("http://") {
-            text.push_str(
-                "; a plain http:// URL names a loopback host (use https:// for any other host)",
-            );
-        }
-        if self
-            .config
-            .headers
-            .iter()
-            .any(|header| matches!(header.value(), HttpHeaderValue::Secret(_)))
-        {
-            text.push_str(
-                "; each secret header's name is in the secret vault and its value is UTF-8 text with no ASCII control character other than tab",
-            );
-        }
-        text.push_str(
-            "; the response body contains no value from the secret vault (checked after the request was sent)",
-        );
-        text
-    }
 }
 
 impl<V: Clone, I: Clone + Ord> EditableActor for RequestActor<V, I> {
@@ -155,25 +102,39 @@ where
     ) -> ActorEffects<ProductPayload> {
         if input.inlet() != &port("event") {
             return ActorEffects::reject(
-                error_payload("unknown request inlet"),
+                input.payload::<T>().clone(),
                 ProcessingCause::InputOutOfDomain,
             );
         }
-        let Some(grant) = context.grants().http_fetch_authority() else {
-            return ActorEffects::emit(port(ERROR_PORT_NAME), error_payload("HttpFetch denied"));
-        };
-        let body = match self.config.method {
-            HttpMethod::Get => Vec::new(),
-            HttpMethod::Post => match input.payload::<T>().value() {
-                ProductValue::Bytes(bytes) => bytes.clone(),
-                ProductValue::String(text) => text.as_bytes().to_vec(),
-                _ => {
-                    return ActorEffects::reject(
-                        error_payload(RequestPayloadError::PostBodyOutOfDomain.to_string()),
-                        ProcessingCause::InputOutOfDomain,
-                    );
+        let (body, subject) = match self.config.method {
+            HttpMethod::Get => (Vec::new(), outcome_subject()),
+            HttpMethod::Post => {
+                let received = input.payload::<T>();
+                match received.value() {
+                    ProductValue::Bytes(bytes) => (bytes.clone(), received.clone()),
+                    ProductValue::String(text) => (text.as_bytes().to_vec(), received.clone()),
+                    _ => {
+                        return answer_err(
+                            "response",
+                            received.clone(),
+                            ProcessingCause::InputOutOfDomain,
+                        );
+                    }
                 }
-            },
+            }
+        };
+        let Some(grant) = context
+            .grants()
+            .http_fetch_authority(&self.config.url, &self.config.headers)
+            .filter(|_| self.config.url.permits_transport())
+        else {
+            return answer_err(
+                "response",
+                subject,
+                classify_effect_failure(EffectFailure::ParameterDenied {
+                    capability: Capability::HttpFetch,
+                }),
+            );
         };
         let spec = HttpRequestSpec::try_new(
             self.config.method,
@@ -196,24 +157,29 @@ where
             "engine EffectNotPending guard must reject an uncorrelated request outcome"
         );
         self.pending = self.pending.saturating_sub(1);
-        let (outlet, payload) = match outcome.result() {
-            Ok(OutcomePayload::HttpResponse(response)) => ("response", response_payload(response)),
-            Ok(other) => (
-                ERROR_PORT_NAME,
-                error_payload(format!(
-                    "request received mismatched outcome kind {}",
-                    other.kind_tag()
-                )),
+        match outcome.result() {
+            Ok(OutcomePayload::HttpResponse(response)) => {
+                ActorEffects::emit(port("response"), response_payload(response))
+            }
+            Ok(_) => answer_err(
+                "response",
+                outcome_subject(),
+                ProcessingCause::InputOutOfDomain,
             ),
-            Err(failure) => (ERROR_PORT_NAME, error_payload(self.failure_text(failure))),
-        };
-        ActorEffects::emit(port(outlet), payload)
+            Err(failure) => answer_err(
+                "response",
+                outcome_subject(),
+                classify_effect_failure(failure.clone()),
+            ),
+        }
     }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum RequestFactoryError {
-    InvalidConfig,
+    InvalidConfig {
+        slot: Option<&'static str>,
+    },
     Config(ConfigRejection),
     InvalidUrlType,
     InvalidUrl(HttpUrlError),
@@ -252,7 +218,12 @@ pub enum RequestFactoryError {
 impl fmt::Display for RequestFactoryError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::InvalidConfig => formatter.write_str("request config must be an object"),
+            Self::InvalidConfig { slot: None } => {
+                formatter.write_str("config belongs to a different actor type (expected request)")
+            }
+            Self::InvalidConfig { slot: Some(slot) } => {
+                write!(formatter, "request config.{slot} is invalid")
+            }
             Self::Config(rejection) => rejection.fmt(formatter),
             Self::InvalidUrlType => formatter.write_str("request url must be a string"),
             Self::InvalidUrl(source) => write!(formatter, "request url is invalid: {source}"),
@@ -297,7 +268,7 @@ impl Error for RequestFactoryError {
             Self::InvalidUrl(source) => Some(source),
             Self::InvalidHeader { source, .. } => Some(source),
             Self::Config(rejection) => Some(rejection),
-            Self::InvalidConfig
+            Self::InvalidConfig { .. }
             | Self::InvalidUrlType
             | Self::InvalidHeadersType
             | Self::InvalidHeaderEntry { .. }
@@ -372,12 +343,32 @@ pub(crate) fn judge(
     parse_config(config).map(drop)
 }
 
+#[must_use]
+pub fn declared_url(config: &FoldedConfig) -> Option<HttpUrl> {
+    let value = config.for_type(ActorType::Request).ok()?;
+    let url = value.as_object()?.get("url")?.as_str()?;
+    HttpUrl::try_new(url).ok()
+}
+
+pub fn declared_secret_names(config: &FoldedConfig) -> impl Iterator<Item = Box<str>> {
+    parse_config(config)
+        .into_iter()
+        .flat_map(|config| config.headers.into_vec())
+        .filter_map(|header| match header.value() {
+            HttpHeaderValue::Secret(name) => Some(name.clone()),
+            HttpHeaderValue::Plain(_) => None,
+        })
+}
+
 fn parse_config(config: &FoldedConfig) -> Result<RequestConfig, RequestFactoryError> {
-    crate::retry_config::declared(config.value())
-        .map_err(|_| RequestFactoryError::InvalidConfig)?;
+    crate::retry_config::declared(config.value()).map_err(|_| {
+        RequestFactoryError::InvalidConfig {
+            slot: Some(crate::retry_config::RETRY_FIELD),
+        }
+    })?;
     let value = config
         .for_type(ActorType::Request)
-        .map_err(|_| RequestFactoryError::InvalidConfig)?;
+        .map_err(|_| RequestFactoryError::InvalidConfig { slot: None })?;
     let schema = crate::registration(ActorType::Request).spec().config();
     let mut fields = schema.open(value)?;
     let method = schema.read(&mut fields, &METHOD)?;
@@ -438,12 +429,24 @@ mod tests {
     struct TestGrants(Option<Granted<HttpFetch>>);
 
     impl HttpFetchAuthorityBearer for TestGrants {
-        fn http_fetch_authority(&self) -> Option<Granted<HttpFetch>> {
+        fn http_fetch_authority(
+            &self,
+            _url: &circular_runtime::HttpUrl,
+            _headers: &[circular_runtime::HttpHeader],
+        ) -> Option<Granted<HttpFetch>> {
             self.0
         }
     }
 
     type TestTypes = circular_testkit::types::TestTypes<ProductPayload, TestGrants>;
+
+    /// Settlement and bang failure body, spelled by hand rather than through the product helper.
+    fn null_body() -> ProductPayload {
+        ProductPayload::new(
+            crate::GroundShape::try_new(crate::Shape::Any).unwrap(),
+            crate::ProductValue::Null,
+        )
+    }
 
     struct UnreadEvent;
     struct UnreadTypes;
@@ -485,7 +488,7 @@ mod tests {
     fn valid_config(method: &str) -> FoldedConfig {
         folded(config(
             ProductValue::String(method.to_owned()),
-            ProductValue::String("http://example.test/items".to_owned()),
+            ProductValue::String("https://example.test/items".to_owned()),
             Some(ProductValue::Array(vec![
                 ProductValue::object([
                     ("name", ProductValue::String("x-fixture".to_owned())),
@@ -548,13 +551,6 @@ mod tests {
             actor,
             &EffectOutcome::new(correlation, result),
             context,
-        )
-    }
-
-    fn is_error(effects: &ActorEffects<ProductPayload>) -> bool {
-        matches!(
-            effects.as_slice(),
-            [ActorEffect::Emit { port, .. }] if port.as_str() == ERROR_PORT_NAME
         )
     }
 
@@ -789,9 +785,29 @@ mod tests {
     fn missing_grant_and_terminal_failure_emit_error_with_failure_kind() {
         let denied = TestGrants(None);
         drive(&denied, |context| {
+            let mut post = actor("post", &denied);
+            assert!(matches!(
+                event(&mut post, context, ProductValue::Null).as_slice(),
+                [ActorEffect::Emit {
+                    port,
+                    result: circular_runtime::EnvelopeResult::Err {
+                        reason: circular_runtime::DeadLetterReason::Processing(
+                            ProcessingCause::InputOutOfDomain
+                        ),
+                        failure_point: None,
+                    },
+                    ..
+                }] if port.as_str() == "response"
+            ));
             let mut actor = actor("get", &denied);
             let effects = event(&mut actor, context, ProductValue::Null);
-            assert!(is_error(&effects));
+            assert!(matches!(effects.as_slice(), [ActorEffect::Emit {
+                port, result: circular_runtime::EnvelopeResult::Err {
+                    reason: circular_runtime::DeadLetterReason::Processing(
+                        ProcessingCause::EffectFailed(EffectFailure::ParameterDenied { capability: Capability::HttpFetch })
+                    ), failure_point: None,
+                }, ..
+            }] if port.as_str() == "response"));
             assert_eq!(actor.pending(), 0);
         });
 
@@ -805,18 +821,25 @@ mod tests {
             let failure = EffectFailure::ParameterDenied {
                 capability: Capability::HttpFetch,
             };
-            let tag = failure.kind_tag();
-            let effects = settle(&mut actor, context, 1, Err(failure));
-            let [ActorEffect::Emit { port, payload, .. }] = effects.as_slice() else {
-                panic!("request failure must emit one error");
+            let effects = settle(&mut actor, context, 1, Err(failure.clone()));
+            let [
+                ActorEffect::Emit {
+                    port,
+                    payload,
+                    result:
+                        circular_runtime::EnvelopeResult::Err {
+                            reason: circular_runtime::DeadLetterReason::Processing(cause),
+                            failure_point: None,
+                        },
+                    ..
+                },
+            ] = effects.as_slice()
+            else {
+                panic!("request failure must answer once: {effects:?}");
             };
-            assert_eq!(port.as_str(), ERROR_PORT_NAME);
-            assert!(
-                payload
-                    .value()
-                    .as_str()
-                    .is_some_and(|text| text.contains(tag))
-            );
+            assert_eq!(port.as_str(), "response");
+            assert_eq!(payload, &null_body());
+            assert_eq!(cause, &ProcessingCause::EffectFailed(failure));
             assert_eq!(actor.pending(), 0);
         });
     }

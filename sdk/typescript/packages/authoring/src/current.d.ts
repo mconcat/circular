@@ -1,4 +1,4 @@
-/** @packageDocumentation Stable declaration surface for the anchor-bound `circular:current` module. */
+/** @packageDocumentation Type declarations for `circular:current`, bound to a snapshot anchor. */
 
 import type { CurrentEdgeHandle, CurrentActorHandle, PublicActorSpelling } from "@circular/core";
 import type {
@@ -9,22 +9,22 @@ import type {
   CurrentScopeHandle,
 } from "./index.js";
 
-/** The union used by a generated snapshot-specific named actor export. */
+/** The union of actor handle types for a named export generated from a snapshot. */
 export type CurrentNamedActor = CurrentActorHandle<PublicActorSpelling>;
 
-/** Exact edge, scope, export, and annotation lookup for this module's snapshot anchor. */
+/** Looks up wires, scopes, exports, and annotations by exact key at this module's snapshot anchor. */
 export declare const current: CurrentLookupNamespace;
 
 /** Re-exports the generated current-actor handle family used by named actor exports. */
 export type { CurrentActorHandle };
 
-/** Re-exports the current edge handle with explicit disconnection only. */
+/** Re-exports the handle for disconnecting a current wire or replacing its options. */
 export type { CurrentEdgeHandle };
 
-/** Re-exports the closed public actor spelling union used by generated actor exports. */
+/** Re-exports the union of public actor spellings used by generated actor exports. */
 export type { PublicActorSpelling };
 
-/** Re-exports the stable current lookup namespace contract. */
+/** Re-exports the type of the snapshot's current lookup namespace. */
 export type { CurrentLookupNamespace };
 
 /** Re-exports the host record behind the fixed snapshot-specific lookup namespace. */

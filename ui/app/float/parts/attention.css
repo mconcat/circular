@@ -1,0 +1,17 @@
+.float-marks { position: absolute; inset: 0; pointer-events: none; overflow: hidden; z-index: 2147482000; }
+.float-marks .mark {
+  position: absolute; transform: translate(-50%, -50%); pointer-events: auto; cursor: pointer; white-space: nowrap;
+  display: flex; align-items: center; gap: 6px; padding: 3px 6px; border-radius: 2px;
+  font: 500 var(--fs-read)/16px var(--sans); font-variant-numeric: tabular-nums; color: var(--ink);
+  background: color-mix(in srgb, var(--paper2) 88%, transparent); box-shadow: 0 0 0 1px var(--line);
+}
+.float-marks .mark .cnt {
+  font: 500 var(--fs-term)/16px var(--mono); background: var(--ink); color: var(--paper2); border-radius: 8px;
+  min-width: 16px; height: 16px; box-sizing: border-box; display: inline-flex; align-items: center; justify-content: center; padding: 0 4px;
+}
+.float-marks .mark .mk { display: inline-flex; gap: 4px; align-items: center; }
+.float-marks .mark .mk b { font-weight: 500; color: var(--ink); }
+.float-marks .mark .mk em { font-style: normal; font-weight: 600; }
+.float-marks .mark .blk { color: var(--kt-block); }
+.float-marks .mark .hm { font: 500 var(--fs-term)/16px var(--mono); background: var(--k-hum); color: var(--hum-ink); padding: 0 4px; border-radius: 2px; }
+.float-marks .mark .hmw { color: var(--kt-hum); }

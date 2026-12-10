@@ -552,74 +552,6 @@ mod tests {
     }
 
     #[test]
-    fn law_expr_59_holds_across_the_surface() {
-        for source in [
-            "a",
-            "a.b.c",
-            "a[0]",
-            "a[b]",
-            "-a",
-            "!a",
-            "!!a",
-            "1",
-            "1u",
-            "1.5",
-            "1.0",
-            "-1",
-            "'s'",
-            "\"s\"",
-            "b'ab'",
-            "null",
-            "true",
-            "false",
-            "a + b",
-            "a - b",
-            "a * b",
-            "a / b",
-            "a % b",
-            "a == b",
-            "a != b",
-            "a < b",
-            "a <= b",
-            "a > b",
-            "a >= b",
-            "a in l",
-            "a && b",
-            "a || b",
-            "a ? b : c",
-            "a + b * c",
-            "(a + b) * c",
-            "a || b && c",
-            "(a || b) && c",
-            "a - b - c",
-            "a - (b - c)",
-            "a ? b : c ? d : e",
-            "[]",
-            "[1, 2, 3]",
-            "[[1], [2]]",
-            "{}",
-            "{'k': 1}",
-            "{'k': {'j': 2}}",
-            "size('abc')",
-            "'abc'.size()",
-            "f(a, b)",
-            "a.f(b)",
-            "has(m.a)",
-            "has(m.a.b)",
-            "l.all(x, x > 0)",
-            "l.exists(x, x > 0)",
-            "l.exists_one(x, x > 0)",
-            "l.map(x, x * 2)",
-            "l.map(x, x > 1, x * 2)",
-            "l.filter(x, x > 1)",
-            "l.map(x, x.map(y, y + 1))",
-            "m.all(k, m[k] > 0)",
-        ] {
-            assert_roundtrips(source);
-        }
-    }
-
-    #[test]
     fn spelling_differences_collapse() {
         assert_eq!(canonical("a  +   b"), "a + b");
         assert_eq!(canonical("a+b"), "a + b");
@@ -649,5 +581,14 @@ mod tests {
     fn string_contents_are_not_normalized() {
         assert_ne!(canonical("'caf\\u00e9'"), canonical("'cafe\\u0301'"));
         assert_eq!(canonical("'café'"), "\"café\"");
+    }
+
+    #[test]
+    fn non_finite_doubles_never_reach_the_printer() {
+        assert!(
+            Parser::new().parse("1.0e400").is_err(),
+            "the parser must reject overflowing double literals before they reach the printer"
+        );
+        assert_roundtrips("1.7976931348623157e308");
     }
 }

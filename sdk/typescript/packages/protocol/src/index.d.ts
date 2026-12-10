@@ -1,6 +1,11 @@
-/** @packageDocumentation Existing Circular RPC values and transport-neutral protocol ports. */
+import type { RecordsCursor } from "./internal/record-values.js";
+import type { CircularUInt } from "./value.js";
+/** @packageDocumentation Circular RPC values and transport-independent protocol interfaces. */
 
 import type * as ClosedTables from "./tables.generated.js";
+
+/** Codes specific to an unreadable daemon answer. */
+export declare const READ_FAILURE_CODES: readonly string[];
 
 declare const circularNominal: unique symbol;
 declare const queryArguments: unique symbol;
@@ -14,34 +19,34 @@ type Nominal<Base, Name extends string> = Base & {
   readonly [circularNominal]: Name;
 };
 
-/** The two logical domains used to derive a child pipeline's projected boundary port. */
+/** The direction used to derive a child pipeline’s projected boundary port. */
 export type BoundaryPortDirection = "inlet" | "outlet";
 
-/** The JavaScript carrier for one scope segment accepted by boundary-port derivation. */
+/** A JavaScript scope segment used to derive a boundary port. */
 export type BoundaryPortScopeSegment =
   | { readonly name: string }
-  | { readonly of: string; readonly key: string | bigint | boolean };
+  | { readonly of: string; readonly key: InstanceScalarKey | readonly InstanceScalarKey[] };
 
-/** The exact authored actor identity used as boundary-port derivation input. */
+/** The authored actor key used to derive a boundary port. */
 export interface BoundaryPortActorKey {
   readonly local: string;
   readonly scope: readonly BoundaryPortScopeSegment[];
 }
 
-/** Physical boundary-id codec version mirrored from the Rust protocol crate. */
+/** The codec version for physical boundary port IDs, as defined by the Rust protocol crate. */
 export declare const BOUNDARY_PORT_ID_VERSION: 1;
 
-/** Synthesized boundary-actor local codec version mirrored from the Rust protocol crate. */
+/** The Rust protocol crate’s codec version for the local name of a synthesized boundary actor. */
 export declare const SYNTH_BOUNDARY_LOCAL_VERSION: 1;
 
-/** Derives the reserved physical port spelling expected by daemon boundary admission. */
+/** Derives the reserved physical port ID the daemon expects for a boundary port. */
 export declare function deriveBoundaryPortId(
   direction: BoundaryPortDirection,
   actorKey: BoundaryPortActorKey,
   generation: bigint | number,
 ): string;
 
-/** Derives the reserved local spelling for a synthesized boundary actor. */
+/** Derives the reserved local name for a synthesized boundary actor. */
 export declare function deriveSynthBoundaryLocal(
   direction: BoundaryPortDirection,
   innerLocal: string,
@@ -58,18 +63,23 @@ export interface CircularRecord {
 
 /** The closed first-order value domain carried by declarations, events, queries, and observations. */
 export type CircularValue =
-  | undefined
   | null
   | boolean
+  | bigint
   | number
   | string
+  | Uint8Array
+  | CircularUInt
   | readonly CircularValue[]
   | CircularRecord;
 
 /** Canonical codec bytes as lowercase hexadecimal for Map keys. Throws for unencodable values. */
 export declare function valueKey(value: unknown): string;
 
-/** Canonical byte equality. Absence (undefined) equals only absence; other unencodable values equal nothing. */
+/**
+ * Compares values by their canonical bytes. Two undefined values compare equal. Any other value that
+ * cannot be encoded compares unequal to every value, including itself.
+ */
 export declare function sameValue(a: unknown, b: unknown): boolean;
 
 /** An opaque content digest; its algorithm, width, and external encoding are not fixed here. */
@@ -81,7 +91,7 @@ export type ProgramContentRevision = Nominal<string, "ProgramContentRevision">;
 /** A stable authored actor identity, distinct from a runtime incarnation. */
 export type ActorId = Nominal<string, "ActorId">;
 
-/** A stable declared edge identity derived from both endpoints and its ordinal. */
+/** A stable wire ID derived from both endpoints and the wire’s ordinal. */
 export type EdgeId = Nominal<string, "EdgeId">;
 
 /** A stable authored scope identity. */
@@ -96,16 +106,13 @@ export type ExportName = Nominal<string, "ExportName">;
 /** A stable annotation identity in its authored scope. */
 export type AnnotationId = Nominal<string, "AnnotationId">;
 
-/** A canonical top-level source binding used as visible authored actor identity. */
+/** The canonical top-level source binding that identifies the authored actor to the user. */
 export type CanonicalBindingName = Nominal<string, "CanonicalBindingName">;
 
 /** A client-chosen declaration commit identity used for durable deduplication. */
-export type CommitId = Nominal<string, "CommitId">;
+export type CommitId = Nominal<Uint8Array, "CommitId">;
 
-/** A server-issued identity for an open declaration epoch. */
-export type EpochId = Nominal<string, "EpochId">;
-
-/** A request identity unique only within the live-request set of one session. */
+/** A request ID that must be unique among active requests in the same session. */
 export type CorrelationId = Nominal<string, "CorrelationId">;
 
 /** A digest of authored state and its authoring environment. */
@@ -114,11 +121,14 @@ export type AuthoringRevision = Nominal<string, "AuthoringRevision">;
 /** A digest of executable topology and its revision-scoped authored-handle dictionary. */
 export type TopologyRevision = Nominal<string, "TopologyRevision">;
 
-/** A project-global monotonic occurrence cursor for accepted authoring commits. */
+/** A project-wide cursor that increases with each accepted authoring commit. */
 export type StructureCursor = Nominal<string, "StructureCursor">;
 
-/** The pinned declaration schema, spec set, and reification contract tuple. */
-export type AuthoringEnvironment = Nominal<string, "AuthoringEnvironment">;
+/** The declaration schema and spec set used to interpret an edit. */
+export type AuthoringEnvironment = {
+  readonly declarationSchema: Uint8Array;
+  readonly specSet: Uint8Array;
+};
 
 /** A stable project identity. */
 export type ProjectId = Nominal<Uint8Array, "ProjectId">;
@@ -126,7 +136,7 @@ export type ProjectId = Nominal<Uint8Array, "ProjectId">;
 /** A stable protocol-session identity used by records, not by envelope routing. */
 export type SessionId = Nominal<string, "SessionId">;
 
-/** Opaque 256-bit (32-byte) resumption token. No authority or textual projection. */
+/** Opaque 32-byte token issued in `HelloAck`. */
 export type SessionToken = Nominal<Uint8Array, "SessionToken">;
 
 /** A runtime actor incarnation identity, never interchangeable with an authored actor identity. */
@@ -144,10 +154,10 @@ export type LeaseToken = Nominal<string, "LeaseToken">;
 /** A logical event stamp in one execution domain. */
 export type Stamp = Nominal<string, "Stamp">;
 
-/** A positive integer whose concrete upper bound is owned by the consuming contract. */
+/** A positive integer. The contract that uses it sets the upper bound. */
 export type PositiveInteger = Nominal<number, "PositiveInteger">;
 
-/** A non-negative integer whose concrete upper bound is owned by the consuming contract. */
+/** A non-negative integer. The contract that uses it sets the upper bound. */
 export type NonNegativeInteger = Nominal<number, "NonNegativeInteger">;
 
 /** A positive dimensionless replay-speed ratio. */
@@ -158,22 +168,28 @@ export type CurrentRevision<R> =
   | { readonly kind: "Absent" }
   | { readonly kind: "At"; readonly revision: R };
 
-/** The current or expected authoring revision at an epoch boundary. */
+/** The current authoring revision of a scope, or the one an edit expects. */
 export type CurrentAuthoringRevision = CurrentRevision<AuthoringRevision>;
 
 /** The current topology revision, including the absence created by scope retirement. */
 export type CurrentTopologyRevision = CurrentRevision<TopologyRevision>;
 
-/** A complete consistency cut for a current authored-state reconstruction query. */
+/** Identifies the consistent snapshot used to reconstruct the scope’s current authored state. */
 export interface AuthoringSnapshotAnchor {
-  /** The authoring scope materialized by the query. */
+  /** The authoring scope represented by the snapshot. */
   readonly scope: ScopeId;
-  /** The authored-state revision used by mutation CAS and canonical reification. */
+  /** The authored-state revision used for compare-and-swap updates and canonical reification. */
   readonly authoringRevision: CurrentAuthoringRevision;
   /** The executable topology revision at the same consistency cut. */
   readonly topologyRevision: CurrentTopologyRevision;
   /** The subscription handoff cursor at the same consistency cut. */
   readonly cursor: StructureCursor;
+  /**
+   * The 32-byte project ID of the pipeline that returned the snapshot. The `cursor` is local to that
+   * pipeline. Pass this project ID with the cursor to `authoring-commits`. A session for another
+   * pipeline rejects it with code 42.
+   */
+  readonly project: Uint8Array;
   /** The exact environment required to interpret every returned command. */
   readonly environment: AuthoringEnvironment;
 }
@@ -181,8 +197,9 @@ export interface AuthoringSnapshotAnchor {
 /** A machine-readable diagnostic code allocated by one declared emission site. */
 export type DiagnosticCode = Nominal<number, "DiagnosticCode">;
 
-/** The closed reason taxonomy for normal protocol rejection. */
+/** Local validation reasons and daemon reasons from the generated closed table. */
 export type RejectionReason =
+  | (typeof ClosedTables.RejectionReason)[number]["name"]
   | "Malformed"
   | "Unnegotiated"
   | "RoleInsufficient"
@@ -224,7 +241,7 @@ export type PlanTarget =
   | { readonly kind: "Export"; readonly exportName: ExportName }
   | { readonly kind: "Annotation"; readonly annotation: AnnotationId };
 
-/** The closed diagnostic-location union; it excludes internal indexes and stack frames. */
+/** A diagnostic location. The allowed locations exclude internal indexes and stack frames. */
 export type DiagnosticSite =
   | { readonly kind: "SourceSpan"; readonly span: SourceSpan }
   | { readonly kind: "EnvelopePath"; readonly path: EnvelopePath }
@@ -242,7 +259,7 @@ export interface Diagnostic {
   readonly at: DiagnosticSite | null;
 }
 
-/** A successfully accepted response value. */
+/** The result of a successful protocol operation. */
 export interface Accepted<T> {
   /** The success discriminant. */
   readonly status: "accepted";
@@ -250,96 +267,28 @@ export interface Accepted<T> {
   readonly value: T;
 }
 
-/** A normal rejected response value; it is never delivered through an exception-only channel. */
+/** A protocol rejection returned as a result. Callers can inspect its reason and diagnostics. */
 export interface Rejected {
   /** The rejection discriminant. */
   readonly status: "rejected";
-  /** The closed reason that determines the caller's next action. */
+  /** A local validation reason, or the daemon reason named in the answering partition. */
   readonly reason: RejectionReason;
   /** Every diagnostic emitted at the first failing validation stage. */
   readonly diagnostics: NonEmptyReadonlyArray<Diagnostic>;
 }
 
-/** The normal return channel for a protocol operation. */
+/** The accepted or rejected result of a protocol operation. */
 export type Result<T, R extends Rejected = Rejected> = Accepted<T> | R;
 
 /** The nine protocol partitions. */
-export type Partition =
-  | "SessionMechanics"
-  | "Declaration"
-  | "Query"
-  | "Subscription"
-  | "EventInjection"
-  | "LedgerTransition"
-  | "ReplayControl"
-  | "Experimental"
-  | "Lifecycle";
+export type Partition = (typeof ClosedTables.Partition)[number]["name"];
 
 /** The complete stable verb union, excluding dynamically negotiated experimental verbs. */
-export type StableVerb =
-  | "Hello"
-  | "HelloAck"
-  | "Goodbye"
-  | "BeginEpoch"
-  | "ValidateEpoch"
-  | "CommitEpoch"
-  | "AbortEpoch"
-  | "UpsertActor"
-  | "RetireActor"
-  | "UpsertEdge"
-  | "RetireEdge"
-  | "UpsertScope"
-  | "RetireScope"
-  | "MoveToScope"
-  | "UpsertExportMount"
-  | "RetireExportMount"
-  | "UpsertAnnotation"
-  | "RetireAnnotation"
-  | "SetPresentation"
-  | "SetFlags"
-  | "UpsertTemplate"
-  | "RetireTemplate"
-  | "CommandResult"
-  | "Query"
-  | "QueryResult"
-  | "QueryClose"
-  | "Subscribe"
-  | "SubscribeAck"
-  | "Credit"
-  | "Unsubscribe"
-  | "Frame"
-  | "SubscriptionEnded"
-  | "Inject"
-  | "InjectAck"
-  | "ApprovalDecide"
-  | "SetObservationControl"
-  | "TransitionResult"
-  | "SetAgentHarness"
-  | "ReplayStart"
-  | "ReplayRewind"
-  | "ReplayEnd"
-  | "ReplayResult"
-  | "Resume"
-  | "Pause"
-  | "LifecycleResult";
+export type StableVerb = (typeof ClosedTables.StableVerb)[number]["name"];
 
 /** The closed verb subset owned by each stable partition. */
-export type PartitionVerb<P extends Partition> =
-  P extends "SessionMechanics" ? "Hello" | "HelloAck" | "Goodbye"
-    : P extends "Declaration" ?
-        | "BeginEpoch" | "ValidateEpoch" | "CommitEpoch" | "AbortEpoch"
-        | "UpsertActor" | "RetireActor" | "UpsertEdge" | "RetireEdge"
-        | "UpsertScope" | "RetireScope" | "MoveToScope" | "UpsertExportMount" | "RetireExportMount"
-        | "UpsertAnnotation" | "RetireAnnotation" | "SetPresentation" | "SetFlags"
-        | "UpsertTemplate" | "RetireTemplate" | "CommandResult"
-      : P extends "Query" ? "Query" | "QueryResult" | "QueryClose"
-        : P extends "Subscription" ?
-            "Subscribe" | "SubscribeAck" | "Credit" | "Unsubscribe" | "Frame" | "SubscriptionEnded"
-          : P extends "EventInjection" ? "Inject" | "InjectAck"
-            : P extends "LedgerTransition" ? "ApprovalDecide" | "SetObservationControl" | "TransitionResult" | "SetAgentHarness"
-              : P extends "ReplayControl" ? "ReplayStart" | "ReplayRewind" | "ReplayEnd" | "ReplayResult"
-                : P extends "Lifecycle" ? "Resume" | "Pause" | "LifecycleResult"
-                  : string;
+export type PartitionVerb<P extends Partition> = P extends "Experimental" ? string
+  : Extract<(typeof ClosedTables.StableVerb)[number], { readonly partition: P }>["name"];
 
 /** A transport-independent envelope with no embedded session, time, or sender field. */
 export interface Envelope<
@@ -364,7 +313,10 @@ export type ProtocolVersion = Nominal<number, "ProtocolVersion">;
 /** A negotiated partition minor version. */
 export type ProtocolMinor = Nominal<number, "ProtocolMinor">;
 
-/** The per-partition feature proposal or negotiated meet. */
+/**
+ * The caller’s proposed minor versions by partition, or the versions agreed during negotiation. Each
+ * shared partition uses the lower of the two supported versions.
+ */
 export type FeatureSet = ReadonlyMap<Partition, ProtocolMinor>;
 
 /** The closed set of roles that may be requested and then independently established. */
@@ -373,7 +325,14 @@ export type SessionRole =
   | { readonly kind: "Writer"; readonly scope: ScopeId }
   | { readonly kind: "Operator" };
 
+/** The fixed authority target selected when a session opens. */
+export type SessionTarget =
+  | { readonly kind: 'Daemon' }
+  | { readonly kind: 'Pipeline'; readonly project: Uint8Array };
+
+/** The only request payload for opening a session. Session resumption is unsupported. */
 export interface Hello {
+  readonly target: SessionTarget;
   /** The non-negotiated protocol major version. */
   readonly protocolVersion: ProtocolVersion;
   /** The caller's per-partition feature proposal. */
@@ -382,11 +341,12 @@ export interface Hello {
   readonly requestedRoles: ReadonlySet<SessionRole>;
 }
 
-/** The accepted half of a session-establishment response. */
+/** The response to a successful session establishment request. */
 export interface Established {
+  readonly target: SessionTarget;
   /** The agreed protocol major version. */
   readonly protocolVersion: ProtocolVersion;
-  /** The negotiated per-partition feature meet. */
+  /** The lower of the two proposed minor versions for each partition supported by both sides. */
   readonly features: FeatureSet;
   /** Roles actually established by the engine. */
   readonly roles: ReadonlySet<SessionRole>;
@@ -396,7 +356,7 @@ export interface Established {
   readonly token: SessionToken;
 }
 
-/** An explicit graceful session-close payload with no hidden cancellation semantics. */
+/** A request to close the session gracefully. It does not implicitly cancel operations. */
 export interface Goodbye {
   /** The session-mechanics verb discriminant. */
   readonly kind: "Goodbye";
@@ -405,114 +365,83 @@ export interface Goodbye {
 /** The canonical local source key of a child authored scope. */
 export type ScopeName = Nominal<string, "ScopeName">;
 
-export type InstanceScalarKey =
-  | { readonly kind: "Text"; readonly value: string }
-  | { readonly kind: "Int"; readonly value: bigint }
-  | { readonly kind: "Bool"; readonly value: boolean };
-
 /**
- * One segment of a scope identity — a closed sum, not a name.
- *
- * The wire carries it as `[1, name]` or `[2, of, key]`. This was a plain nominal
- * string, which could not express the instance arm at all; the wire codec on this side already
- * carried both arms, so the declaration surface was the last place that disagreed.
+ * A scalar instance key excludes floating-point values, including `NaN` and signed zero, so that each
+ * identity has a unique byte encoding.
  */
-export type ScopeSegment =
-  | { readonly name: ScopeName }
-  | { readonly of: ScopeName; readonly key: InstanceScalarKey | readonly InstanceScalarKey[] };
+export type InstanceScalarKey = string | bigint | boolean;
 
 /**
- * Whether a declared scope stands up when it is declared or waits to be instantiated.
- *
- * `Template` is a prototype: declaring it stands nothing up, and a `ScopeSegment` instance arm
- * naming it is what does.
+ * A scope segment identifies a name or an instance. Its wire representation is `[1, name]` or
+ * `[2, of, key]`, respectively.
+ */
+export type ScopeSegment = BoundaryPortScopeSegment;
+
+/**
+ * A concrete scope is instantiated when declared. A `Template` is instantiated only when a
+ * `ScopeSegment` names an instance of it.
  */
 export type ScopeRole = "Concrete" | "Template";
 
-/** One boundary binding — an outer port name and the inner actor port it reaches. */
-export interface ScopeBinding<D extends DeclarationAddressDomain> {
-  /** The actor and port inside the scope. */
-  readonly inner: PortEndpoint<D>;
-  /** The name the container side calls this binding. */
-  readonly outer: PortId;
-}
-
 /**
- * The scope's boundary ports — the only path between inside and outside.
- *
- * Each direction is keyed by the **outer** port name, so canonical order is that name's raw UTF-8
- * byte order and a repeated outer name is unrepresentable rather than diagnosable. It is not the
- * encoded order of the whole binding record: a length prefix compares first, which would put
- * `tick` before `event` on the wire and `event` before `tick` after any receiver rebuilt the map
- * — a round trip that does not close.
+ * The scope declaration carried by `UpsertScope`. Actors, wires and child scopes have their own
+ * declarations with addresses under this scope.
  */
-export interface ScopeBoundary<D extends DeclarationAddressDomain> {
-  /** Arrivals from the container, by outer name. */
-  readonly inlets: readonly ScopeBinding<D>[];
-  /** Emissions to the container, by outer name. */
-  readonly outlets: readonly ScopeBinding<D>[];
-}
-
-/**
- * What `UpsertScope` carries.
- *
- * The scope's contents are not here. Actors, edges and child scopes are ordinary declarations
- * whose scope address happens to sit under this one.
- */
-export interface ScopeDeclaration<D extends DeclarationAddressDomain> {
-  /** How the contents become real. */
+export interface ScopeDeclaration {
+  /** When the scope’s contents are instantiated. */
   readonly role: ScopeRole;
-  /** Where inside meets outside. */
-  readonly boundary: ScopeBoundary<D>;
 }
 
 /** A daemon catalog actor type name. */
 export type ActorTypeId = Nominal<string, "ActorTypeId">;
 
-/** The three complete runtime switches stored on each authored actor. */
+/** The three runtime flags stored on each authored actor. */
 export interface ActorFlags {
   /** Whether actor computation is bypassed. */
   readonly bypass: boolean;
-  /** Whether router acceptance of actor emissions is muted. */
+  /** Whether the actor suppresses ordinary emissions. Error emissions still pass through. */
   readonly mute: boolean;
   /** Whether the actor stops consuming inputs. */
   readonly pause: boolean;
 }
 
-/** The full normalized semantic declaration carried by an upserted actor. */
+/** The complete normalized declaration supplied when an actor is upserted. */
 export interface ActorDeclaration {
   /** The daemon catalog actor type name. */
   readonly actorType: ActorTypeId;
   /** The normalized first-order configuration value. */
   readonly config: CircularValue;
-  /** The complete resolved live flag set. */
-  readonly flags: ActorFlags;
+  /** Slots holding the last emission from a declared outlet. */
+  readonly configRefs?: readonly {
+    readonly slot: readonly string[];
+    readonly from: { readonly actor: { readonly scope: readonly ScopeSegment[]; readonly local: string }; readonly port: string };
+  }[];
 }
 
-/** The two shedding choices available to best-effort edge delivery. */
+/** Which delivery to drop when a best-effort wire reaches capacity. */
 export type ShedPolicy = "DropNewest" | "DropOldest";
 
-/** The closed edge-delivery policy union. */
+/** The delivery policies available for a wire. */
 export type DeliveryPolicy =
   | { readonly mode: "BestEffort"; readonly onFull: ShedPolicy }
   | "Lossless"
   | "Durable";
 
-/** Full delivery and capacity policy for a declared edge. */
+/** The delivery policy and capacity for a declared wire. */
 export interface WirePolicy {
   /** The delivery behavior used when accepted work reaches capacity. */
   readonly delivery: DeliveryPolicy;
-  /** Optional positive outstanding-delivery capacity. */
+  /** An optional positive limit on the number of outstanding deliveries. */
   readonly capacity?: bigint;
 }
 
-/** Declared delay in rational seconds; reduction is checked by daemon admission. */
+/** The declared delay in seconds, expressed as a fraction. The daemon checks that the fraction is in lowest terms. */
 export interface DeclaredDelay {
   readonly num: bigint;
   readonly den: bigint;
 }
 
-/** The full mutable attributes of a declared edge, excluding identity. */
+/** The kind and configuration of one wire preprocessing step. */
 export interface PreprocessStep {
   /** The closed table `PreprocessKind` from `@circular/protocol/tables`. */
   readonly kind: (typeof ClosedTables.PreprocessKind)[number];
@@ -520,137 +449,117 @@ export interface PreprocessStep {
 }
 
 export interface EdgeAttributes {
+  /** The inlet’s preprocessing steps, in order. Omitting this field gives an empty chain. */
   readonly preprocess?: readonly PreprocessStep[];
   /** Declared physical delay in rational seconds, including zero. */
   readonly delay: DeclaredDelay;
-  /** Delivery and capacity behavior copied at router acceptance. */
+  /** The delivery policy and capacity the receiving inlet applies to this wire. */
   readonly policy: WirePolicy;
 }
 
-/** The six address carriers varied by declaration context. */
+/** Addressed declaration targets and embedded identities. */
 export interface DeclarationAddressDomain {
-  /** The actor-address carrier. */
+  /** The embedded actor identity. */
+  readonly actorKey: BoundaryPortActorKey;
+  /** The representation of an actor address in this domain. */
   readonly actor: unknown;
-  /** The edge-address carrier. */
+  /** The representation of a wire address in this domain. */
   readonly edge: unknown;
-  /** The scope-address carrier. */
+  /** The representation of a scope address in this domain. */
   readonly scope: unknown;
-  /** The export-mount-address carrier. */
+  /** The representation of an export mount address in this domain. */
   readonly exportMount: unknown;
-  /** The annotation-address carrier. */
+  /** The representation of an annotation address in this domain. */
   readonly annotation: unknown;
-  /** The presentation-owner-address carrier. */
+  /** The representation of a presentation owner address in this domain. */
   readonly presentationOwner: unknown;
 }
 
-/** An epoch-local forward reference to an actor that may not yet have been declared. */
-export type EpochActorReference = Nominal<string, "EpochActorReference">;
-
-/** An epoch-local forward reference to a declared edge. */
-export type EpochEdgeReference = Nominal<string, "EpochEdgeReference">;
-
-/** An epoch-local forward reference to an authored scope. */
-export type EpochScopeReference = Nominal<string, "EpochScopeReference">;
-
-/** An epoch-local forward reference to an export mount. */
-export type EpochExportReference = Nominal<string, "EpochExportReference">;
-
-/** An epoch-local forward reference to an annotation. */
-export type EpochAnnotationReference = Nominal<string, "EpochAnnotationReference">;
-
 /** An absolute export-mount identity that includes its authored scope. */
-export type AbsoluteExportAddress = Nominal<string, "AbsoluteExportAddress">;
+export type AbsoluteExportAddress = AbsoluteAddressDomain["exportMount"];
 
 /** An absolute annotation identity that includes its authored scope. */
-export type AbsoluteAnnotationAddress = Nominal<string, "AbsoluteAnnotationAddress">;
+export type AbsoluteAnnotationAddress = AbsoluteAddressDomain["annotation"];
 
-/** A scope-relative actor address rooted at the snapshot's synthetic root. */
-export type RelativeActorAddress = Nominal<string, "RelativeActorAddress">;
+/** An address for an actor, relative to the snapshot’s synthetic root. */
+export type RelativeActorAddress = RelativeAddressDomain["actor"];
 
-/** A scope-relative edge address rooted at the snapshot's synthetic root. */
-export type RelativeEdgeAddress = Nominal<string, "RelativeEdgeAddress">;
+/** An address for a wire, relative to the snapshot’s synthetic root. */
+export type RelativeEdgeAddress = RelativeAddressDomain["edge"];
 
-/** A scope-relative scope address rooted at the snapshot's synthetic root. */
-export type RelativeScopeAddress = Nominal<string, "RelativeScopeAddress">;
+/** An address for a scope, relative to the snapshot’s synthetic root. */
+export type RelativeScopeAddress = RelativeAddressDomain["scope"];
 
-/** A scope-relative export-mount address rooted at the snapshot's synthetic root. */
-export type RelativeExportAddress = Nominal<string, "RelativeExportAddress">;
+/** An address for an export mount, relative to the snapshot’s synthetic root. */
+export type RelativeExportAddress = RelativeAddressDomain["exportMount"];
 
-/** A scope-relative annotation address rooted at the snapshot's synthetic root. */
-export type RelativeAnnotationAddress = Nominal<string, "RelativeAnnotationAddress">;
+/** An address for an annotation, relative to the snapshot’s synthetic root. */
+export type RelativeAnnotationAddress = RelativeAddressDomain["annotation"];
 
 export type PresentationOwner<A, N> = { readonly actor: A; readonly annotation?: never } | { readonly annotation: N; readonly actor?: never };
 
-/** Live mutation addresses, permitting stable identities and epoch-local forward references. */
-export interface EpochAddressDomain extends DeclarationAddressDomain {
-  readonly actor: ActorId | EpochActorReference;
-  readonly edge: EdgeId | EpochEdgeReference;
-  readonly scope: ScopeId | EpochScopeReference;
-  readonly exportMount: AbsoluteExportAddress | EpochExportReference;
-  readonly annotation: AbsoluteAnnotationAddress | EpochAnnotationReference;
-  readonly presentationOwner: PresentationOwner<ActorId | EpochActorReference, AbsoluteAnnotationAddress | EpochAnnotationReference>;
+type Address<Arm, Key> = { readonly arm: Arm; readonly value: Key };
+type EdgeKey = {
+  readonly from: PortEndpoint<DeclarationAddressDomain>;
+  readonly to: PortEndpoint<DeclarationAddressDomain>;
+  readonly ordinal: number;
+};
+
+interface AddressDomain<Arm extends "absolute" | "relative"> extends DeclarationAddressDomain {
+  readonly actor: Address<Arm, BoundaryPortActorKey>;
+  readonly edge: Address<Arm, EdgeKey>;
+  readonly scope: Address<Arm, BoundaryPortActorKey["scope"]>;
+  readonly exportMount: Address<Arm, BoundaryPortActorKey>;
+  readonly annotation: Address<Arm, BoundaryPortActorKey>;
+  readonly presentationOwner: PresentationOwner<this["actor"], this["annotation"]>;
 }
 
-/** Accepted-history addresses with only stable absolute identities. */
-export interface AbsoluteAddressDomain extends DeclarationAddressDomain {
-  readonly actor: ActorId;
-  readonly edge: EdgeId;
-  readonly scope: ScopeId;
-  readonly exportMount: AbsoluteExportAddress;
-  readonly annotation: AbsoluteAnnotationAddress;
-  readonly presentationOwner: PresentationOwner<ActorId, AbsoluteAnnotationAddress>;
-}
+/** Mutation and accepted-history targets carry their full identity. */
+export interface AbsoluteAddressDomain extends AddressDomain<"absolute"> {}
 
-/** Snapshot addresses relative to one queried authoring scope. */
-export interface RelativeAddressDomain extends DeclarationAddressDomain {
-  readonly actor: RelativeActorAddress;
-  readonly edge: RelativeEdgeAddress;
-  readonly scope: RelativeScopeAddress;
-  readonly exportMount: RelativeExportAddress;
-  readonly annotation: RelativeAnnotationAddress;
-  readonly presentationOwner: PresentationOwner<RelativeActorAddress, RelativeAnnotationAddress>;
-}
+/** Snapshot targets are relative to the queried scope. */
+export interface RelativeAddressDomain extends AddressDomain<"relative"> {}
 
 /** A typed actor port endpoint in one declaration address domain. */
 export interface PortEndpoint<D extends DeclarationAddressDomain> {
-  /** The domain-bound actor address. */
-  readonly actor: D["actor"];
+  /** The embedded actor identity. */
+  readonly actor: D["actorKey"];
   /** The specification-owned port identity. */
-  readonly port: PortId;
+  readonly port: string;
 }
 
-/** A full declared edge value whose key is derived from both endpoints and ordinal. */
+/** A declared wire and its attributes. Both endpoints and the ordinal determine its key. */
 export interface EdgeDeclaration<D extends DeclarationAddressDomain> {
   /** The source endpoint. */
   readonly from: PortEndpoint<D>;
   /** The target endpoint. */
   readonly to: PortEndpoint<D>;
-  /** The explicit identity component for parallel edges. */
+  /** The ordinal that distinguishes parallel wires with the same endpoints. */
   readonly ordinal: NonNegativeInteger;
-  /** The full normalized edge attributes, under the wire key `attrs`. */
+  /** The complete normalized wire attributes, encoded under the key `attrs`. */
   readonly attrs: EdgeAttributes;
 }
 
 /** A write-capable child input boundary reference used only by an export request role. */
 export interface BoundaryPortReference<D extends DeclarationAddressDomain> {
   /** The child boundary actor. */
-  readonly actor: D["actor"];
+  readonly actor: D["actorKey"];
   /** The exact child input's internal outlet. */
-  readonly port: PortId;
+  readonly port: string;
 }
 
 /** A read-only observed port reference used by non-request export roles. */
 export interface ObservedPortReference<D extends DeclarationAddressDomain> {
   /** The observed authored actor. */
-  readonly actor: D["actor"];
+  readonly actor: D["actorKey"];
   /** The observed output port. */
-  readonly port: PortId;
+  readonly port: string;
 }
 
 /** An opaque registered operation declaration attached to one export surface. */
 export type OperationDeclaration = Nominal<string, "OperationDeclaration">;
 
-/** The fixed partial role map of one export surface. */
+/** The fixed set of roles for an export surface. Each binding is optional. */
 export interface ExportRoleBindings<D extends DeclarationAddressDomain> {
   /** Optional writable child input boundary. */
   readonly request: BoundaryPortReference<D> | null;
@@ -668,9 +577,11 @@ export interface ExportMountDeclaration<D extends DeclarationAddressDomain> {
   readonly roles: ExportRoleBindings<D>;
   /** Optional operations declared for the surface as a whole. */
   readonly operations: OperationDeclaration | null;
+  /** The complete builder tree as a core Value. Omit this field to remove the tree. An explicit Null is preserved. */
   readonly surface?: CircularValue;
 }
 
+/** A signed integer layout coordinate: one wire integer is one layout unit. */
 export type LayoutCoordinate = Nominal<number, "LayoutCoordinate">;
 
 /** An absolute authored point in a parent scope's coordinate system, in layout units. */
@@ -684,21 +595,21 @@ export interface Point {
 /** A non-negative authored size in logical layout units. */
 export interface Size {
   /** Width in logical layout units. */
-  readonly width: LayoutCoordinate;
+  readonly w: NonNegativeInteger;
   /** Height in logical layout units. */
-  readonly height: LayoutCoordinate;
+  readonly h: NonNegativeInteger;
 }
 
 /** An authored board-grid position and extent. */
 export interface BoardPlacement {
   /** Zero-based board column. */
-  readonly column: NonNegativeInteger;
+  readonly col: NonNegativeInteger;
   /** Zero-based board row. */
   readonly row: NonNegativeInteger;
   /** Positive column span. */
-  readonly width: PositiveInteger;
+  readonly w: PositiveInteger;
   /** Positive row span. */
-  readonly height: PositiveInteger;
+  readonly h: PositiveInteger;
 }
 
 /** A canonical presentation group name. */
@@ -707,17 +618,17 @@ export type GroupName = Nominal<string, "GroupName">;
 /** A registered static view selection name. */
 export type ViewKind = Nominal<string, "ViewKind">;
 
-/** A relative horizontal or vertical placement relationship. */
-export type RelativeRelation = "RightOf" | "LeftOf" | "Above" | "Below";
+/** Placement before or after the target actor. */
+export type RelativeRelation = (typeof ClosedTables.Relation)[number]["name"];
 
 /** A same-axis alignment relationship. */
-export type AlignmentAxis = "Top" | "Bottom" | "Left" | "Right";
+export type AlignmentAxis = (typeof ClosedTables.Axis)[number]["name"];
 
-/** The closed authored anchor union consumed by layout. */
+/** The allowed layout anchors for an authored presentation. */
 export type PresentationAnchor<D extends DeclarationAddressDomain> =
-  | { readonly kind: "Flow" }
-  | { readonly kind: "Relative"; readonly target: D["actor"]; readonly relation: RelativeRelation }
-  | { readonly kind: "Align"; readonly target: D["actor"]; readonly axis: AlignmentAxis };
+  | "Flow"
+  | { readonly kind: "Relative"; readonly target: D["actorKey"]; readonly relation: RelativeRelation }
+  | { readonly kind: "Align"; readonly target: D["actorKey"]; readonly axis: AlignmentAxis };
 
 /** A full normalized actor presentation value; null denotes explicit field absence. */
 export interface Presentation<D extends DeclarationAddressDomain> {
@@ -725,7 +636,7 @@ export interface Presentation<D extends DeclarationAddressDomain> {
   readonly label: string | null;
   /** Optional adjacency group. */
   readonly group: GroupName | null;
-  /** Optional relative or flow anchor. */
+  /** Optional Flow, Relative or Align anchor. */
   readonly anchor: PresentationAnchor<D> | null;
   /** Optional fixed authored point. */
   readonly fixed: Point | null;
@@ -739,68 +650,51 @@ export interface Presentation<D extends DeclarationAddressDomain> {
   readonly collapsed: boolean;
 }
 
-/** The two annotation kinds outside executable graph semantics. */
-export type AnnotationKind = "Note" | "Backdrop";
+/** The annotation kinds outside executable graph semantics. */
+export type AnnotationKind = (typeof ClosedTables.AnnotationKind)[number]["name"];
 
-/** Authored annotation placement in logical layout units. */
-export interface AnnotationPlacement {
-  /** The annotation's top-left point. */
-  readonly origin: Point;
-  /** The annotation's explicit size. */
-  readonly size: Size;
-}
-
-/** A full annotation value replaced by one annotation upsert. */
+/**
+ * An annotation upsert replaces the entire annotation. The protocol defines no placement value for
+ * annotations, and the encoder rejects a `placement` key.
+ */
 export interface AnnotationDeclaration<D extends DeclarationAddressDomain> {
   /** The closed annotation kind. */
   readonly kind: AnnotationKind;
-  /** Authored actor references used by the annotation. */
-  readonly references: ReadonlySet<D["actor"]>;
-  /** The annotation's own placement intent. */
-  readonly placement: AnnotationPlacement;
+  /**
+   * The set of actors this annotation refers to. The encoder sorts the references canonically and
+   * rejects duplicates.
+   */
+  readonly refs: readonly D["actorKey"][];
   /** Static annotation text. */
   readonly body: string;
 }
 
-/** Opens a declaration candidate against an explicit revision and environment. */
-export interface BeginEpochCommand<D extends DeclarationAddressDomain = EpochAddressDomain> {
+/**
+ * An `Edit` message contains the target scope, a client-chosen key, an optional precondition, the
+ * environment and the ordered content commands.
+ */
+export interface EditCommand<D extends DeclarationAddressDomain = AbsoluteAddressDomain> {
   /** The declaration tag. */
-  readonly kind: "BeginEpoch";
-  /** The target authored scope. */
-  readonly scope: D["scope"];
-  /** The client-chosen durable deduplication identity. */
+  readonly kind: Exclude<(typeof ClosedTables.DeclarationCommand)[number], (typeof ClosedTables.ContentKind)[number]>;
+  /**
+   * The edited scope, expressed as a list of segments from the root. Both `authoring-snapshot` and
+   * `authoring.edit-admission` use this format.
+   */
+  readonly scope: readonly ScopeSegment[];
+  /**
+   * The client-chosen key recorded with this commit. Submitting the same edit again with the same key
+   * returns the original response.
+   */
   readonly commitId: CommitId;
-  /** The mandatory authoring CAS baseline. */
-  readonly expectedRevision: CurrentAuthoringRevision;
-  /** The mandatory environment CAS baseline. */
+  /** The authoring revision the edit expects. Without it the edit carries no precondition. */
+  readonly expectedRevision?: CurrentAuthoringRevision;
+  /** The authoring environment the commands were lowered under. */
   readonly expectedEnvironment: AuthoringEnvironment;
+  /** The content commands, in order. */
+  readonly commands: readonly DeclarationContentCommand<D>[];
 }
 
-/** Requests validation without closing an open declaration epoch. */
-export interface ValidateEpochCommand {
-  /** The declaration tag. */
-  readonly kind: "ValidateEpoch";
-  /** The open epoch to validate. */
-  readonly epoch: EpochId;
-}
-
-/** Requests atomic commit of an open declaration epoch. */
-export interface CommitEpochCommand {
-  /** The declaration tag. */
-  readonly kind: "CommitEpoch";
-  /** The open epoch to commit. */
-  readonly epoch: EpochId;
-}
-
-/** Discards an open candidate without changing live authored state. */
-export interface AbortEpochCommand {
-  /** The declaration tag. */
-  readonly kind: "AbortEpoch";
-  /** The open epoch to discard. */
-  readonly epoch: EpochId;
-}
-
-/** Replaces one actor key with a complete normalized declaration. */
+/** Replaces the declaration at the actor key with a complete normalized declaration. */
 export interface UpsertActorCommand<D extends DeclarationAddressDomain> {
   /** The declaration tag. */
   readonly kind: "UpsertActor";
@@ -818,32 +712,29 @@ export interface RetireActorCommand<D extends DeclarationAddressDomain> {
   readonly actor: D["actor"];
 }
 
-/** Replaces one declared edge key with a complete normalized value. */
+/** Replaces the value at the wire key with a complete normalized declaration. */
 export interface UpsertEdgeCommand<D extends DeclarationAddressDomain> {
   /** The declaration tag. */
   readonly kind: "UpsertEdge";
-  /** The domain-bound edge key. */
+  /** The wire key in this address domain. */
   readonly edge: D["edge"];
-  /** The complete normalized edge value. */
+  /** The complete normalized wire value. */
   readonly declaration: EdgeDeclaration<D>;
 }
 
-/** Explicitly disconnects and retires one declared edge. */
+/** Disconnects and retires the declared wire. */
 export interface RetireEdgeCommand<D extends DeclarationAddressDomain> {
   /** The declaration tag. */
   readonly kind: "RetireEdge";
-  /** The domain-bound edge key to retire. */
+  /** The key of the wire to retire, in this address domain. */
   readonly edge: D["edge"];
 }
 
 /**
- * Replaces one scope with its complete declared value — the same grammar as `UpsertActor`.
- *
- * **Instantiation is this command.** An address ending in an instance segment is this command's
- * ordinary domain rather than something it refuses, which is what lets stage one of
- * self-modification add no mutation machinery of its own. The declaration such a command carries
- * is empty: the prototype owns the boundary, and repeating it per cell would put one fact in two
- * places.
+ * Replaces the complete declaration at a scope address, just as `UpsertActor` does for an actor. To
+ * instantiate a scope, use an address ending in an instance segment. The same command handles
+ * instantiation during self-modification. The declaration contains only the role. The daemon derives
+ * the boundary from the child program.
  */
 export interface UpsertScopeCommand<D extends DeclarationAddressDomain> {
   /** The declaration tag. */
@@ -851,14 +742,12 @@ export interface UpsertScopeCommand<D extends DeclarationAddressDomain> {
   /** The scope's own address. */
   readonly scope: D["scope"];
   /** The complete normalized scope value. */
-  readonly declaration: ScopeDeclaration<D>;
+  readonly declaration: ScopeDeclaration;
 }
 
 /**
- * Retires one scope and its subtree.
- *
- * It carries no declaration — retirement names its target, and the value that stood there
- * already says what was removed.
+ * Retires a scope and its subtree. Supply only the target address. Its existing declaration
+ * identifies what is removed.
  */
 export interface RetireScopeCommand<D extends DeclarationAddressDomain> {
   /** The declaration tag. */
@@ -871,7 +760,7 @@ export interface RetireScopeCommand<D extends DeclarationAddressDomain> {
 export interface MoveToScopeCommand<D extends DeclarationAddressDomain> {
   /** The declaration tag. */
   readonly kind: "MoveToScope";
-  /** The domain-bound actor addresses to move; an empty list is structurally well formed. */
+  /** The actor addresses to move, in this address domain. An empty list is valid at the structural level. */
   readonly actors: readonly D["actor"][];
   /** The existing destination scope. */
   readonly target: D["scope"];
@@ -913,14 +802,14 @@ export interface RetireAnnotationCommand<D extends DeclarationAddressDomain> {
   readonly annotation: D["annotation"];
 }
 
-/** Replaces an actor's complete normalized presentation value. */
+/** Changes only supplied presentation axes; null clears an optional axis. */
 export interface SetPresentationCommand<D extends DeclarationAddressDomain> {
   /** The declaration tag. */
   readonly kind: "SetPresentation";
   /** The domain-bound presentation owner. */
   readonly owner: D["presentationOwner"];
-  /** The complete normalized presentation value. */
-  readonly presentation: Presentation<D>;
+  /** Omitted fields keep their values from the current presentation. */
+  readonly presentation: Partial<Presentation<D>>;
 }
 
 /** Sets the complete closed live-flag value for one actor. */
@@ -933,6 +822,7 @@ export interface SetFlagsCommand<D extends DeclarationAddressDomain> {
   readonly flags: ActorFlags;
 }
 
+/** Compacted Template declarations sent through the Declaration partition, with addresses relative to the root. */
 export interface UpsertTemplateCommand {
   readonly kind: "UpsertTemplate";
   readonly name: string;
@@ -943,37 +833,38 @@ export interface RetireTemplateCommand {
   readonly name: string;
 }
 
-/** The shared declaration command union used by live mutation, accepted history, and reconstruction. */
-export type DeclarationCommand<D extends DeclarationAddressDomain> =
-  | BeginEpochCommand<D>
-  | ValidateEpochCommand
-  | CommitEpochCommand
-  | AbortEpochCommand
-  | UpsertActorCommand<D>
-  | RetireActorCommand<D>
-  | UpsertEdgeCommand<D>
-  | RetireEdgeCommand<D>
-  | UpsertScopeCommand<D>
-  | RetireScopeCommand<D>
-  | MoveToScopeCommand<D>
-  | UpsertExportMountCommand<D>
-  | RetireExportMountCommand<D>
-  | UpsertAnnotationCommand<D>
-  | RetireAnnotationCommand<D>
-  | SetPresentationCommand<D>
-  | SetFlagsCommand<D>
-  | UpsertTemplateCommand
-  | RetireTemplateCommand;
+/**
+ * The shared declaration command union used by live mutation, accepted history, and reconstruction:
+ * one command per generated `DeclarationCommand` name.
+ */
+export type DeclarationCommand<D extends DeclarationAddressDomain> = {
+  readonly Edit: EditCommand<D>;
+  readonly UpsertActor: UpsertActorCommand<D>;
+  readonly RetireActor: RetireActorCommand<D>;
+  readonly UpsertEdge: UpsertEdgeCommand<D>;
+  readonly RetireEdge: RetireEdgeCommand<D>;
+  readonly UpsertScope: UpsertScopeCommand<D>;
+  readonly RetireScope: RetireScopeCommand<D>;
+  readonly MoveToScope: MoveToScopeCommand<D>;
+  readonly UpsertExportMount: UpsertExportMountCommand<D>;
+  readonly RetireExportMount: RetireExportMountCommand<D>;
+  readonly UpsertAnnotation: UpsertAnnotationCommand<D>;
+  readonly RetireAnnotation: RetireAnnotationCommand<D>;
+  readonly SetPresentation: SetPresentationCommand<D>;
+  readonly SetFlags: SetFlagsCommand<D>;
+  readonly UpsertTemplate: UpsertTemplateCommand;
+  readonly RetireTemplate: RetireTemplateCommand;
+}[(typeof ClosedTables.DeclarationCommand)[number]];
 
-/** The content-command subset admitted between epoch brackets. */
+/** The content commands an edit can contain. */
 export type DeclarationContentCommand<D extends DeclarationAddressDomain> = Exclude<
   DeclarationCommand<D>,
-  BeginEpochCommand<D> | ValidateEpochCommand | CommitEpochCommand | AbortEpochCommand
+  { readonly kind: EditCommand<D>["kind"] }
 >;
 
 /** The exact reconstructive subset emitted by an authored-state snapshot. */
 export type ReconstructiveDeclarationCommand<D extends DeclarationAddressDomain> = Extract<
-  DeclarationCommand<D>,
+  DeclarationContentCommand<D>,
   | UpsertScopeCommand<D>
   | UpsertActorCommand<D>
   | UpsertEdgeCommand<D>
@@ -981,28 +872,14 @@ export type ReconstructiveDeclarationCommand<D extends DeclarationAddressDomain>
   | UpsertAnnotationCommand<D>
   | SetPresentationCommand<D>
   | UpsertTemplateCommand
->;
+>
+  | SetFlagsCommand<D>;
 
 /** A compacted current-state reconstruction made only from existing declaration commands. */
 export type CompactedDeclarationCommandList = readonly ReconstructiveDeclarationCommand<RelativeAddressDomain>[];
 
-/** One live content request associated with an already open epoch. */
-export interface EpochContentRequest {
-  /** The open epoch receiving the content command. */
-  readonly epoch: EpochId;
-  /** The existing declaration content command. */
-  readonly command: DeclarationContentCommand<EpochAddressDomain>;
-}
-
-/** A typed grouping of accepted RPC brackets and their ordered command list. */
-export interface RpcEpoch<C> {
-  /** The accepted opening bracket. */
-  readonly begin: BeginEpochCommand<AbsoluteAddressDomain>;
-  /** Ordered accepted semantic content. */
-  readonly content: readonly C[];
-  /** The accepted terminal commit bracket. */
-  readonly terminal: CommitEpochCommand;
-}
+/** One edit of the authored state under one scope, sent by `edit(session, request)` in `@circular/client`. */
+export type EditRequest = Omit<EditCommand<AbsoluteAddressDomain>, "kind">;
 
 /** A before/after revision pair for one affected authored scope. */
 export interface RevisionTransition {
@@ -1020,7 +897,7 @@ export interface RevisionTransition {
 export interface AcceptedCommitMetadata {
   /** The project-global occurrence cursor assigned to the commit. */
   readonly cursor: StructureCursor;
-  /** The scope originally targeted by the epoch. */
+  /** The scope the edit targeted. */
   readonly targetScope: ScopeId;
   /** Complete transitions for every affected scope and authored ancestor. */
   readonly revisions: ReadonlyMap<ScopeId, RevisionTransition>;
@@ -1030,54 +907,13 @@ export interface AcceptedCommitMetadata {
   readonly afterEnvironment: AuthoringEnvironment;
 }
 
-/** The accepted result of opening a declaration epoch. */
-export interface EpochOpened {
-  /** The new open epoch identity. */
-  readonly epoch: EpochId;
+/** Metadata from an accepted session Edit. */
+export interface EditAnswerMetadata extends AcceptedCommitMetadata {
+  /** The position of the acceptance record in the root records stream. */
+  readonly recordsCursor: RecordsCursor;
 }
 
-/** The accepted result of applying one content command to an isolated candidate. */
-export interface CandidateApplied {
-  /** The open epoch whose candidate changed. */
-  readonly epoch: EpochId;
-}
-
-/** The accepted result of non-terminal epoch validation. */
-export interface EpochValidated {
-  /** The still-open epoch that was validated. */
-  readonly epoch: EpochId;
-  /** A conservative upper bound on actors that commit may restart. */
-  readonly restartUpperBound: ReadonlySet<ActorId>;
-}
-
-/** Runtime effects observed after an atomic accepted authoring commit. */
-export interface CommitRuntimeEffects {
-  /** Actors actually restarted by the committed diff. */
-  readonly restartedActors: ReadonlySet<ActorId>;
-  /** Authored scopes activated by the committed diff. */
-  readonly activatedScopes: ReadonlySet<ScopeId>;
-  /** Authored scopes terminated by the committed diff. */
-  readonly terminatedScopes: ReadonlySet<ScopeId>;
-}
-
-/** The durable accepted result of one declaration commit. */
-export interface EpochCommitted {
-  /** Metadata published in the same atomic durability boundary. */
-  readonly metadata: AcceptedCommitMetadata;
-  /** Runtime effects calculated from the accepted semantic diff. */
-  readonly runtimeEffects: CommitRuntimeEffects;
-}
-
-/** The accepted result of explicitly aborting an open declaration epoch. */
-export interface EpochAborted {
-  /** The terminally discarded epoch. */
-  readonly epoch: EpochId;
-}
-
-/** The accepted response values of declaration-partition requests. */
-export type DeclarationAccepted = EpochOpened | CandidateApplied | EpochValidated | EpochCommitted | EpochAborted;
-
-/** A flat registered query name; the client package does not own its enumeration. */
+/** The flat wire name of a registered query. The list of names is defined outside the client package. */
 export type QueryName = Nominal<string, "QueryName">;
 
 /** Whether a registered query is one-shot or cursor-paged. */
@@ -1105,7 +941,7 @@ export interface QueryDescriptor<Args, Item, Anchor, Paging extends QueryPaging 
 /** An opaque registration-specific cursor position. */
 export type CursorPosition = Nominal<Uint8Array, "CursorPosition">;
 
-/** An opaque registration and schema-specific cursor domain. */
+/** An opaque cursor domain specific to a registration and its schema. */
 export type CursorDomain = Nominal<string, "CursorDomain">;
 
 /** A cursor that carries both its immutable anchor and its opaque position. */
@@ -1128,12 +964,17 @@ export interface PageRequest<Anchor> {
 
 /** A page that requires another request at the included cursor. */
 export interface MoreQueryPage<Item, Anchor> {
-  readonly cut?: readonly unknown[];
-  /** Empty Cut when an unknown or excessive since required a full fold. */
-  readonly folded_from?: readonly unknown[];
+  /** The exclusive end of each producer’s prefix when this response was captured. */
+  readonly cut?: ReplayCut;
+  /**
+   * An empty cut means the server folded from the beginning because `since` named an unknown position
+   * or went beyond the available prefix.
+   */
+  readonly folded_from?: ReplayCut;
+  /** The daemon’s certificate for the cut it reached. Absent if there is no validated cut. */
   readonly reached?: {
     readonly revision_epoch: import("@circular/protocol/actor-query").CircularUInt;
-    readonly cut: readonly unknown[];
+    readonly cut: ReplayCut;
   };
   /** The page's immutable consistency anchor. */
   readonly anchor: Anchor;
@@ -1147,12 +988,17 @@ export interface MoreQueryPage<Item, Anchor> {
 
 /** The final successful page in a finite query response. */
 export interface CompleteQueryPage<Item, Anchor> {
-  readonly cut?: readonly unknown[];
-  /** Empty Cut when an unknown or excessive since required a full fold. */
-  readonly folded_from?: readonly unknown[];
+  /** The exclusive end of each producer’s prefix when this response was captured. */
+  readonly cut?: ReplayCut;
+  /**
+   * An empty cut means the server folded from the beginning because `since` named an unknown position
+   * or went beyond the available prefix.
+   */
+  readonly folded_from?: ReplayCut;
+  /** The daemon’s certificate for the cut it reached. Absent if there is no validated cut. */
   readonly reached?: {
     readonly revision_epoch: import("@circular/protocol/actor-query").CircularUInt;
-    readonly cut: readonly unknown[];
+    readonly cut: ReplayCut;
   };
   /** The page's immutable consistency anchor. */
   readonly anchor: Anchor;
@@ -1164,12 +1010,17 @@ export interface CompleteQueryPage<Item, Anchor> {
 
 /** A diagnostic terminal page that preserves preceding partial items. */
 export interface DiagnosticQueryPage<Item, Anchor> {
-  readonly cut?: readonly unknown[];
-  /** Empty Cut when an unknown or excessive since required a full fold. */
-  readonly folded_from?: readonly unknown[];
+  /** The exclusive end of each producer’s prefix when this response was captured. */
+  readonly cut?: ReplayCut;
+  /**
+   * An empty cut means the server folded from the beginning because `since` named an unknown position
+   * or went beyond the available prefix.
+   */
+  readonly folded_from?: ReplayCut;
+  /** The daemon’s certificate for the cut it reached. Absent if there is no validated cut. */
   readonly reached?: {
     readonly revision_epoch: import("@circular/protocol/actor-query").CircularUInt;
-    readonly cut: readonly unknown[];
+    readonly cut: ReplayCut;
   };
   /** The invalidated or failed consistency anchor. */
   readonly anchor: Anchor;
@@ -1189,10 +1040,11 @@ export type QueryPage<Item, Anchor> =
 
 /** A wire query request whose descriptor owner determines argument and item codecs. */
 export interface QueryRequest<Args, Anchor> {
-  readonly since?: readonly unknown[];
+  /** Starting coordinates for the first page. Subsequent pages use the continuation cursor as usual. */
+  readonly since?: ReplayCut;
   /**
-   * The correlation key of the replay lens this read goes through (a lens handle's
-   * `correlation`). Absent, the read is live. Not carried together with an `upto`.
+   * The replay lens handle’s `correlation` key. Omit it for a live read. Do not supply both `lens`
+   * and `upto`.
    */
   readonly lens?: bigint;
   /** The registered flat query name. */
@@ -1232,13 +1084,13 @@ export interface SubscriptionDescriptor<
 export interface SubscriptionTarget<Args> {
   /** The registered flat target name. */
   readonly name: TargetName;
-  /** Arguments whose shape is owned by the registration. */
+  /** Arguments in the format defined by the target registration. */
   readonly args: Args;
 }
 
 /** A successful subscription opening, including server-owned policy values. */
 export interface SubscriptionOpened<Anchor, Discipline extends DeliveryDiscipline> {
-  /** The correlation identity that owns this subscription until termination. */
+  /** The correlation ID that identifies this subscription until it ends. */
   readonly correlation: CorrelationId;
   /** The delivery discipline selected by target registration. */
   readonly discipline: Discipline;
@@ -1297,20 +1149,32 @@ export interface RetentionComplete<Anchor> {
   readonly delivered: import("@circular/protocol/actor-query").CircularUInt;
 }
 
-export type ResetFloorOrCursor = Nominal<string, "ResetFloorOrCursor">;
+/** Opaque bytes identifying the retention floor or authoring cursor reported by ResetRequired. */
+export type ResetFloorOrCursor = Nominal<Uint8Array, "ResetFloorOrCursor">;
 
-/** The closed subscription-termination reason union. */
-export type SubscriptionEndReason =
-  | { readonly kind: "ByClient" }
-  | { readonly kind: "ConsumerBehind" }
-  | { readonly kind: "TargetGone" }
-  | { readonly kind: "Withdrawn" }
-  | { readonly kind: "SessionClosed" }
-  | { readonly kind: "ResetRequired"; readonly floorOrCursor: ResetFloorOrCursor }
-  | { readonly kind: "ScopeGone"; readonly cursor: StructureCursor }
-  | { readonly kind: "IncompatibleClient"; readonly requiredEnvironment: AuthoringEnvironment }
-  /** A target with a finite answer delivered every frame it will produce. */
-  | { readonly kind: "Complete" };
+/**
+ * The closed subscription-termination reason union: one arm per generated `SubscriptionEndReason`
+ * row, carrying its own fields. `unknown` marks an arm with no fields.
+ */
+export type SubscriptionEndReason = {
+  [Kind in (typeof ClosedTables.SubscriptionEndReason)[number]["name"]]: { readonly kind: Kind } & {
+    readonly ByClient: unknown;
+    readonly ConsumerBehind: unknown;
+    readonly TargetGone: unknown;
+    readonly Withdrawn: unknown;
+    readonly SessionClosed: unknown;
+    readonly ResetRequired: { readonly floorOrCursor: ResetFloorOrCursor };
+    readonly ScopeGone: { readonly cursor: StructureCursor };
+    readonly IncompatibleClient: {
+      readonly requiredEnvironment: {
+        readonly declaration_schema: Uint8Array;
+        readonly spec_set: Uint8Array;
+      };
+    };
+    /** The target has delivered all frames in its finite response. */
+    readonly Complete: unknown;
+  }[Kind];
+}[(typeof ClosedTables.SubscriptionEndReason)[number]["name"]];
 
 /** The terminal value of a subscription stream. */
 export interface SubscriptionEnded<Anchor> {
@@ -1338,18 +1202,37 @@ export interface UnsubscribeRequest {
   readonly subscription: CorrelationId;
 }
 
-/** A frame of the lossless protocol-owned authoring commit target. */
+/** Each frame on the credit-based authoring commit subscription carries one accepted edit. */
 export interface AuthoringCommitFrame {
-  /** The accepted absolute semantic command epoch. */
-  readonly epoch: RpcEpoch<DeclarationContentCommand<AbsoluteAddressDomain>>;
-  /** Metadata atomically committed with the epoch. */
+  /** The accepted edit: its request key and its accepted commands with absolute addresses. */
+  readonly edit: {
+    /** The key the client supplied with the edit. */
+    readonly commitId: CommitId;
+    /** The accepted commands, in order: one arm per generated `ContentKind` name. */
+    readonly commands: readonly ({
+      readonly [Command in DeclarationContentCommand<AbsoluteAddressDomain> as Command["kind"]]: Command;
+    } & {
+      readonly ReplaceAuthoringEnvironment: {
+        /** A recorded environment transition; this is not a live declaration command. */
+        readonly kind: "ReplaceAuthoringEnvironment";
+        /** The environment carried by the accepted record. */
+        readonly replacement: {
+          /** The recorded declaration schema identity. */
+          readonly declarationSchema: Uint8Array;
+          /** The recorded specification set identity. */
+          readonly specSet: Uint8Array;
+        };
+      };
+    })[(typeof ClosedTables.ContentKind)[number]][];
+  };
+  /** Metadata atomically committed with the edit. */
   readonly metadata: AcceptedCommitMetadata;
   /**
-   * The reconstructive snapshot rows this epoch changed, derived effects of the daemon fold
-   * included (MoveToScope boundary synthesis and rewiring, retire cascades), with absolute
-   * addresses. Retire rows come first; a retire row removes one key, and `RetireActor` also
-   * removes that actor's presentation. Folding a snapshot's rows with the frames after its anchor
-   * cursor yields the later snapshot's rows.
+   * The snapshot rows changed by this edit, with absolute addresses. They include changes the daemon
+   * derives when applying the edit, such as boundary synthesis and rewiring for MoveToScope and
+   * cascading retirements. Retirement rows come first. Each removes one key, and `RetireActor` also
+   * removes the actor’s presentation. To reconstruct a later snapshot, apply the frames after the
+   * snapshot’s anchor cursor to its rows in order.
    */
   readonly delta: readonly (
     | ReconstructiveDeclarationCommand<AbsoluteAddressDomain>
@@ -1364,28 +1247,27 @@ export interface AuthoringCommitFrame {
 
 /** Arguments for the protocol-owned authoring commit subscription target. */
 export interface AuthoringCommitArguments {
-  /** Scope whose revision map membership filters accepted commits. */
+  /** Only commits whose revision map contains this scope are included. */
   readonly scope: ScopeId;
   /** Last snapshot or commit cursor already incorporated by the caller. */
   readonly after: StructureCursor;
+  /** The 32-byte project ID of the pipeline that issued the `after` cursor. */
+  readonly project: Uint8Array;
 }
 
 /**
- * A client-chosen, non-empty opaque byte key for export injection retries.
- *
- * A **byte string**. It was declared here as a tuple of numbers, and a client that believed the
- * declaration built one — which encodes as an `Array` of Floats and is refused by
- * `decode_inject` as `WrongCarrier { key: "idempotency" }`. The published vectors carry
- * `Bytes(1 bytes: [01])`.
+ * A non-empty, opaque byte string chosen by the client as the retry key for export injection. Use a
+ * Uint8Array. An array of numbers encodes as an `Array` of Floats, which `decode_inject` rejects with
+ * `WrongCarrier { key: "idempotency" }`. The published vectors use `Bytes(1 bytes: [01])`.
  */
 export type InjectionKey = Nominal<Uint8Array, "InjectionKey">;
 
 /** The exact export-surface event injection payload. */
 export interface InjectRequest {
   /**
-   * The declared export mount, never an arbitrary actor or port: its authored scope and its name
-   * in that scope — the key its `UpsertExportMount` declared it under. A root-scope mount is
-   * `scope: []`. A bare name is not an address (mount names are unique per scope).
+   * The scope and name used in the mount’s `UpsertExportMount` declaration. Use `scope: []` for a
+   * root-scope mount. Names are unique only within a scope, so a name alone is insufficient. Only a
+   * declared export mount can receive the injection.
    */
   readonly mount: { readonly scope: readonly ScopeSegment[]; readonly local: ExportName };
   /** The first-order event payload. */
@@ -1394,10 +1276,20 @@ export interface InjectRequest {
   readonly idempotency: InjectionKey;
 }
 
+export type TypeKeysRequest = Pick<InjectRequest, "mount" | "payload">;
+
+/** The grid measured by a viewer of the actor's terminal session. */
+export interface ResizeTerminalRequest {
+  readonly actor: BoundaryPortActorKey;
+  readonly cols: number | bigint;
+  readonly rows: number | bigint;
+}
+
 /**
- * The accepted arm of `InjectAck`: Rust `CommandResult::Accepted(Accepted::Nothing)`, wire tag `1`
- * alone (`crates/protocol/src/declaration_payload/result.rs`). The acceptance carries no fact —
- * the arrival's stamp belongs to the receiving boundary's own record, not to this answer.
+ * An accepted `InjectAck` carries only wire tag `1`, corresponding to Rust
+ * `CommandResult::Accepted(Accepted::Nothing)` in
+ * `crates/protocol/src/declaration_payload/result.rs`. Read the arrival stamp from the receiving
+ * boundary’s record. The acknowledgment contains no recorded fact.
  */
 export type InjectionAccepted = undefined;
 
@@ -1413,6 +1305,11 @@ export type ApprovalDecision = "Approve" | "Deny";
 export interface ApprovalDecideRequest {
   /** The pending effect whose approval this decides. */
   readonly item: EffectId;
+  /**
+   * The 32-byte project ID from the `runtime.approvals` row that named `item`. A session for another
+   * pipeline rejects the decision with code 42.
+   */
+  readonly project: Uint8Array;
   /** The requested terminal decision. */
   readonly decision: ApprovalDecision;
 }
@@ -1428,16 +1325,78 @@ export interface SetObservationControlRequest {
   readonly value: CircularValue;
 }
 
-export interface SetAgentHarnessRequest {
+export type HarnessVersionStatus = (typeof import('./tables.generated.js').HarnessVersionStatus)[number];
+
+export interface HarnessVersion {
+  readonly status: HarnessVersionStatus;
+  readonly installed?: string;
+  readonly minimum?: string;
+  readonly update?: string;
+}
+
+export interface HarnessPool {
+  readonly policy: (typeof import('./tables.generated.js').HarnessRotation)[number];
+  readonly accounts: readonly { readonly id: string; readonly home: string }[];
+}
+
+/**
+ * A harness binding in the daemon’s settings document. Set `program` to the absolute path of the
+ * executable for this harness name, or to `null` to remove the binding. The binding is local to this
+ * machine. It is excluded from declarations, journal records and authoring revisions.
+ */
+export type SetAgentHarnessRequest = {
+  readonly harnessPath: { readonly budgetMs: number | bigint };
+  readonly name?: never;
+  readonly program?: never;
+  readonly settings?: never;
+  readonly pool?: never;
+} | {
+  readonly harnessPath?: never;
+  /**
+   * Account homes and their rotation policy. Omit the pool for a single home. If the pool omits the
+   * policy, it defaults to on_limit.
+   */
+  readonly pool?: Omit<HarnessPool, 'policy'> & { readonly policy?: HarnessPool['policy'] };
+  /** Declared endpoint settings; forbidden when removing a binding. */
+  readonly settings?: Readonly<Record<string, string>>;
   /** A harness name the daemon has an adapter for. */
   readonly name: string;
   /** The executable to bind, or `null` to erase the binding. */
   readonly program: string | null;
-}
+};
 
-/** The accepted value of `SetAgentHarness`. No journal record is written, so `at` is `null`. */
+/** The accepted value of `SetAgentHarness` and `SetAgentTerminal`. No journal record is written, so `at` is `null`. */
 export interface SetAgentHarnessAccepted {
   readonly at: null;
+  /** Whether this command changed the named binding row or the saved harness_path text. */
+  readonly changed: boolean;
+}
+
+/** One saved binding from the daemon's `agent.terminals` query. */
+export interface AgentTerminalItem {
+  /** The terminal binding's name. */
+  readonly name: string;
+  /** The executable saved in the settings document. */
+  readonly program: string;
+  /** Operator-supplied settings; declaration defaults are not copied here. */
+  readonly settings: Readonly<Record<string, string>>;
+  /** Resolved destinations in canonical spelling and declaration order. */
+  readonly egress: readonly string[];
+}
+
+/** The accepted value of `CreatePipeline`: the new pipeline's ProjectId and the commit of its
+ * creation record in that pipeline's own journal. */
+export interface CreatePipelineAccepted {
+  readonly project: Uint8Array;
+  readonly at: CircularUInt;
+}
+
+/**
+ * For an accepted `RenamePipeline` or `RetirePipeline` request, `at` is the position where the
+ * pipeline’s edit actor recorded the request.
+ */
+export interface PipelineTransitionAccepted {
+  readonly at: CircularUInt;
 }
 
 /** Evidence that a ledger transition was durably committed before its response. */
@@ -1448,22 +1407,24 @@ export interface LedgerTransitionAccepted {
   readonly revision: Digest;
 }
 
-/** Start exactly the authored cut the caller observed. */
-export interface ResumeRequest {
-  readonly expectedAuthoringRevision: AuthoringRevision;
-}
+/** Resume the pipeline served by this state directory. */
+export type ResumeRequest = Readonly<Record<string, never>>;
 
-export type PauseMode = "Pause" | "ForcePause";
+/** One of the modes in the generated `PauseMode` table. Omitting the mode selects Pause. */
+export type PauseMode = (typeof ClosedTables.PauseMode)[number]["name"];
 
-/** Manual interrupt of the standing pipeline; omission means Pause. */
+/** A manual request to interrupt the standing pipeline. Omitting the mode selects Pause. */
 export interface PauseRequest {
   readonly mode?: PauseMode;
 }
 
-/** Accepted lifecycle transition of the standing pipeline. */
-export type LifecycleAccepted =
-  | { readonly kind: "Resumed" }
-  | { readonly kind: "Paused" };
+/**
+ * An accepted lifecycle transition for the standing pipeline, with one variant per row in the generated
+ * `LifecycleAccepted` table.
+ */
+export type LifecycleAccepted = {
+  [Kind in (typeof ClosedTables.LifecycleAccepted)[number]["name"]]: { readonly kind: Kind };
+}[(typeof ClosedTables.LifecycleAccepted)[number]["name"]];
 
 export declare function lifecycleResultFromValue(value: unknown): Result<LifecycleAccepted>;
 
@@ -1474,41 +1435,48 @@ export interface ObservedActor {
   readonly scope: ObservedScope;
   readonly local: string;
 }
-/** An endpoint of a recorded edge or an unwired outlet. */
+/** An endpoint of a recorded wire. */
 export interface DeadLetterEndpoint {
   readonly actor: ObservedActor;
   readonly port: string;
 }
+/** A declared wire, an outcome edge, or a reference encoded as `[3, from, actor, slot, installed]`. */
 export type DeadLetterTarget =
   | readonly [1n, DeadLetterEndpoint, DeadLetterEndpoint, bigint]
   | readonly [2n, ObservedActor]
-  | DeadLetterEndpoint;
+  | readonly [3n, DeadLetterEndpoint, ObservedActor, readonly string[], CircularUInt];
 /** The closed table `DeadLetterReasonKind` from `@circular/protocol/tables`. */
 export type DeadLetterReasonCode = (typeof ClosedTables.DeadLetterReasonKind)[number];
-/** `DeadLetterReason` carrier `{code, detail}`: `actor_declared` carries its declared name,
- * `processing` its cause, and every other code is a unit arm carrying `null`. */
+/**
+ * For a `DeadLetterReason` value `{code, detail}`, `detail` is the declared name for
+ * `actor_declared`, the cause for `processing`, and `null` for every other code.
+ */
 export type DeadLetterReason =
   | { readonly code: Exclude<DeadLetterReasonCode, "actor_declared" | "processing">; readonly detail: null }
   | { readonly code: "actor_declared"; readonly detail: string }
   | { readonly code: "processing"; readonly detail: unknown };
-/** One decoded `dead.letters` item; its subject stays the exact recorded value. */
+/** One decoded `dead.letters` item, with its subject preserved exactly as recorded. */
 export interface DeadLetterItem {
-  /** Stamp of the dropped emission/delivery, distinct from the recorder's observation time. */
+  /** Stamp of the record for the rejected input. */
+  readonly at: import('./internal/record-values.js').RecordStamp;
+  /** The stamp of the emission or delivery that was dropped. The recorder’s observation time is separate. */
   readonly dropped: import('./internal/record-values.js').RecordStamp;
-  /** The authored actor and origin port; a `null` port is a published fact, not an unread field. */
+  /** The authored actor and its origin port. A `null` port is the recorded value. */
   readonly origin: { readonly actor: ObservedActor; readonly port: string | null };
   readonly reason: DeadLetterReason;
-  /** The scope of the actor that recorded the dead letter. */
+  /** The scope of the actor that recorded the rejected input. */
   readonly scope: ObservedScope;
-  /** The failed product and its port shape (exact wire value). */
+  /** The recorded value that failed and the exact wire representation of its port shape. */
   readonly subject: { readonly shape: unknown; readonly value: unknown };
-  /** Failure location; absence is unknown and is not inferred from the origin. */
+  /** The recorded failure location. If it is absent, the location is unknown. Do not infer it from the origin. */
   readonly target?: DeadLetterTarget;
   /** Recorded observation bucket in milliseconds; absent when the source carries none. */
   readonly observationBucket?: number;
 }
 /** `DeadLetterRow`: one item of a complete stream answer, with its position in that answer. */
 export interface DeadLetterRow {
+  /** Stamp of the record for the rejected input. */
+  readonly at: import('./internal/record-values.js').RecordStamp;
   readonly dropped: import('./internal/record-values.js').RecordStamp;
   readonly ordinal: bigint;
   readonly actor: ObservedActor;
@@ -1521,12 +1489,31 @@ export interface DeadLetterRow {
   /** Recorded observation bucket in milliseconds; absent when the source carries none. */
   readonly observationBucket?: number;
 }
-/** `DeadLetterProjection`: the rows cut from this state's stream. */
+/** `DeadLetterProjection` contains the rows selected from the stream for this state. */
 export interface DeadLetterProjection {
   readonly rows: readonly DeadLetterRow[];
 }
+/**
+ * Inlet outcomes in expansion order. UInt tag 1 identifies an input, tag 2 a suppressed element with
+ * its wire and preprocessing step, and tag 3 a failure. Step indices identify instructions on the
+ * wire. List indices identify elements.
+ */
+export type PreprocessElement =
+  | readonly [CircularUInt, unknown, readonly [CircularUInt] | readonly [CircularUInt, DeadLetterReason]]
+  | readonly [CircularUInt, { readonly edge: DeadLetterTarget; readonly step: { readonly index: CircularUInt; readonly kind: string } }]
+  | readonly [CircularUInt, DeadLetterReason];
+export declare function preprocessElementsFromValue(value: unknown): readonly PreprocessElement[];
+export interface ActorLatestReceivedItem {
+  readonly arrival: import('./internal/record-values.js').ActorEventsItem & { readonly kind: 'actor_arrival' };
+  readonly elements: readonly PreprocessElement[];
+}
+/**
+ * `PreprocessFailurePoint` identifies the recorded wire, the zero-based step index and the step kind.
+ * The failed arm’s code has the form `<step kind>.<arm>` and is `null` if the record contains no
+ * code.
+ */
 export interface PreprocessFailurePoint {
-  readonly edge: readonly [1n, DeadLetterEndpoint, DeadLetterEndpoint, bigint] | readonly [2n, ObservedActor];
+  readonly edge: DeadLetterTarget;
   readonly index: bigint;
   readonly kind: string;
   readonly code: string | null;
@@ -1537,21 +1524,30 @@ export declare function deadLetterTargetFromValue(value: unknown): DeadLetterTar
 export declare function deadLetterItemFromValue(value: unknown): DeadLetterItem;
 /** `preprocess_failure_point`: `null` when the cause carries no location. */
 export declare function preprocessFailurePoint(detail: unknown): PreprocessFailurePoint | null;
-/** `decode_dead_letters`: a complete answer's wire or decoded page items; any bad row refuses the whole answer. */
+/** Returns the reason for an emission with an Err result (`[2, reason]`) or `null` for an Ok result (`[1]`). */
+export declare function envelopeResultReason(
+  result: readonly [CircularUInt] | readonly [CircularUInt, DeadLetterReason],
+): DeadLetterReason | null;
+/**
+ * Like `decode_dead_letters`, decodes a complete response from wire values or decoded page items. An
+ * invalid row causes the entire response to be rejected.
+ */
 export declare function decodeDeadLetters(anchor: unknown, items: readonly unknown[]): DeadLetterProjection;
 
-/** An instance key: a scalar or an ordered scalar tuple (tuple boundaries are identity). */
+/** An instance key is a scalar or an ordered tuple of scalars. Tuple boundaries are part of the key’s identity. */
 export type InstanceTransitionKey = string | bigint | boolean | readonly (string | bigint | boolean)[];
-/** `InstanceTransition`: one instance-set mint or retirement of `container` (the instance-set scope). */
-export interface InstanceTransition {
-  readonly kind: "Minted" | "Retired";
+/**
+ * An `InstanceTransition` records the creation or retirement of one instance in `container`, the
+ * instance-set scope.
+ */
+export type InstanceTransition = {
   readonly container: ObservedScope;
   readonly key: InstanceTransitionKey;
-}
-/** `LifecyclePhase`, the closed incarnation transition reasons. */
-export type IncarnationPhase =
-  | "Draining" | "AdmissionClosed" | "Terminated" | "Prepared" | "Activated"
-  | "Restarted" | "ConfigRestarted" | "Abandoned" | "ResumeDenied" | "ConfigApplied";
+} & ({ readonly kind: "Minted"; readonly at: import('./internal/record-values.js').RecordStamp }
+  | { readonly kind: "Retired" });
+/** The incarnation phase recorded in a lifecycle transition. */
+export type IncarnationPhase = (typeof ClosedTables.LifecyclePhase)[number]["name"];
+/** An `IncarnationTransition` records a lifecycle step for one actor incarnation. Unused detail fields contain 0. */
 export interface IncarnationTransition {
   readonly phase: IncarnationPhase;
   readonly actor: ObservedActor;
@@ -1564,7 +1560,7 @@ export interface IncarnationTransition {
   readonly remaining: bigint;
   readonly next_recovery: bigint;
 }
-/** `ActiveInstanceFactTable`: the live instance set of one exact container, in the order the keys became live. */
+/** `ActiveInstanceFactTable` lists one container’s live instances in the order their keys became live. */
 export interface ActiveInstanceFactTable {
   readonly container: ObservedScope;
   readonly rows: readonly { readonly key: InstanceTransitionKey }[];
@@ -1573,39 +1569,39 @@ export declare const INCARNATION_PHASES: readonly IncarnationPhase[];
 export declare function instanceTransitionFromValue(value: unknown): InstanceTransition | IncarnationTransition;
 /** `decode_instance_transitions`: every row of the answer in recorded order. */
 export declare function decodeInstanceTransitions(items: readonly unknown[]): readonly (InstanceTransition | IncarnationTransition)[];
-/** `project_active_instance_facts`: fold a complete answer into one container's live set. */
+/** Like `project_active_instance_facts`, derives one container’s live instance set from a complete response. */
 export declare function projectActiveInstanceFacts(
   anchor: unknown, items: readonly unknown[], container: ObservedScope,
 ): ActiveInstanceFactTable;
 
 /** `ActorCreateInputPath`: `[1, key]` and `[2, index]` segments, never empty. */
 export type ActorCreateInputPath = readonly (readonly [1n, string] | readonly [2n, bigint])[];
-/** `ConfigInputConstraint` in its published arms. */
+/** The wire formats for `ConfigInputConstraint`. */
 export type ConfigInputConstraint =
-  | readonly [1n, "milliseconds" | "nonzero_milliseconds"]
+  | readonly [1n, (typeof ClosedTables.IntervalDomain)[number]]
   | readonly [2n, 0n | 1n, bigint | null]
   | readonly [3n] | readonly [4n]
   | readonly [5n, readonly string[]]
-  | readonly [6n, "label" | "name" | "tool_name" | "model_provider_name" | "model_name"]
+  | readonly [6n, (typeof ClosedTables.TextDomain)[number]]
   | readonly [7n] | readonly [8n]
   /** Canonical Stream(Base), using PORT_BASE_SHAPES. */
   | readonly [9n]
   /** A list of intervals, each item in the domain of arm 1. */
-  | readonly [10n, "milliseconds" | "nonzero_milliseconds"];
+  | readonly [10n, (typeof ClosedTables.IntervalDomain)[number]]
+  | readonly [11n, readonly string[]];
 /**
- * `ConfigInputRequirement`: `[1]` Mandatory, `[2, default]` Optional, `[3, absent]` Omittable.
- * Omittable has no config default; `absent` is the port Flow carrier the slot's boundary takes
- * when the key is omitted (read it with `decodePortFlow`).
+ * `ConfigInputRequirement` has three forms. Mandatory is `[1]`. Optional is `[2, default]`. Omittable
+ * is `[3, absent]` and has no config default. When the key is omitted, `absent` gives the port Flow
+ * at the slot’s boundary. Read it with `decodePortFlow`. For a non-flow omission, `absent` is null.
  */
-export type ConfigInputRequirement = readonly [1n] | readonly [2n, unknown] | readonly [3n, unknown];
-/** `ConfigInputSnippet`. */
+export type ConfigInputRequirement = readonly [1n] | readonly [2n, unknown] | readonly [3n, readonly [1n, unknown] | readonly [2n, unknown, unknown] | null];
 export interface ConfigInputSnippet {
-  readonly mode: "transform" | "predicate" | "number" | "reduce";
+  readonly mode: (typeof ClosedTables.EvalMode)[number];
   readonly inlets: readonly string[];
 }
 /** `ActorCreateInputSlot`: one config slot. `shape` is the exact port-shape wire value. */
 export interface ActorCreateInputSlot {
-  /** Registration-owned slot text (ConfigSlotMetadata); null when undeclared. */
+  /** Slot text supplied by the registration’s ConfigSlotMetadata, or null if none is declared. */
   readonly label: string | null;
   readonly description: string | null;
   readonly group: string | null;
@@ -1614,76 +1610,117 @@ export interface ActorCreateInputSlot {
   readonly constraint: ConfigInputConstraint | null;
   readonly requirement: ConfigInputRequirement;
   readonly snippet: ConfigInputSnippet | null;
-  /** Declared capability policies and their mandatory inputs, when the slot declares any. */
+  /**
+   * The registration’s suggested form value, in the slot’s declared shape. Admission does not use the
+   * suggestion as a default. An `at` slot in arm 4 omits `start` here. Arm 4 supplies the starting
+   * value when the slot is left unwritten and the condition holds.
+   */
+  readonly start?: CircularValue;
+  /**
+   * The slot’s capability policies and their inputs, if declared. Each input has its own
+   * `requirement`. `ProcessSpawn.egress` is optional and defaults to `[]`.
+   */
   readonly policies?: { readonly [policy: string]: readonly ActorCreateInputSlot[] };
 }
-/** `ActorCreateInputRelation`: `[1, path]` UniqueObjectValues. */
-export type ActorCreateInputRelation = readonly [1n, ActorCreateInputPath];
-/** `ActorCreateInputState`: `[1]` NotRequired, `[2, {slots, relations}, draft, missing]` Authoring, `[3, reason]` Unavailable. */
+/**
+ * UniqueObjectValues uses `[1, at]`, RequiresValue uses `[5, at, other, value]`, and
+ * ForbiddenWhenPresent uses `[3, at, present]`. StartsWhen uses `[4, at, start, when, values]`. If
+ * `at` is omitted and `when` is one of `values`, its declared default is `start`. StartsWhen does not
+ * reject any values.
+ */
+export type ActorCreateInputRelation = readonly [1n, ActorCreateInputPath]
+  | readonly [3n, ActorCreateInputPath, ActorCreateInputPath]
+  | readonly [4n, ActorCreateInputPath, CircularValue, ActorCreateInputPath, readonly CircularValue[]]
+  | readonly [5n, ActorCreateInputPath, ActorCreateInputPath, string];
+/** `ActorCreateInputState`: `1` NotRequired, `[2, {slots, relations}, draft, missing]` Authoring. */
 export type ActorCreateInputState =
-  | readonly [1n]
+  | 1n
   | readonly [2n, { readonly slots: readonly ActorCreateInputSlot[]; readonly relations: readonly ActorCreateInputRelation[] },
-      { readonly [key: string]: unknown }, readonly ActorCreateInputPath[]]
-  | readonly [3n, string];
-/** `ActorCreateInputCatalogEntry`. */
+      { readonly [key: string]: unknown }, readonly ActorCreateInputPath[]];
 export interface ActorCreateInputCatalogEntry {
   readonly actor_type: string;
   readonly state: ActorCreateInputState;
 }
 export declare function actorCreateInputSlotFromValue(value: unknown): ActorCreateInputSlot;
 export declare function actorCreateInputCatalogEntryFromValue(value: unknown): ActorCreateInputCatalogEntry;
-/** `decode_actor_create_inputs`: the anchor names every entry, in order, once. */
+/**
+ * As in `decode_actor_create_inputs`, the anchor must name every entry exactly once, in the same
+ * order as the entries.
+ */
 export declare function decodeActorCreateInputs(anchor: unknown, items: readonly unknown[]): readonly ActorCreateInputCatalogEntry[];
 
-/** One per-actor prefix length of a replay cut — the codec's component shape. */
+/** The length of one actor’s arrival-log prefix in a replay cut. */
 export interface ReplayCutComponent {
   /** The actor whose arrival-log prefix this component measures. */
   readonly actor: unknown;
-  /** The prefix length: how many of that actor's recorded arrivals the cut holds. */
+  /** How many of this actor’s recorded arrivals are included in the cut. */
   readonly index: bigint;
 }
 
+/**
+ * A replay cut `{project, components}` identifies the issuing pipeline and gives one prefix length
+ * per actor. Actor keys are local to a pipeline. A session checks `project` and rejects another
+ * pipeline’s cut with code 42 (`ForeignPipeline`). When building `since` from a response, preserve
+ * its project with `{ ...cut, components }`.
+ */
+export interface ReplayCut {
+  /** The 32-byte project ID of the pipeline that issued this cut. */
+  readonly project: Uint8Array;
+  /** One prefix length per recorded actor column. The list may be empty. */
+  readonly components: readonly ReplayCutComponent[];
+}
+
+/**
+ * The replay coordinate `{stream, revision_epoch, cut}` returned by `timeline.at`. The cut gives a
+ * prefix for each actor. The revision epoch identifies the graph revision for those prefixes, and the
+ * stream distinguishes prefixes at the same revision. The coordinate has no run number or scalar
+ * cursor.
+ */
 export interface ReplayTarget {
   readonly stream: bigint;
   readonly revision_epoch: bigint;
-  readonly cut: readonly ReplayCutComponent[];
+  readonly cut: ReplayCut;
 }
 
 /** Whether a divergent replay's tail consumes live input or remains dry. */
 export type ReplayTail = "Live" | "DryRun";
 
-/** The four closed replay arrangements; the three with an origin carry one coordinate. */
+/** The four replay arrangements. Three take an origin, each specified by one coordinate. */
 export type ReplayArrangement =
   | { readonly kind: "Observational"; readonly from: ReplayTarget }
   | { readonly kind: "Counterfactual"; readonly from: ReplayTarget }
   | { readonly kind: "Divergent"; readonly at: ReplayTarget; readonly tail: ReplayTail }
   | "DryRun";
 
-/** The four closed replay paces; Realtime is a reduced multiple of the recorded intervals. */
+/** The four replay paces. Realtime scales the recorded intervals by a fraction in lowest terms. */
 export type ReplayPace =
   | "Free"
   | "Paused"
   | { readonly kind: "Step"; readonly upto: ReplayTarget }
   | { readonly kind: "Realtime"; readonly num: bigint; readonly den: bigint };
 
-/** `ReplayStart { arrangement, pace }` — two places and no third. */
+/** `ReplayStart { arrangement, pace }` takes only the arrangement and pace. */
 export interface ReplayStartRequest {
   readonly arrangement: ReplayArrangement;
   readonly pace: ReplayPace;
 }
 
+/**
+ * `ReplayRewind { to?, pace }` sets the pace. If `to` is present, the lens seeks to that coordinate.
+ * Otherwise it keeps its current position. The session’s arrangement stays fixed.
+ */
 export interface ReplayRewindRequest {
   readonly to?: ReplayTarget;
   readonly pace: ReplayPace;
 }
 
-/** `ReplayEnd` has no body; the envelope's correlation names the session. */
+/** `ReplayEnd` has no body. The envelope’s correlation identifies the session. */
 export type ReplayEndRequest = null;
 
 /** A complete decoded-envelope result or a normal structured rejection. */
 export type DecodeResult<E> = { readonly status: "complete"; readonly envelope: E } | Rejected;
 
-/** A framing codec port; concrete Cap'n Proto bindings belong behind this boundary. */
+/** A frame codec interface for concrete implementations such as Cap'n Proto bindings. */
 export interface EnvelopeCodec<Frame> {
   /** Encodes one complete envelope using the negotiated canonical wire representation. */
   encode(envelope: Envelope): Frame;
@@ -1691,13 +1728,13 @@ export interface EnvelopeCodec<Frame> {
   decode(frame: Frame): DecodeResult<Envelope>;
 }
 
-/** An ordered complete-frame transport with no transaction or application-state semantics. */
+/** An ordered transport for complete frames. It does not manage transactions or application state. */
 export interface Transport<Frame> {
   /** Sends one complete frame in session order. */
   send(frame: Frame): Promise<void>;
   /** Receives complete frames in sender order until the transport closes. */
   readonly incoming: AsyncIterable<Frame>;
-  /** Closes transport resources; it does not synthesize protocol success. */
+  /** Closes transport resources without reporting a successful protocol operation. */
   close(): Promise<void>;
 }
 
@@ -1707,16 +1744,16 @@ export declare const stablePartitions: readonly Partition[];
 /** Stable verbs, excluding dynamically negotiated experimental verbs. */
 export declare const stableVerbs: readonly StableVerb[];
 
-/** Constructs the normal success channel. */
+/** Constructs an accepted result. */
 export declare function accepted<T>(value: T): Accepted<T>;
 
-/** Constructs the normal structured rejection channel. */
+/** Constructs a structured rejection. */
 export declare function rejected(
-  reason: RejectionReason,
+  reason: Rejected["reason"],
   diagnostics: NonEmptyReadonlyArray<Diagnostic>,
 ): Rejected;
 
-/** Narrows an unknown value to the normal success channel. */
+/** Narrows an unknown value to an accepted result. */
 export declare function isAccepted<T = unknown>(value: unknown): value is Accepted<T>;
 
 /** Narrows an unknown value to a structured protocol rejection. */
@@ -1729,12 +1766,12 @@ export declare function envelope<
   Payload,
 >(partition: P, verb: V, correlation: CorrelationId, payload: Payload): Envelope<P, V, Payload>;
 
-/** Defines a feature-owned query descriptor without materializing its type witnesses. */
+/** Defines a query descriptor for the feature that owns it. Its type witnesses exist only at compile time. */
 export declare function defineQuery<Args, Item, Anchor, Paging extends QueryPaging>(
   descriptor: Pick<QueryDescriptor<Args, Item, Anchor, Paging>, "name" | "paging" | "anchorKind">,
 ): QueryDescriptor<Args, Item, Anchor, Paging>;
 
-/** Defines a feature-owned subscription descriptor without materializing its type witnesses. */
+/** Defines a subscription descriptor for the feature that owns it. Its type witnesses exist only at compile time. */
 export declare function defineSubscription<
   Args,
   Frame,
@@ -1749,22 +1786,19 @@ export declare const identityEnvelopeCodec: EnvelopeCodec<Envelope>;
 
 /** The four resource ceilings every value codec entry point requires from its caller. */
 export interface ValueResourceCeilings {
-  /** Total encoded bytes admitted for one value. */
+  /** Maximum encoded size of one value, in bytes. */
   readonly maximumBytes: number;
-  /** Nesting depth admitted for one value. */
+  /** Maximum nesting depth of one value. */
   readonly maximumDepth: number;
-  /** Entries admitted in one array or object. */
+  /** Maximum number of entries in a single array or object. */
   readonly maximumContainerEntries: number;
-  /** Bytes admitted for one string or byte string. */
+  /** Maximum size of one string or byte string, in bytes. */
   readonly maximumStringBytes: number;
 }
 
 /**
- * The negotiated codec for a byte transport: a twelve-byte head, a payload version tag, and one
- * canonical value.
- *
- * The ceilings have no default here on purpose — three of the four are open pending
- * measurement, so a codec that supplied its own would choose a limit the caller never picked.
+ * Encodes a twelve-byte header followed directly by the encoded value when the verb has a body.
+ * A bodyless verb with a null payload sends just the header. The caller supplies the resource ceilings.
  */
 export declare function wireEnvelopeCodec(
   resourceCeilings: ValueResourceCeilings,
@@ -1773,7 +1807,7 @@ export declare function wireEnvelopeCodec(
 /** Rust `circular_core::BaseShape` in its wire spelling: the closed table `BaseShape` from `@circular/protocol/tables`. */
 export type BaseShape = (typeof ClosedTables.BaseShape)[number];
 
-/** The base spellings accepted by the port Flow/Shape carrier reader. */
+/** The base shape names accepted when decoding port shapes and flows. */
 export declare const PORT_BASE_SHAPES: readonly BaseShape[];
 
 /** Rust `PortShape` (`crates/protocol/src/port_type.rs`), wire arms 1–5. */
@@ -1808,37 +1842,43 @@ export type PortFlowAvailability =
   | { readonly kind: "Known"; readonly flow: PortFlow }
   | { readonly kind: "Unavailable"; readonly reason: string };
 
-/** Rust `decode_port_shape`; refuses exactly what the Rust decoder refuses. Throws `TypeError`. */
+/**
+ * Decodes a wire value using the shape rules of Rust’s `decode_port_shape`. Throws `TypeError` for an
+ * invalid shape.
+ */
 export declare function decodePortShape(value: unknown): PortShape;
 
+/** The UInt wrapper class exported at runtime from the package root. */
 export { CircularUInt } from "./value.js";
 
 /** Rust `decode_port_flow`; refuses exactly what the Rust decoder refuses. Throws `TypeError`. */
 export declare function decodePortFlow(value: unknown): PortFlow;
 
 /**
- * Rust `encode_port_flow`: a Flow as its wire carrier, the inverse of `decodePortFlow`. Refuses what
- * the decoder refuses. Throws `TypeError`.
+ * Encodes a Flow and checks the result with `decodePortFlow`. Throws `TypeError` with code
+ * `FIELD_NAME_INVALID` for a missing, non-string, empty or repeated field name, `FIELD_LIMIT_REACHED`
+ * for too many fields, or `CONFIG_VALUE_INVALID` for other invalid values.
  */
 export declare function encodePortFlow(flow: PortFlow): CircularValue;
 
-export type TimelineMarkKind = "edit" | "restart" | "pause" | "resume";
+/** Rust’s `TimelineMarkKind` defines four kinds of timeline marks. Incidents are counted separately in each bin. */
+export type TimelineMarkKind = (typeof ClosedTables.TimelineMarkKind)[number];
 
-/** The closed four in declaration order. */
+/** The four timeline mark kinds, in declaration order. */
 export declare const TIMELINE_MARK_KINDS: readonly TimelineMarkKind[];
 
-/** The registered name of the bar summary query. */
+/** The registered query name for the timeline bin summary. */
 export declare const TIMELINE_BINS_QUERY: "timeline.bins";
 
-/** The registered name of the instant's replay-coordinate query. */
+/** The registered query name for the replay coordinate at a given instant. */
 export declare const TIMELINE_AT_QUERY: "timeline.at";
 
 /** The largest bin count one `timeline.bins` answer carries. */
 export declare const TIMELINE_MAX_BINS: bigint;
 
 /**
- * `timeline.bins` arguments. Instants are milliseconds on the recorded axis; `actor` narrows the
- * arrival and incident counts to one actor (marks are the stream's).
+ * Arguments for `timeline.bins`. Times are in milliseconds on the recorded timeline. Set `actor` to
+ * count arrivals and incidents for one actor. Marks still cover the whole stream.
  */
 export interface TimelineBinsArgs {
   readonly from_ms: bigint | import("./value.js").CircularUInt;
@@ -1853,9 +1893,9 @@ export interface TimelineAtArgs {
 }
 
 /**
- * One bin: its arrival count and its incident count (dead letters and failed health transitions).
- * Arrival counts include activation, edit and stop arrivals on `_lifecycle`.
- * `arrival.scan` omits those lifecycle arrivals.
+ * Each bin counts arrivals and incidents. Incidents are rejected inputs and failed health
+ * transitions. The arrival count includes activation, edit and stop arrivals on `_lifecycle`. The
+ * `arrival.scan` query omits those lifecycle arrivals.
  */
 export interface TimelineBin {
   readonly count: bigint;
@@ -1868,14 +1908,14 @@ export interface TimelineMark {
   readonly at_ms: bigint;
 }
 
-/** A `timeline.bins` answer. `to_ms` is the end the bins actually cover. */
+/** A `timeline.bins` response. The `to_ms` field gives the end of the range covered by the bins. */
 export interface TimelineBins {
   readonly from_ms: bigint;
   readonly to_ms: bigint;
   readonly bin_ms: bigint;
   readonly bins: readonly TimelineBin[];
   readonly marks: readonly TimelineMark[];
-  /** Arrivals whose observed instant preceded their column's running maximum. */
+  /** The number of arrivals observed before the latest time previously seen in the same column. */
   readonly clock_regressions: bigint;
 }
 
@@ -1885,27 +1925,28 @@ export interface TimelineAt {
   /** The observed instant of the last arrival inside the cut (running maximum); 0 when the cut is empty. */
   readonly resolved_ms: bigint;
   /**
-   * The replay coordinate `{stream, revision_epoch, cut}` exactly as the wire carries it — the spelling
-   * a `timeline` checkpoint has (without its instant). At runtime the replay lens entry
-   * `replayTargetFromCheckpoint` (the client's `replay.start({from})` / the lens's `rewind({to})` / Step
-   * pace) reads it unchanged. The client's replay types accept it as `TimelineAt["target"]` beside
-   * `TimelineItem` (`@circular/client/replay` `from` / `to` / Step `upto`).
+   * The wire coordinate `{stream, revision_epoch, cut}` accepted by `replayTargetFromValue`. The
+   * client accepts `TimelineAt["target"]` for `replay.start({from})`, the lens’s `rewind({to})` and
+   * Step pace.
    */
   readonly target: {
     readonly stream: bigint;
     readonly revision_epoch: import("./value.js").CircularUInt;
-    /** The wire cut: one `{actor, index}` per recorded actor column, `index` an Int prefix length. */
-    readonly cut: readonly { readonly actor: unknown; readonly index: bigint }[];
+    /** The wire cut: its pipeline's `project` and one `{actor, index}` per recorded actor column. */
+    readonly cut: ReplayCut;
   };
 }
 
-/** Rust `TimelineBinsArgs::coverage`: the bin width and the covered end. Throws `TypeError` outside the value space. */
+/**
+ * Returns the bin width and the end of the covered range, as in Rust’s `TimelineBinsArgs::coverage`.
+ * Throws `TypeError` for invalid arguments.
+ */
 export declare function timelineCoverage(args: Pick<TimelineBinsArgs, "from_ms" | "to_ms" | "bins">): {
   readonly bin_ms: bigint;
   readonly to_ms: bigint;
 };
 
-/** The `timeline.bins` argument value; refuses what the daemon refuses. */
+/** Encodes the arguments for `timeline.bins` and checks them against the daemon’s argument rules. */
 export declare function timelineBinsArgsValue(args: TimelineBinsArgs): unknown;
 
 /** The `timeline.at` argument value. */
@@ -1914,5 +1955,6 @@ export declare function timelineAtArgsValue(args: TimelineAtArgs): unknown;
 /** Reads a `timeline.bins` answer (the page anchor). Throws `TypeError`. */
 export declare function timelineBinsFromValue(value: unknown): TimelineBins;
 
-/** Reads a `timeline.at` answer (the page anchor). Throws `TypeError`. */
+/** Reads the `timeline.at` page anchor. Invalid answer fields throw `TypeError` with code `RESULT_UNEXPECTED`.
+ * Invalid replay coordinates can throw `ReplayValueError`. */
 export declare function timelineAtFromValue(value: unknown): TimelineAt;

@@ -17,12 +17,17 @@ export const EDGE_CAPACITY = DEFAULT_EDGE_ATTRS.policy.capacity;
  *
  * `Lossless` is a choice rather than a default: `Delivery` has no unspecified arm, `BestEffort`
  * would drop under load, and `Durable` would bind throughput to commits. The delay is the
- * irreducible `0/1`. `capacity` is authored because an absent capacity means the destination's
- * *declared* capacity, and a destination that declares none is an activation failure that must
- * not be covered by a default.
+ * irreducible `1/5` second (200 ms). A wire with no stated capacity has a limit of 64.
  */
 export const EDGE_ATTRS = DEFAULT_EDGE_ATTRS;
 
+/**
+ * The environment barrier's two Bytes axes are placeholders, with values [1] and [3].
+ * The daemon has no spec_set of its own; the first edit declares this environment.
+ * Pass this value at genesis and echo snapshot.anchor.environment for subsequent edits.
+ * The published declaration vocabulary has no command to replace the environment.
+ * Keep the placeholder bytes in this declaration instead of restating them at each caller.
+ */
 export const PLACEHOLDER_ENVIRONMENT = Object.freeze({
   declarationSchema: Uint8Array.from([0x01]),
   specSet: Uint8Array.from([0x03]),

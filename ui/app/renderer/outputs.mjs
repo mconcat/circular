@@ -1,6 +1,7 @@
 import { key, viewContext } from './scene.mjs';
 import { codeText } from './reasons.mjs';
-import { surfaceTitle } from './surface.mjs';
+import { surfaceTitle, surfacePortRows } from './surface.mjs';
+import { requestResults } from './request-results.mjs';
 
 function spelledName(name) {
   const words = String(name).replace(/(\p{Ll}|\p{N})(\p{Lu})/gu, '$1 $2').split(/[\s._-]+/u).filter(Boolean)
@@ -16,9 +17,12 @@ export function outputsFromScene(graph, domId, connectionCode, ended = null) {
     const views = bindings.map(([role, binding]) => ({ role, port: binding.port, actor: domId(key(binding.actor)),
       node: graph.nodes.find(node => node.id === key(binding.actor)),
       context }));
+    const requests = requestResults(views.map(binding => ({...binding, rows:surfacePortRows(binding)})),
+      graph.journalPage?.items, graph.journalDiagnostic);
     return {
       id: domId(key(mount.address)), name: surfaceTitle(mount.declaration.surface) ?? spelledName(mount.address.local),
-      address: mount.address, declaration: mount.declaration, views, ended,
+      address: mount.address, declaration: mount.declaration,
+      views: views.map(binding => ({...binding, context:{...context, requests}})), ended, requests,
       submitCode: connectionCode ?? null,
     };
   });

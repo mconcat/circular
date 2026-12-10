@@ -46,9 +46,6 @@
       "@circular/client/replay": [
         "./packages/client/src/replay.d.ts"
       ],
-      "@circular/client/internal/execution": [
-        "./packages/client/src/internal/execution.d.ts"
-      ],
       "@circular/specs": [
         "./packages/specs/src/index.d.ts"
       ],
@@ -75,9 +72,6 @@
       ],
       "@circular/client/subscription": [
         "./packages/client/src/subscription.d.ts"
-      ],
-      "@circular/client/epoch-runner": [
-        "./packages/client/src/epoch-runner.d.ts"
       ],
       "@circular/protocol/authoring-values": [
         "./packages/protocol/src/authoring-values.d.ts"

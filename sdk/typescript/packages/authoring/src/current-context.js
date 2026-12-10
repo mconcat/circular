@@ -1,9 +1,11 @@
+import { circularError } from "@circular/core/internal";
+
 const namespaceStack = [];
 
 export function activeCurrentNamespace() {
   const namespace = namespaceStack.at(-1);
   if (namespace === undefined) {
-    throw new Error("circular:current is only available while an authoring program is executing");
+    throw circularError("authoring.current.namespace-unbound", "circular:current is only available while an authoring program is executing");
   }
   return namespace;
 }

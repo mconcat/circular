@@ -125,7 +125,7 @@ mod tests {
         let built = factory
             .create(&label("event"), &(), &crate::ResolvedInletShapes::default())
             .expect("input takes its label config");
-        assert_eq!(built.checkpoint(), None);
+        assert_eq!(built.try_checkpoint().unwrap(), None);
         let mut actor = BoundaryActor::<u16, u64>::new();
         let port = circular_core::PortId::try_new("_bi1_x").expect("port");
         let payload = ProductPayload::new(

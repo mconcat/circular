@@ -1,5 +1,5 @@
 use circular_core::{Boundary, Ceilings, EncodedPayload, PayloadVersionTag, Value};
-fn validate_unsettled(keys: &[Vec<u8>]) -> Result<(), String> {
+pub(crate) fn validate_unsettled(keys: &[Vec<u8>]) -> Result<(), String> {
     let mut previous = None;
     for bytes in keys {
         let key = circular_runtime::EffectId::decode(bytes)
@@ -10,26 +10,6 @@ fn validate_unsettled(keys: &[Vec<u8>]) -> Result<(), String> {
         previous = Some(key);
     }
     Ok(())
-}
-
-fn read_unsettled(
-    snapshot: &crate::SqliteJournalSnapshot,
-    source: &crate::SqliteJournal,
-    after_horizon: bool,
-) -> Result<Vec<Vec<u8>>, crate::SqliteJournalError> {
-    let custody =
-        crate::ProductCustodySnapshot::read_from_source(snapshot, after_horizon, Some(source))?;
-    let invalid = |detail: String| crate::SqliteJournalError::Integrity { detail };
-    let mut keys = std::collections::BTreeSet::new();
-    for (key, _) in custody.outboxes() {
-        keys.insert(key.clone());
-    }
-    keys.iter()
-        .map(|key| {
-            circular_runtime::EffectId::encode(key)
-                .map_err(|e| invalid(format!("restart EffectId: {e:?}")))
-        })
-        .collect()
 }
 
 circular_core::closed_table! {
@@ -183,58 +163,6 @@ pub struct RestartFacts {
     pub reason: RestartReason,
     /// Canonical, ordered unsettled custody keys; reading never settles them.
     pub unsettled: Vec<Vec<u8>>,
-    /// On crash, the last recorded checkpoint per actor at previous_sequence,
-    /// including checkpoints whose custody was subsequently settled. Assembly
-    /// decodes their existing bodies into the actor consumption boundaries.
-    pub checkpoints: Option<Vec<crate::TransactionCheckpoint<crate::ProductTransaction>>>,
-}
-
-/// `after_horizon` identifies a prefix read after a settled checkpoint horizon.
-/// `source` is the same namespace; a segment decoded mid-journal restores its
-/// context from its own last keyframe there, before the horizon if need be.
-/// Reads facts only: no append, stamp allocation or custody recovery occurs here.
-pub fn restart_facts(
-    snapshot: &crate::SqliteJournalSnapshot,
-    source: &crate::SqliteJournal,
-    after_horizon: bool,
-) -> Result<RestartFacts, String> {
-    let unsettled = read_unsettled(snapshot, source, after_horizon).map_err(|e| e.to_string())?;
-    validate_unsettled(&unsettled)?;
-    let reason = crate::shutdown::last_shutdown(snapshot, source)?
-        .map_or(RestartReason::Crash, |exit| exit.reason);
-    let checkpoints = if reason == RestartReason::Crash {
-        let mut latest = std::collections::BTreeMap::<
-            _,
-            crate::TransactionCheckpoint<crate::ProductTransaction>,
-        >::new();
-        let mut reader = crate::ProductJournalReader::default();
-        for entry in snapshot.entries() {
-            let transaction = reader
-                .read_at(source, entry.sequence().get(), entry.payload())
-                .map_err(|e| format!("restart checkpoint transaction: {e}"))?;
-            for operation in transaction.operations() {
-                if let crate::StoreTransactionOp::ReplaceCheckpoint(checkpoint) = operation {
-                    if let Some(prior) = latest.get(checkpoint.actor()) {
-                        if checkpoint.at() < prior.at()
-                            || (checkpoint.at() == prior.at() && checkpoint != prior)
-                        {
-                            return Err("restart checkpoint history is not monotone".into());
-                        }
-                    }
-                    latest.insert(checkpoint.actor().clone(), checkpoint.clone());
-                }
-            }
-        }
-        Some(latest.into_values().collect())
-    } else {
-        None
-    };
-    Ok(RestartFacts {
-        previous_sequence: snapshot.through().map_or(0, |through| through.get()),
-        reason,
-        unsettled,
-        checkpoints,
-    })
 }
 
 /// Construct the ordinary restart fact using the System actor's finished stamp.
@@ -244,7 +172,7 @@ pub fn restart_record(
 ) -> Result<crate::Record<crate::ProductStore>, String> {
     if at.producer() != &circular_runtime::ActorId::System(circular_runtime::SystemActor::Pipeline)
     {
-        return Err("restart is a System(Pipeline) record".into());
+        return Err("restart records must have System(Pipeline) as their producer".into());
     }
     let identity = crate::OpaqueId::new(at.sequence().get());
     Ok(crate::Record::Observation(

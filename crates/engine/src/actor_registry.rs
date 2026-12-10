@@ -29,6 +29,7 @@ pub enum RegistryProfile {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct IncompatibleConnectionReport {
     pub edge: DeclaredEdgeId,
+    source_is_boundary: bool,
     pub from: String,
     pub to: String,
     pub hint: String,
@@ -57,6 +58,7 @@ pub enum PlanRegistryError {
         actor_type: ActorType,
         detail: String,
         admission: Option<Box<CreateInputAdmissionError>>,
+        slot: Option<circular_actors::ConfigPath>,
     },
     PortExpansion {
         actor: Option<NamedActorId>,
@@ -85,17 +87,28 @@ pub enum PlanRegistryError {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum RequestExportInvalidity {
     UnknownActor,
-    NotInputBoundary,
+    NotInjectable,
     PortResolution(String),
-    UnknownBoundaryOutlet { available: Box<[PortId]> },
+    UnknownPort { available: Box<[PortId]> },
+}
+
+impl RequestExportInvalidity {
+    pub const fn rejection(&self) -> circular_protocol::boundary_port::BoundaryActivationRejection {
+        use circular_protocol::boundary_port::BoundaryActivationRejection;
+        match self {
+            Self::NotInjectable => BoundaryActivationRejection::RequestNotInjectable,
+            Self::UnknownActor | Self::PortResolution(_) | Self::UnknownPort { .. } => {
+                BoundaryActivationRejection::BoundaryLeafUnresolved
+            }
+        }
+    }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub enum RequestExportIngress {
-    BoundarySource {
-        emitter: NamedActorId,
-        outlet: PortId,
-    },
+pub struct RequestExportIngress {
+    pub actor: NamedActorId,
+    pub port: PortId,
+    pub side: Side,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -151,7 +164,11 @@ impl fmt::Display for PlanRegistryError {
                 write!(
                     formatter,
                     "cannot connect {} to {}: the output is {}, the input takes {}",
-                    endpoint_text(report.edge.from()),
+                    if report.source_is_boundary {
+                        actor_text(report.edge.from().actor())
+                    } else {
+                        endpoint_text(report.edge.from())
+                    },
                     endpoint_text(report.edge.to()),
                     report.from,
                     report.to,
@@ -165,13 +182,13 @@ impl fmt::Display for PlanRegistryError {
             Self::PortExpansion { detail, .. } => formatter.write_str(detail),
             Self::PreprocessInvariant { edge, step, detail } => write!(
                 formatter,
-                "cannot connect {} to {}: preprocess step {step} failed: {detail}",
+                "cannot connect {} to {}: preprocessing step {step} failed: {detail}",
                 endpoint_text(edge.from()),
                 endpoint_text(edge.to()),
             ),
             Self::ArityExceeded { actor, side, port } => write!(
                 formatter,
-                "cannot connect more than one edge to {} port {}.{port}",
+                "cannot connect more than one wire to {} port {}.{port}",
                 side_text(*side),
                 actor_text(actor),
             ),
@@ -191,15 +208,15 @@ impl fmt::Display for PlanRegistryError {
                     RequestExportInvalidity::UnknownActor => {
                         formatter.write_str("the actor does not exist")
                     }
-                    RequestExportInvalidity::NotInputBoundary => {
-                        formatter.write_str("the target is not an input boundary")
+                    RequestExportInvalidity::NotInjectable => {
+                        formatter.write_str("the target does not allow direct request injection")
                     }
                     RequestExportInvalidity::PortResolution(detail) => {
                         write!(formatter, "the port could not be resolved: {detail}")
                     }
-                    RequestExportInvalidity::UnknownBoundaryOutlet { available } => write!(
+                    RequestExportInvalidity::UnknownPort { available } => write!(
                         formatter,
-                        "the boundary has no such outlet; available outlets: {}",
+                        "the actor has no such port; request ports: {}",
                         port_list(available),
                     ),
                 }
@@ -245,7 +262,7 @@ fn flow_text(flow: &GroundFlow) -> String {
         Flow::Signal { item, rate } => {
             let rate = match rate {
                 circular_actors::RateExpr::Period(period) => {
-                    format!("every {} ticks", period.get().get())
+                    format!("period (ticks): {}", period.get().get())
                 }
                 circular_actors::RateExpr::RateVar(name) => format!("rate {name}"),
             };
@@ -300,6 +317,7 @@ type ContainerPorts = BTreeMap<(Side, PortId), EndpointFlow>;
 
 #[derive(Clone, Debug)]
 struct EndpointFlow {
+    boundary_port: bool,
     flow: circular_actors::Flow,
     arity: circular_actors::Arity,
     undeclared_any: bool,
@@ -307,12 +325,11 @@ struct EndpointFlow {
 
 /// Immutable registration/shape output owned by one admitted plan revision.
 /// Lookups do not retain a AuthoredProjection or invoke flatten, config folding, or CEL parsing.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 pub struct ResolvedRevisionPorts {
+    registry: RegistryProfile,
     actors: std::sync::Arc<BTreeMap<NamedActorId, Result<ResolvedActorPorts, PlanRegistryError>>>,
     requests: std::sync::Arc<BTreeMap<(ScopeId, ExportName), RequestExportIngress>>,
-    carried_shapes:
-        std::sync::Arc<BTreeMap<(NamedActorId, Side, PortId), Result<GroundShape, String>>>,
 }
 
 #[derive(Clone, Debug)]
@@ -322,28 +339,40 @@ struct ResolvedActorPorts {
 }
 
 impl ResolvedRevisionPorts {
-    pub fn resolve(plan: &AuthoredProjection) -> Result<Self, PlanRegistryError> {
-        let mut ports = Self::default();
-        resolve_plan_shape(plan, RegistryProfile::Published, None, Some(&mut ports))?;
-        ports.carried_shapes = std::sync::Arc::new(runtime_shapes::derive(plan)?);
+    pub fn resolve(
+        plan: &AuthoredProjection,
+        graph: Result<&crate::run_graph::RunGraph, &crate::run_graph::GraphError>,
+        registry: RegistryProfile,
+    ) -> Result<Self, PlanRegistryError> {
+        let mut ports = Self {
+            registry,
+            actors: Default::default(),
+            requests: Default::default(),
+        };
+        resolve_plan_shape(plan, graph, registry, &mut ports)?;
         Ok(ports)
     }
 
-    pub fn carried_shape(
-        &self,
-        actor: &NamedActorId,
-        port: &PortId,
-        input: bool,
-    ) -> Option<&Result<GroundShape, String>> {
-        self.carried_shapes.get(&(
-            actor.clone(),
-            if input { Side::Inlet } else { Side::Outlet },
-            port.clone(),
-        ))
+    pub const fn registry(&self) -> RegistryProfile {
+        self.registry
     }
 
-    pub fn contains_actor(&self, actor: &NamedActorId) -> bool {
-        self.actors.contains_key(actor)
+    pub fn inlets(&self) -> BTreeMap<NamedActorId, circular_actors::ResolvedInletShapes> {
+        self.actors
+            .iter()
+            .filter_map(|(actor, resolved)| {
+                let shapes = circular_actors::ResolvedInletShapes::new(
+                    resolved
+                        .as_ref()
+                        .ok()?
+                        .shapes
+                        .iter()
+                        .filter(|((side, _), _)| *side == Side::Inlet)
+                        .filter_map(|((_, port), shape)| Some((port.clone(), shape.clone()?))),
+                );
+                (!shapes.is_empty()).then(|| (actor.clone(), shapes))
+            })
+            .collect()
     }
 
     pub fn request(&self, scope: &ScopeId, name: &ExportName) -> Option<&RequestExportIngress> {
@@ -374,65 +403,14 @@ impl ResolvedRevisionPorts {
     }
 }
 
-struct ResolvedLayer {
-    ports: ContainerPorts,
-    shape: Option<GroundShape>,
-}
-
-pub(crate) fn resolve_plan(
-    plan: &AuthoredProjection,
-    profile: RegistryProfile,
-) -> Result<(), PlanRegistryError> {
-    resolve_plan_shape(plan, profile, None, None).map(|_| ())
-}
-
-pub(crate) fn resolve_plan_inlets(
-    plan: &AuthoredProjection,
-    profile: RegistryProfile,
-) -> Result<BTreeMap<NamedActorId, circular_actors::ResolvedInletShapes>, PlanRegistryError> {
-    let mut ports = ResolvedRevisionPorts::default();
-    resolve_plan_shape(plan, profile, None, Some(&mut ports))?;
-    Ok(ports
-        .actors
-        .iter()
-        .filter_map(|(actor, resolved)| {
-            let shapes = circular_actors::ResolvedInletShapes::new(
-                resolved
-                    .as_ref()
-                    .ok()?
-                    .shapes
-                    .iter()
-                    .filter(|((side, _), _)| *side == Side::Inlet)
-                    .filter_map(|((_, port), shape)| Some((port.clone(), shape.clone()?))),
-            );
-            (!shapes.is_empty()).then(|| (actor.clone(), shapes))
-        })
-        .collect())
-}
-
-/// Resolve a retained port with the same actor-local substitution as plan admission.
-pub fn recorded_port_shape(
-    plan: &AuthoredProjection,
-    actor: &NamedActorId,
-    port: &PortId,
-    input: bool,
-) -> Result<Option<GroundShape>, PlanRegistryError> {
-    resolve_plan_shape(
-        plan,
-        RegistryProfile::Published,
-        Some((actor, port, if input { Side::Inlet } else { Side::Outlet })),
-        None,
-    )
-}
-
 fn resolve_plan_shape(
     plan: &AuthoredProjection,
+    graph: Result<&crate::run_graph::RunGraph, &crate::run_graph::GraphError>,
     profile: RegistryProfile,
-    query: Option<(&NamedActorId, &PortId, Side)>,
-    mut output: Option<&mut ResolvedRevisionPorts>,
-) -> Result<Option<GroundShape>, PlanRegistryError> {
+    output: &mut ResolvedRevisionPorts,
+) -> Result<(), PlanRegistryError> {
     let refused = plan.refused();
-    let resolved = fold_projection::<Result<ResolvedLayer, PlanRegistryError>>(plan, |layer| {
+    fold_projection::<Result<ContainerPorts, PlanRegistryError>>(plan, |layer| {
         for (actor, declaration) in layer.actors() {
             let actor_type = *declaration.domain().actor_type();
             if profile == RegistryProfile::Published
@@ -476,97 +454,77 @@ fn resolve_plan_shape(
             actor_type: ActorType::PipelineActor,
             detail: format!("container boundary interface identity: {error}"),
         })?;
-        let mut shape = None;
         for (segment, child) in layer.into_scopes() {
-            let child = child?;
-            if child.shape.is_some() {
-                shape = child.shape;
-            }
-            containers.insert(segment.name().clone(), child.ports);
+            containers.insert(segment.name().clone(), child?);
         }
         let edges = standing_edges(edges, actors, &containers, refused);
         let edges = edges.as_ref();
-        if let Some((actor, port, side)) = query.filter(|(actor, _, _)| actors.contains_key(*actor))
-        {
-            let environment = substitute_scope(edges, actors, &containers)?;
-            let flow = resolve_endpoint(actors, &containers, actor, side, port)?.flow;
-            shape = environment.ground(actor, &flow).map(|flow| {
-                GroundShape::try_new(flow.as_flow().item().clone()).expect("ground item")
+        let environment = substitute_scope(edges, actors, &containers)?;
+        for (actor, declaration) in actors {
+            let actor_type = *declaration.domain().actor_type();
+            let resolved = resolve_ports(
+                Some(actor),
+                actor_type,
+                declaration.domain().config(),
+                BoundaryActorGeneration::new(declaration.authored_generation()),
+            )
+            .map(|ports| {
+                let mut flows = BTreeMap::new();
+                for port in ports.inlets() {
+                    flows.insert((Side::Inlet, port.id().clone()), port.ty().clone());
+                }
+                for port in ports.outlets() {
+                    flows.insert((Side::Outlet, port.id().clone()), port.ty().clone());
+                }
+                let spec = get(actor_type);
+                let faces = match spec.boundary() {
+                    Some(rule) => Some(match rule.side() {
+                        Side::Outlet => (Side::Outlet, Side::Inlet),
+                        Side::Inlet => (Side::Inlet, Side::Outlet),
+                    }),
+                    None => spec.is_source().then_some((Side::Outlet, Side::Inlet)),
+                };
+                if let Some((public, runtime)) = faces {
+                    let mirrored = flows
+                        .iter()
+                        .filter(|((side, _), _)| *side == public)
+                        .map(|((_, port), flow)| ((runtime, port.clone()), flow.clone()))
+                        .collect::<Vec<_>>();
+                    flows.extend(mirrored);
+                }
+                for inlet in spec.runtime_inlets() {
+                    flows.insert((Side::Inlet, inlet.id()), inlet.flow().clone());
+                }
+                if let Some(boundary) = containers.get(actor.name()) {
+                    for (key, port) in boundary {
+                        flows.insert(key.clone(), port.flow.clone());
+                    }
+                }
+                ResolvedActorPorts {
+                    shapes: flows
+                        .into_iter()
+                        .map(|(key, flow)| {
+                            (
+                                key,
+                                environment.ground(actor, &flow).map(|flow| {
+                                    GroundShape::try_new(flow.as_flow().item().clone())
+                                        .expect("ground item")
+                                }),
+                            )
+                        })
+                        .collect(),
+                    available: [Side::Inlet, Side::Outlet]
+                        .into_iter()
+                        .map(|side| (side, circular_actors::available_ports(&ports, side)))
+                        .collect(),
+                }
             });
+            std::sync::Arc::get_mut(&mut output.actors)
+                .expect("port output is built before sharing")
+                .insert(actor.clone(), resolved);
         }
 
-        if let Some(output) = output.as_deref_mut() {
-            let environment = substitute_scope(edges, actors, &containers)?;
-            for (actor, declaration) in actors {
-                let actor_type = *declaration.domain().actor_type();
-                let resolved = resolve_ports(
-                    Some(actor),
-                    actor_type,
-                    declaration.domain().config(),
-                    BoundaryActorGeneration::new(declaration.authored_generation()),
-                )
-                .map(|ports| {
-                    let mut flows = BTreeMap::new();
-                    for port in ports.inlets() {
-                        flows.insert((Side::Inlet, port.id().clone()), port.ty().clone());
-                    }
-                    for port in ports.outlets() {
-                        flows.insert((Side::Outlet, port.id().clone()), port.ty().clone());
-                    }
-                    let spec = get(actor_type);
-                    let faces = match spec.boundary() {
-                        Some(rule) => Some(match rule.side() {
-                            Side::Outlet => (Side::Outlet, Side::Inlet),
-                            Side::Inlet => (Side::Inlet, Side::Outlet),
-                        }),
-                        None => spec.is_source().then_some((Side::Outlet, Side::Inlet)),
-                    };
-                    if let Some((public, runtime)) = faces {
-                        let mirrored = flows
-                            .iter()
-                            .filter(|((side, _), _)| *side == public)
-                            .map(|((_, port), flow)| ((runtime, port.clone()), flow.clone()))
-                            .collect::<Vec<_>>();
-                        flows.extend(mirrored);
-                    }
-                    if let Some((flow, _)) =
-                        circular_actors::derived_error_outlet(actor_type, Side::Outlet, "_error")
-                    {
-                        flows
-                            .entry((Side::Outlet, PortId::try_new("_error".to_owned()).unwrap()))
-                            .or_insert(flow);
-                    }
-                    if let Some(boundary) = containers.get(actor.name()) {
-                        for (key, port) in boundary {
-                            flows.insert(key.clone(), port.flow.clone());
-                        }
-                    }
-                    ResolvedActorPorts {
-                        shapes: flows
-                            .into_iter()
-                            .map(|(key, flow)| {
-                                (
-                                    key,
-                                    environment.ground(actor, &flow).map(|flow| {
-                                        GroundShape::try_new(flow.as_flow().item().clone())
-                                            .expect("ground item")
-                                    }),
-                                )
-                            })
-                            .collect(),
-                        available: [Side::Inlet, Side::Outlet]
-                            .into_iter()
-                            .map(|side| (side, circular_actors::available_ports(&ports, side)))
-                            .collect(),
-                    }
-                });
-                std::sync::Arc::get_mut(&mut output.actors)
-                    .expect("port output is built before sharing")
-                    .insert(actor.clone(), resolved);
-            }
-        }
-
-        validate_edges(edges, actors, &containers)?;
+        validate_edges(edges, actors, &containers, &environment)?;
 
         let mut ports = ContainerPorts::new();
         for (side, bindings) in [
@@ -581,10 +539,9 @@ fn resolve_plan_shape(
                 ports.insert((side, outer.clone()), resolved);
             }
         }
-        Ok(ResolvedLayer { ports, shape })
+        Ok(ports)
     })?;
-    validate_request_exports(plan, output)?;
-    Ok(resolved.shape)
+    validate_request_exports(plan, graph, output)
 }
 
 fn standing_edges<'a>(
@@ -612,34 +569,19 @@ fn standing_edges<'a>(
     )
 }
 
-/// Validate a daemon-authored product plan through the canonical published
-/// registry without activating a runtime.
-///
-/// Authoring admission uses this read-only seam to prove edited dynamic ports,
-/// Flow substitution, arity, boundary bindings, and request exports against
-/// the complete candidate graph before it issues a mutation receipt.
-pub fn validate_published_plan(plan: &AuthoredProjection) -> Result<(), PlanRegistryError> {
-    resolve_plan(plan, RegistryProfile::Published)
-}
-
 fn validate_request_exports(
     plan: &AuthoredProjection,
-    mut output: Option<&mut ResolvedRevisionPorts>,
+    graph: Result<&crate::run_graph::RunGraph, &crate::run_graph::GraphError>,
+    output: &mut ResolvedRevisionPorts,
 ) -> Result<(), PlanRegistryError> {
-    let graph = std::cell::OnceCell::new();
     fold_projection::<Result<(), PlanRegistryError>>(plan, |layer| {
         let scope = layer.scope().clone();
         for (export_name, export) in layer.exports() {
             let Some(reference) = export.request_boundary_ref() else {
                 continue;
             };
-            let graph = graph.get_or_init(|| {
-                crate::run_graph::flatten(plan)
-                    .map_err(|error| RequestExportInvalidity::PortResolution(error.to_string()))
-            });
             let ingress = graph
-                .as_ref()
-                .map_err(Clone::clone)
+                .map_err(|error| RequestExportInvalidity::PortResolution(error.to_string()))
                 .and_then(|graph| request_export_ingress_resolved(plan, graph, &reference))
                 .map_err(|reason| PlanRegistryError::InvalidRequestExport {
                     export: export_name.clone(),
@@ -647,11 +589,9 @@ fn validate_request_exports(
                     port: reference.port().clone(),
                     reason,
                 })?;
-            if let Some(output) = output.as_deref_mut() {
-                std::sync::Arc::get_mut(&mut output.requests)
-                    .expect("request output is built before sharing")
-                    .insert((scope.clone(), export_name.clone()), ingress);
-            }
+            std::sync::Arc::get_mut(&mut output.requests)
+                .expect("request output is built before sharing")
+                .insert((scope.clone(), export_name.clone()), ingress);
         }
         for child in layer.into_scopes().into_values() {
             child?;
@@ -665,51 +605,25 @@ fn request_export_ingress_resolved(
     graph: &crate::run_graph::RunGraph,
     reference: &BoundaryPortRef,
 ) -> Result<RequestExportIngress, RequestExportInvalidity> {
-    let actor = reference.actor();
-    let port = reference.port();
     let boundaries = AuthoredBoundaries::of(plan);
-    if let Some(inner) = boundaries.reference(actor, port, Side::Inlet) {
-        let declaration = graph
-            .actors()
-            .get(inner.actor())
-            .ok_or(RequestExportInvalidity::UnknownActor)?;
-        let actor_type = *declaration.domain().actor_type();
-        let spec = get(actor_type);
-        let Some(boundary) = spec.boundary() else {
-            return Err(RequestExportInvalidity::NotInputBoundary);
-        };
-        if boundary.direction() != circular_protocol::boundary_port::BoundaryPortDirection::Inlet
-            || boundary.side() != Side::Outlet
-        {
-            return Err(RequestExportInvalidity::NotInputBoundary);
-        }
-        let ports = resolve_ports(
-            Some(inner.actor()),
-            actor_type,
-            declaration.domain().config(),
-            BoundaryActorGeneration::new(declaration.authored_generation()),
-        )
-        .map_err(|error| RequestExportInvalidity::PortResolution(error.to_string()))?;
-        let available = ports
-            .outlets()
-            .iter()
-            .map(|candidate| candidate.id().clone())
-            .collect::<Vec<_>>();
-        return available
-            .iter()
-            .any(|candidate| candidate == inner.port())
-            .then(|| RequestExportIngress::BoundarySource {
-                emitter: inner.actor().clone(),
-                outlet: inner.port().clone(),
-            })
-            .ok_or_else(|| RequestExportInvalidity::UnknownBoundaryOutlet {
-                available: available.into_boxed_slice(),
-            });
-    }
+    let endpoint = boundaries
+        .reference(reference.actor(), reference.port(), Side::Inlet)
+        .unwrap_or_else(|| {
+            circular_plan::Endpoint::new(reference.actor().clone(), reference.port().clone())
+        });
     let declaration = graph
         .actors()
-        .get(actor)
+        .get(endpoint.actor())
         .ok_or(RequestExportInvalidity::UnknownActor)?;
+    request_ingress_at(&endpoint, declaration)
+}
+
+pub(crate) fn request_ingress_at(
+    endpoint: &circular_plan::Endpoint,
+    declaration: &ActorDecl,
+) -> Result<RequestExportIngress, RequestExportInvalidity> {
+    let actor = endpoint.actor();
+    let port = endpoint.port();
     let actor_type = *declaration.domain().actor_type();
     let spec = get(actor_type);
     let ports = resolve_ports(
@@ -720,30 +634,42 @@ fn request_export_ingress_resolved(
     )
     .map_err(|error| RequestExportInvalidity::PortResolution(error.to_string()))?;
 
-    if let Some(boundary) = spec.boundary() {
-        if boundary.direction() != circular_protocol::boundary_port::BoundaryPortDirection::Inlet
-            || boundary.side() != Side::Outlet
-        {
-            return Err(RequestExportInvalidity::NotInputBoundary);
-        }
-        let available = ports
-            .outlets()
-            .iter()
-            .map(|candidate| candidate.id().clone())
-            .collect::<Vec<_>>();
-        return available
-            .iter()
-            .any(|candidate| candidate == port)
-            .then(|| RequestExportIngress::BoundarySource {
-                emitter: actor.clone(),
-                outlet: port.clone(),
-            })
-            .ok_or_else(|| RequestExportInvalidity::UnknownBoundaryOutlet {
-                available: available.into_boxed_slice(),
-            });
+    let input_boundary = spec.is_writable_boundary();
+    let requestable = ports
+        .inlets()
+        .iter()
+        .filter(|candidate| candidate.injectable())
+        .map(|candidate| (candidate.id().clone(), Side::Inlet))
+        .chain(
+            ports
+                .outlets()
+                .iter()
+                .filter(|_| input_boundary)
+                .map(|candidate| (candidate.id().clone(), Side::Outlet)),
+        )
+        .collect::<Vec<_>>();
+    if let Some((_, side)) = requestable.iter().find(|(candidate, _)| candidate == port) {
+        return Ok(RequestExportIngress {
+            actor: actor.clone(),
+            port: port.clone(),
+            side: *side,
+        });
     }
-
-    Err(RequestExportInvalidity::NotInputBoundary)
+    if ports
+        .inlets()
+        .iter()
+        .map(|candidate| candidate.id())
+        .chain(ports.outlets().iter().map(|candidate| candidate.id()))
+        .any(|candidate| candidate == port)
+    {
+        return Err(RequestExportInvalidity::NotInjectable);
+    }
+    Err(RequestExportInvalidity::UnknownPort {
+        available: requestable
+            .into_iter()
+            .map(|(candidate, _)| candidate)
+            .collect(),
+    })
 }
 
 #[derive(Default)]
@@ -843,11 +769,43 @@ pub fn observation_mount_actor(
     actor: &NamedActorId,
     port: &PortId,
 ) -> Result<NamedActorId, circular_protocol::boundary_port::BoundaryActivationRejection> {
+    ObservationMounts::of(plan, crate::run_graph::flatten(plan).as_ref()).actor(actor, port)
+}
+
+pub(crate) struct ObservationMounts(
+    Result<AuthoredBoundaries, circular_protocol::boundary_port::BoundaryActivationRejection>,
+);
+
+impl ObservationMounts {
+    #[must_use]
+    pub(crate) fn of(
+        plan: &AuthoredProjection,
+        graph: Result<&crate::run_graph::RunGraph, &crate::run_graph::GraphError>,
+    ) -> Self {
+        Self(graph.map(|_| AuthoredBoundaries::of(plan)).map_err(|_| {
+            circular_protocol::boundary_port::BoundaryActivationRejection::BoundaryLeafUnresolved
+        }))
+    }
+
+    pub(crate) fn actor(
+        &self,
+        actor: &NamedActorId,
+        port: &PortId,
+    ) -> Result<NamedActorId, circular_protocol::boundary_port::BoundaryActivationRejection> {
+        self.0
+            .as_ref()
+            .map_err(|rejection| *rejection)
+            .and_then(|boundaries| observation_actor_in(boundaries, actor, port))
+    }
+}
+
+fn observation_actor_in(
+    boundaries: &AuthoredBoundaries,
+    actor: &NamedActorId,
+    port: &PortId,
+) -> Result<NamedActorId, circular_protocol::boundary_port::BoundaryActivationRejection> {
     use circular_protocol::boundary_port::BoundaryActivationRejection;
 
-    crate::run_graph::flatten(plan)
-        .map_err(|_| BoundaryActivationRejection::BoundaryLeafUnresolved)?;
-    let boundaries = AuthoredBoundaries::of(plan);
     let declarations = &boundaries.declarations;
     let mut output = if let Some(inner) = boundaries.reference(actor, port, Side::Outlet) {
         inner
@@ -906,37 +864,13 @@ pub fn request_mount_actors(
 
     let graph = crate::run_graph::flatten(plan)
         .map_err(|_| BoundaryActivationRejection::BoundaryLeafUnresolved)?;
-    let boundaries = AuthoredBoundaries::of(plan);
-    let input = if let Some(inner) = boundaries.reference(actor, port, Side::Inlet) {
-        inner
-    } else {
-        let Some(declaration) = graph.actors().get(actor) else {
-            return Err(BoundaryActivationRejection::BoundaryLeafUnresolved);
-        };
-        let actor_type = *declaration.domain().actor_type();
-        if boundary_direction(actor_type)
-            != Some(circular_protocol::boundary_port::BoundaryPortDirection::Inlet)
-        {
-            return Err(BoundaryActivationRejection::BoundaryLeafUnresolved);
-        }
-        let ports = resolve_ports(
-            Some(actor),
-            actor_type,
-            declaration.domain().config(),
-            BoundaryActorGeneration::new(declaration.authored_generation()),
-        )
-        .map_err(|_| BoundaryActivationRejection::BoundaryLeafUnresolved)?;
-        if !ports
-            .outlets()
-            .iter()
-            .any(|candidate| candidate.id() == port)
-        {
-            return Err(BoundaryActivationRejection::BoundaryLeafUnresolved);
-        }
-        circular_plan::Endpoint::new(actor.clone(), port.clone())
-    };
-
-    Ok(vec![input.actor().clone()])
+    let ingress = request_export_ingress_resolved(
+        plan,
+        &graph,
+        &BoundaryPortRef::new(actor.clone(), port.clone()),
+    )
+    .map_err(|reason| reason.rejection())?;
+    Ok(vec![ingress.actor])
 }
 
 #[derive(Debug, Default)]
@@ -1015,7 +949,10 @@ impl EdgePreprocessTypes {
                         return None;
                     }
                 }
-                CompiledStep::Bang | CompiledStep::Parse(..) | CompiledStep::Flatten(..) => {
+                CompiledStep::Bang
+                | CompiledStep::Parse(..)
+                | CompiledStep::Flatten(..)
+                | CompiledStep::Encode(..) => {
                     return Some(input);
                 }
             }
@@ -1047,7 +984,18 @@ impl EdgePreprocessTypes {
                     }
                 }
                 CompiledStep::Filter(_) => current,
-                CompiledStep::Bang | CompiledStep::Parse(..) | CompiledStep::Flatten(..) => {
+                CompiledStep::Flatten(config) => {
+                    let shape = config.output_shape(current.item());
+                    unresolved_any = unresolved_any && shape_contains_any(&shape);
+                    match output {
+                        Flow::Stream(_) => Flow::Stream(shape),
+                        Flow::Signal { rate, .. } => Flow::Signal {
+                            item: shape,
+                            rate: rate.clone(),
+                        },
+                    }
+                }
+                CompiledStep::Bang | CompiledStep::Parse(..) | CompiledStep::Encode(..) => {
                     unresolved_any = false;
                     output.clone()
                 }
@@ -1063,7 +1011,7 @@ impl EdgePreprocessTypes {
         &self,
         edge: &DeclaredEdgeId,
         source: &GroundFlow,
-        dynamic_entry: bool,
+        endpoint: &EndpointFlow,
     ) -> Result<GroundFlow, PlanRegistryError> {
         use crate::inlet_preprocess::CompiledStep;
         let mut current = source.clone();
@@ -1081,13 +1029,14 @@ impl EdgePreprocessTypes {
             let required = environment
                 .ground(input)
                 .expect("retained unary input has no rate variable");
-            if !(index == 0 && dynamic_entry || connectable(&current, &required)) {
+            if !(index == 0 && endpoint.undeclared_any || connectable(&current, &required)) {
                 return Err(PlanRegistryError::IncompatibleConnection(Box::new(
                     IncompatibleConnectionReport {
                         edge: edge.clone(),
+                        source_is_boundary: endpoint.boundary_port,
                         from: flow_text(&current),
                         to: flow_text(&required),
-                        hint: format!("preprocess step {index} input"),
+                        hint: format!("input to preprocessing step {index}"),
                     },
                 )));
             }
@@ -1123,7 +1072,18 @@ impl EdgePreprocessTypes {
                     GroundFlow::try_new(flow).expect("wire constructor and ground snippet result")
                 }
                 CompiledStep::Filter(_) => current,
-                CompiledStep::Bang | CompiledStep::Parse(..) | CompiledStep::Flatten(..) => {
+                CompiledStep::Flatten(config) => {
+                    let shape = config.output_shape(current.as_flow().item());
+                    let flow = match output {
+                        Flow::Stream(_) => Flow::Stream(shape),
+                        Flow::Signal { rate, .. } => Flow::Signal {
+                            item: shape,
+                            rate: rate.clone(),
+                        },
+                    };
+                    GroundFlow::try_new(flow).expect("ground input yields ground flatten output")
+                }
+                CompiledStep::Bang | CompiledStep::Parse(..) | CompiledStep::Encode(..) => {
                     environment
                         .ground(output)
                         .expect("retained fixed output is ground")
@@ -1178,7 +1138,7 @@ fn substitute_scope(
         let program = &preprocess[edge_id];
         let mut emitted = environment
             .ground(edge.from().actor(), &from.flow)
-            .map(|ground| program.output(edge_id, &ground, from.undeclared_any))
+            .map(|ground| program.output(edge_id, &ground, &from))
             .transpose()?;
         if emitted.is_none() && seed_snippet_outputs {
             let source = environment.at(edge.from().actor()).map_or_else(
@@ -1260,8 +1220,76 @@ fn validate_edges(
     edges: &BTreeMap<DeclaredEdgeId, circular_plan::EdgeDecl>,
     actors: &BTreeMap<NamedActorId, ActorDecl>,
     containers: &BTreeMap<circular_plan::Name, ContainerPorts>,
+    environment: &ScopeSubstitution,
 ) -> Result<(), PlanRegistryError> {
-    let environment = substitute_scope(edges, actors, containers)?;
+    for (actor, declaration) in actors {
+        let actor_type = *declaration.domain().actor_type();
+        let spec = registration(actor_type).spec();
+        let mut slots = BTreeSet::new();
+        for reference in declaration.config_refs() {
+            let path = reference.slot.segments().iter().fold(
+                circular_actors::capabilities::ConfigPath::root(),
+                |path, key| path.join_key(key.clone()),
+            );
+            let reject = |detail: String| PlanRegistryError::ConfigFold {
+                actor_type,
+                detail: format!(
+                    "ConfigRejected: actor `{actor}`; config.{}: {detail}",
+                    reference.slot
+                ),
+                admission: None,
+                slot: Some(path.clone()),
+            };
+            if !slots.insert(reference.slot.clone()) {
+                return Err(reject("duplicate config reference slot".into()));
+            }
+            if reference.from.0.scope() != actor.scope() || !actors.contains_key(&reference.from.0)
+            {
+                return Err(reject(format!(
+                    "reference source `{}` must be an actor in the same scope",
+                    reference.from.0
+                )));
+            }
+            let slot = spec
+                .config()
+                .get(&path)
+                .ok_or_else(|| reject("unregistered config slot".into()))?;
+            if spec.config_is_structural(&reference.slot) {
+                return Err(reject(
+                    "config reference cannot change ports or capability requirements".into(),
+                ));
+            }
+            let port = PortId::try_new(reference.from.1.clone())
+                .map_err(|error| reject(error.to_string()))?;
+            let source =
+                resolve_endpoint(actors, containers, &reference.from.0, Side::Outlet, &port)
+                    .map_err(|error| reject(error.to_string()))?;
+            let flow = environment
+                .ground(&reference.from.0, &source.flow)
+                .ok_or_else(|| {
+                    reject(
+                        PlanRegistryError::UnassignedTypeVar {
+                            actor: reference.from.0.clone(),
+                            side: Side::Outlet,
+                            port,
+                        }
+                        .to_string(),
+                    )
+                })?;
+            let item = flow.as_flow().item();
+            if !matches!(item, circular_actors::Shape::Any) {
+                let from =
+                    GroundFlow::try_new(Flow::Stream(item.clone())).expect("ground outlet item");
+                let to = GroundFlow::try_new(Flow::Stream(slot.space().shape().clone()))
+                    .map_err(|_| reject("config slot shape is unresolved".into()))?;
+                if !connectable(&from, &to) {
+                    return Err(reject(
+                        "outlet item shape is incompatible with the config slot".into(),
+                    ));
+                }
+            }
+        }
+    }
 
     let mut incidences =
         BTreeMap::<(NamedActorId, Side, PortId), (usize, circular_actors::Arity)>::new();
@@ -1289,7 +1317,7 @@ fn validate_edges(
                     side: Side::Outlet,
                     port: edge.from().port().clone(),
                 })?;
-            let from_ty = EdgePreprocessTypes::resolve(edge)?.output(edge_id, &from_ty, false)?;
+            let from_ty = EdgePreprocessTypes::resolve(edge)?.output(edge_id, &from_ty, &from)?;
             let to_ty = environment
                 .ground(edge.to().actor(), &to.flow)
                 .ok_or_else(|| PlanRegistryError::UnassignedTypeVar {
@@ -1298,12 +1326,14 @@ fn validate_edges(
                     port: edge.to().port().clone(),
                 })?;
             if !connectable(&from_ty, &to_ty) {
+                let source_is_boundary = from.boundary_port;
                 let from = flow_text(&from_ty);
                 let to = flow_text(&to_ty);
                 let hint = any_hint(&from, &to);
                 return Err(PlanRegistryError::IncompatibleConnection(Box::new(
                     IncompatibleConnectionReport {
                         edge: edge_id.clone(),
+                        source_is_boundary,
                         from,
                         to,
                         hint,
@@ -1338,7 +1368,7 @@ fn validate_edges(
     Ok(())
 }
 
-fn resolve_ports(
+pub(crate) fn resolve_ports(
     actor: Option<&NamedActorId>,
     actor_type: ActorType,
     config: &circular_plan::Config,
@@ -1348,6 +1378,7 @@ fn resolve_ports(
     if spec.boundary().is_none()
         && spec.ports().dynamic().is_empty()
         && spec.ports().choices().is_empty()
+        && spec.ports().branches().is_empty()
     {
         return Ok(spec.ports().fixed().clone());
     }
@@ -1399,6 +1430,7 @@ fn fold_actor_config(
             error,
         ),
         admission: None,
+        slot: None,
     })
 }
 
@@ -1406,10 +1438,43 @@ fn fold_actor_config(
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct DeclaredPort {
     id: PortId,
+    display_label: Option<circular_actors::Label>,
     flow: Flow,
+    primary: bool,
+    injectable: bool,
 }
 
 impl DeclaredPort {
+    fn from_spec<D: circular_actors::Direction>(
+        port: &circular_actors::PortSpec<D>,
+        injectable: bool,
+    ) -> Self {
+        Self {
+            id: port.id().clone(),
+            display_label: port.derived_label().cloned(),
+            flow: port.ty().clone(),
+            primary: port.primary(),
+            injectable,
+        }
+    }
+
+    #[must_use]
+    pub fn display_label(&self) -> Option<&str> {
+        self.display_label
+            .as_ref()
+            .map(circular_actors::Label::as_str)
+    }
+
+    #[must_use]
+    pub const fn injectable(&self) -> bool {
+        self.injectable
+    }
+
+    #[must_use]
+    pub const fn primary(&self) -> bool {
+        self.primary
+    }
+
     #[must_use]
     pub const fn id(&self) -> &PortId {
         &self.id
@@ -1423,9 +1488,8 @@ impl DeclaredPort {
 
 /// The complete declared port set for one authored actor declaration.
 ///
-/// Dynamic rules and the derived `_error` outlet are resolved by the same
-/// registration path used for plan admission. No consumer has to infer a Flow
-/// from an id or re-run the derivation rule.
+/// Dynamic rules are resolved by the same registration path used for plan
+/// admission. No consumer has to infer a Flow from an id.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct DeclaredPorts {
     inlets: Box<[DeclaredPort]>,
@@ -1488,27 +1552,13 @@ fn resolve_declared_ports_inner(
     let inlets = ports
         .inlets()
         .iter()
-        .map(|port| DeclaredPort {
-            id: port.id().clone(),
-            flow: port.ty().clone(),
-        })
+        .map(|port| DeclaredPort::from_spec(port, port.injectable()))
         .collect::<Vec<_>>();
-    let mut outlets = ports
+    let outlets = ports
         .outlets()
         .iter()
-        .map(|port| DeclaredPort {
-            id: port.id().clone(),
-            flow: port.ty().clone(),
-        })
+        .map(|port| DeclaredPort::from_spec(port, false))
         .collect::<Vec<_>>();
-    if let Some((flow, _arity)) =
-        circular_actors::derived_error_outlet(actor_type, Side::Outlet, "_error")
-    {
-        let id = PortId::try_new("_error".to_owned()).expect("registered derived port is valid");
-        if !outlets.iter().any(|port| port.id == id) {
-            outlets.push(DeclaredPort { id, flow });
-        }
-    }
     Ok(DeclaredPorts {
         inlets: inlets.into_boxed_slice(),
         outlets: outlets.into_boxed_slice(),
@@ -1527,10 +1577,7 @@ fn named_actor_from_authored_key(actor: &PlanActorKey) -> Result<NamedActorId, P
 
 fn any_hint(from: &str, to: &str) -> String {
     if from.contains("Any") && !to.contains("Any") {
-        "the producing side is `Any` — either the element published it that way, or the \
-         branches of a condition in the authored snippet produced different shapes and \
-         were joined. If it is the latter, the branches must agree down to the field \
-         kinds: matching only the names folds them again"
+        "the output type contains `Any`. Check the element’s declared type and the branches in the snippet. If the branches return objects, their field names and types must match."
             .to_owned()
     } else {
         String::new()
@@ -1547,7 +1594,10 @@ fn resolve_endpoint(
     if let Some(ports) = containers.get(actor.name())
         && let Some(resolved) = ports.get(&(side, port.clone()))
     {
-        return Ok(resolved.clone());
+        return Ok(EndpointFlow {
+            boundary_port: true,
+            ..resolved.clone()
+        });
     }
     let declaration = actors.get(actor).expect(
         "AuthoredProjectionBuilder validates that every edge endpoint is an actor in this layer",
@@ -1592,15 +1642,14 @@ fn resolve_endpoint(
         }
         _ => false,
     };
-    let (flow, arity) = found
-        .or_else(|| circular_actors::derived_error_outlet(actor_type, side, port.as_str()))
-        .ok_or_else(|| PlanRegistryError::UnknownPort {
-            actor: actor.clone(),
-            side,
-            port: port.clone(),
-            available: circular_actors::available_ports(&ports, side),
-        })?;
+    let (flow, arity) = found.ok_or_else(|| PlanRegistryError::UnknownPort {
+        actor: actor.clone(),
+        side,
+        port: port.clone(),
+        available: circular_actors::available_ports(&ports, side),
+    })?;
     Ok(EndpointFlow {
+        boundary_port: spec.boundary().is_some_and(|rule| rule.side() == side),
         flow,
         arity,
         undeclared_any,
@@ -1635,11 +1684,67 @@ mod tests {
             .add_actor(plan_name("map"), declaration(ActorType::FixtureMap))
             .unwrap();
         let plan = builder.finish().unwrap();
-        resolve_plan(&plan, RegistryProfile::Fixture).unwrap();
+        ResolvedRevisionPorts::resolve(
+            &plan,
+            crate::run_graph::flatten(&plan).as_ref(),
+            RegistryProfile::Fixture,
+        )
+        .unwrap();
         assert!(matches!(
-            resolve_plan(&plan, RegistryProfile::Published),
+            ResolvedRevisionPorts::resolve(
+                &plan,
+                crate::run_graph::flatten(&plan).as_ref(),
+                RegistryProfile::Published
+            ),
             Err(PlanRegistryError::FixtureLocalActorInPublishedPlan { .. })
         ));
+    }
+
+    #[test]
+    fn a_container_port_comes_from_its_child_boundary() {
+        let mut builder = AuthoredProjectionBuilder::new();
+        let upstream = builder
+            .add_actor(plan_name("upstream"), declaration(ActorType::FixtureMap))
+            .expect("root actor");
+        builder
+            .enter_scope(plan_name("cell"), PipelineActorDecl::default())
+            .expect("child scope");
+        let inner = builder
+            .add_actor(plan_name("inner"), declaration(ActorType::FixtureMap))
+            .expect("the child actor can be added");
+        builder
+            .set_boundary(circular_plan::ScopeBoundary::new(
+                [(
+                    PortId::try_new("event").unwrap(),
+                    Endpoint::new(inner.clone(), PortId::try_new("in").unwrap()),
+                )],
+                [(
+                    Endpoint::new(inner, PortId::try_new("out").unwrap()),
+                    PortId::try_new("tokens").unwrap(),
+                )],
+            ))
+            .expect("the child scope accepts its boundary");
+        builder.exit_scope().expect("to the root");
+
+        let container =
+            circular_plan::NamedActorId::new(circular_plan::ScopeId::root(), plan_name("cell"));
+        let policy = WirePolicy::new(Delivery::Lossless, None);
+        builder
+            .add_edge(
+                Endpoint::new(upstream, PortId::try_new("out").unwrap()),
+                Endpoint::new(container, PortId::try_new("event").unwrap()),
+                0,
+                EdgeAttrs::new(circular_core::Ticks::ZERO, policy),
+            )
+            .expect("the edge can connect to the container");
+        let plan = builder.finish().expect("valid plan with a boundary");
+
+        ResolvedRevisionPorts::resolve(
+            &plan,
+            crate::run_graph::flatten(&plan).as_ref(),
+            RegistryProfile::Fixture,
+        )
+        .expect("container ports resolve through the child boundary");
     }
 
     #[test]
@@ -1667,7 +1772,11 @@ mod tests {
         let plan = builder.finish().expect("container without a boundary");
 
         assert!(matches!(
-            resolve_plan(&plan, RegistryProfile::Fixture),
+            ResolvedRevisionPorts::resolve(
+                &plan,
+                crate::run_graph::flatten(&plan).as_ref(),
+                RegistryProfile::Fixture
+            ),
             Err(PlanRegistryError::UnknownPort { .. })
         ));
     }
@@ -1681,8 +1790,12 @@ mod tests {
         builder.exit_scope().expect("return to root");
         let plan = builder.finish().expect("nested plan");
 
-        resolve_plan(&plan, RegistryProfile::Published)
-            .expect("the canonical pipeline_actor is a published registration");
+        ResolvedRevisionPorts::resolve(
+            &plan,
+            crate::run_graph::flatten(&plan).as_ref(),
+            RegistryProfile::Published,
+        )
+        .expect("the canonical pipeline_actor is a published registration");
     }
 
     #[test]
@@ -1709,7 +1822,11 @@ mod tests {
             );
         let plan = builder.finish().unwrap();
         assert!(matches!(
-            resolve_plan(&plan, RegistryProfile::Fixture),
+            ResolvedRevisionPorts::resolve(
+                &plan,
+                crate::run_graph::flatten(&plan).as_ref(),
+                RegistryProfile::Fixture
+            ),
             Err(PlanRegistryError::UnknownPort {
                 side: Side::Outlet,
                 ..
@@ -1762,6 +1879,7 @@ mod type_var_tests {
             BTreeMap::from([(
                 (Side::Outlet, null_outlet()),
                 EndpointFlow {
+                    boundary_port: true,
                     flow: Flow::Stream(Shape::Base(BaseShape::Null)),
                     arity: circular_actors::Arity::Many,
                     undeclared_any: false,
@@ -1771,11 +1889,11 @@ mod type_var_tests {
     }
 
     fn validate_null_boundary_fixture(plan: &AuthoredProjection) -> Result<(), PlanRegistryError> {
-        validate_edges(
-            plan.graph().edges(),
-            plan.graph().actors(),
-            &null_boundary_ports(),
-        )
+        let edges = plan.graph().edges();
+        let actors = plan.graph().actors();
+        let containers = null_boundary_ports();
+        let environment = substitute_scope(edges, actors, &containers)?;
+        validate_edges(edges, actors, &containers, &environment)
     }
 
     #[test]
@@ -1816,11 +1934,131 @@ mod type_var_tests {
             .unwrap();
         let plan = builder.finish().unwrap();
         assert!(matches!(
-            resolve_plan(&plan, RegistryProfile::Published),
+            ResolvedRevisionPorts::resolve(
+                &plan,
+                crate::run_graph::flatten(&plan).as_ref(),
+                RegistryProfile::Published
+            ),
             Err(PlanRegistryError::UnassignedTypeVar { .. })
         ));
         let _ = second;
         let _ = Shape::Base(BaseShape::Null);
+    }
+
+    #[test]
+    fn two_polymorphic_actors_in_one_scope_do_not_share_their_variable() {
+        let mut builder = AuthoredProjectionBuilder::new();
+        let boundary = null_boundary(&mut builder);
+        let timer_cfg = Config::try_new(vec![(
+            Name::from_normalized("every"),
+            circular_plan::ConfigValue::Scalar {
+                tag: Name::from_normalized(crate::activation_config::CANONICAL_VALUE_TAG),
+                bytes: circular_core::encode(
+                    &circular_core::Value::Int(1000),
+                    circular_core::Ceilings::for_boundary(circular_core::Boundary::Config),
+                )
+                .unwrap()
+                .into_boxed_slice(),
+            },
+        )])
+        .unwrap();
+        let timer = builder
+            .add_actor(
+                Name::from_normalized("c"),
+                NonContainerActorDecl::try_new(
+                    ActorDomain::new(ActorType::Timer, timer_cfg),
+                    ActorFlags::default(),
+                )
+                .unwrap(),
+            )
+            .unwrap();
+        let tap_null = builder
+            .add_actor(Name::from_normalized("t_null"), declaration(ActorType::Tap))
+            .unwrap();
+        let tap_any = builder
+            .add_actor(Name::from_normalized("t_any"), declaration(ActorType::Tap))
+            .unwrap();
+        for (from, outlet, to) in [
+            (boundary, null_outlet(), tap_null.clone()),
+            (timer, PortId::try_new("tick").unwrap(), tap_any.clone()),
+        ] {
+            builder
+                .add_edge(
+                    Endpoint::new(from, outlet),
+                    Endpoint::new(to, port(ActorType::Tap, Side::Inlet)),
+                    0,
+                    EdgeAttrs::new(circular_core::Ticks::ZERO, policy()),
+                )
+                .unwrap();
+        }
+        let plan = builder.finish().unwrap();
+        assert_eq!(
+            validate_null_boundary_fixture(&plan),
+            Ok(()),
+            "same type variable name across distinct actors does not unify them"
+        );
+        let environment = substitute_scope(
+            plan.graph().edges(),
+            plan.graph().actors(),
+            &null_boundary_ports(),
+        )
+        .unwrap();
+        let variable = Flow::Stream(Shape::Var(circular_actors::Name::from_static("T")));
+        assert_eq!(
+            environment.ground(&tap_null, &variable).unwrap().as_flow(),
+            &Flow::Stream(Shape::Base(BaseShape::Null))
+        );
+        assert_eq!(
+            environment.ground(&tap_any, &variable).unwrap().as_flow(),
+            &Flow::Stream(Shape::Object {
+                fields: circular_actors::FieldMap::try_new(vec![(
+                    circular_actors::Name::from_static("sequence"),
+                    Shape::Base(BaseShape::UInt),
+                )])
+                .unwrap(),
+                open: false,
+            })
+        );
+    }
+
+    #[test]
+    fn edge_insertion_order_does_not_change_the_verdict() {
+        let build = |reversed: bool| {
+            let mut builder = AuthoredProjectionBuilder::new();
+            let boundary = null_boundary(&mut builder);
+            let first = builder
+                .add_actor(Name::from_normalized("t1"), declaration(ActorType::Tap))
+                .unwrap();
+            let second = builder
+                .add_actor(Name::from_normalized("t2"), declaration(ActorType::Tap))
+                .unwrap();
+            let mut edges: Vec<(Endpoint, Endpoint)> = vec![
+                (
+                    Endpoint::new(boundary, null_outlet()),
+                    Endpoint::new(first.clone(), port(ActorType::Tap, Side::Inlet)),
+                ),
+                (
+                    Endpoint::new(first, port(ActorType::Tap, Side::Outlet)),
+                    Endpoint::new(second, port(ActorType::Tap, Side::Inlet)),
+                ),
+            ];
+            if reversed {
+                edges.reverse();
+            }
+            for (from, to) in edges {
+                builder
+                    .add_edge(
+                        from,
+                        to,
+                        0,
+                        EdgeAttrs::new(circular_core::Ticks::ZERO, policy()),
+                    )
+                    .unwrap();
+            }
+            validate_null_boundary_fixture(&builder.finish().unwrap())
+        };
+        assert_eq!(build(false), Ok(()));
+        assert_eq!(build(false), build(true));
     }
 }
 
@@ -1910,7 +2148,11 @@ mod dynamic_port_tests {
 
         let plan = builder.finish().unwrap();
         assert!(matches!(
-            resolve_plan(&plan, RegistryProfile::Published),
+            ResolvedRevisionPorts::resolve(
+                &plan,
+                crate::run_graph::flatten(&plan).as_ref(),
+                RegistryProfile::Published
+            ),
             Err(PlanRegistryError::UnknownPort { .. })
         ));
     }
@@ -1931,7 +2173,14 @@ mod dynamic_port_tests {
         let bang = builder
             .add_actor(
                 Name::from_normalized("b"),
-                declaration(ActorType::Counter, Config::default()),
+                declaration(
+                    ActorType::Timer,
+                    Config::try_new(vec![(
+                        Name::from_normalized("every"),
+                        scalar(&Value::int(1000)),
+                    )])
+                    .unwrap(),
+                ),
             )
             .unwrap();
         let route = builder
@@ -1944,7 +2193,7 @@ mod dynamic_port_tests {
             .add_edge(
                 Endpoint::new(
                     bang,
-                    default_plan_port(ActorType::Counter, Side::Outlet).unwrap(),
+                    default_plan_port(ActorType::Timer, Side::Outlet).unwrap(),
                 ),
                 Endpoint::new(route, PortId::try_new("event").unwrap()),
                 0,
@@ -1954,7 +2203,12 @@ mod dynamic_port_tests {
         let plan = builder.finish().unwrap();
 
         assert_eq!(
-            resolve_plan(&plan, RegistryProfile::Published),
+            ResolvedRevisionPorts::resolve(
+                &plan,
+                crate::run_graph::flatten(&plan).as_ref(),
+                RegistryProfile::Published
+            )
+            .map(|_| ()),
             Ok(()),
             "passes only when dynamic port expansion and type variable substitution hold together"
         );
@@ -1979,6 +2233,3 @@ pub(crate) fn snippet_config(key: &str, text: &str) -> circular_plan::Config {
     )])
     .expect("one config entry")
 }
-
-#[path = "actor_registry_runtime_shapes.rs"]
-mod runtime_shapes;

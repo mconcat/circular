@@ -31,15 +31,15 @@ default-members = [
 resolver = "3"
 
 [workspace.package]
-version = "0.1.0-alpha.1"
+version = "0.1.0-alpha.2"
 edition = "2024"
 license = "MIT"
 publish = false
-# The pinned GPUI revision uses std::hint::cold_path (stable since Rust 1.95);
-# its slice::as_array use needs 1.93, above locked icu_normalizer's 1.88.
+# Workspace packages declare Rust 1.95 as their minimum compiler version.
 rust-version = "1.95"
 
 [profile.dev]
+debug = 0
 codegen-units = 16
 
 [profile.dev.package."*"]

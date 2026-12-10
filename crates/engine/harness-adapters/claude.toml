@@ -1,8 +1,21 @@
-#
-#
-#
 
 name = "claude"
+
+[instructions]
+file = "instructions.md"
+args = ["--append-system-prompt-file", "{instructions}"]
+
+[model]
+args = ["--model", "{model}"]
+
+# https://code.claude.com/docs/en/cli-reference — --plugin-dir:
+# "Load a plugin from a directory or `.zip` archive, or several from a folder of plugins, for this session only."
+[skills]
+root = "circular"
+args = ["--plugin-dir", "{skills}"]
+
+[working_folder]
+transports = ["pty", "pipe"]
 
 [detect]
 candidates = [
@@ -10,31 +23,162 @@ candidates = [
   "/opt/homebrew/bin/claude", "/usr/local/bin/claude",
 ]
 
-[invoke]
-new = [
-  "-p", "--output-format", "json", "--strict-mcp-config",
-  "--permission-mode", "bypassPermissions",
-  "--settings", '{"disableAllHooks":true,"sandbox":{"enabled":false}}',
+[version]
+args = ["--version"]
+minimum = "2.1.258"
+update = "claude update"
+
+[auth_check]
+args = ["auth", "status"]
+
+[[auth_check.results]]
+exit_code = 0
+status = "logged_in"
+stdout_json = { pointer = "/loggedIn", equals = true }
+
+[[auth_check.results]]
+exit_code = 1
+status = "not_logged_in"
+stdout_json = { pointer = "/loggedIn", equals = false }
+
+[sign_in]
+args = ["auth", "login"]
+
+[session]
+default = "pty"
+
+[session.pipe]
+bridge = "claude"
+# initialize acknowledges the bridge's --session-id before the first turn.
+args = [
+  "-p", "--input-format", "stream-json", "--output-format", "stream-json",
+  "--include-partial-messages", "--verbose", "--replay-user-messages",
+  "--permission-prompt-tool", "stdio", "--permission-mode", "manual",
+  "--strict-mcp-config",
+  "--settings", '{"disableAllHooks":true,"sandbox":{"enabled":false},"permissions":{"ask":["Bash"]}}',
 ]
-resume = [
-  "-p", "--output-format", "json", "--strict-mcp-config",
-  "--permission-mode", "bypassPermissions",
-  "--settings", '{"disableAllHooks":true,"sandbox":{"enabled":false}}',
-  "--resume", "{session}",
-]
-prompt = "stdin"
+
+[session.pty]
+bridge = "hooks"
+# The bridge supplies --settings with the effect-owned hook endpoint and deadline.
+args = ["--permission-mode", "manual", "--setting-sources", "", "--strict-mcp-config"]
+paste_prefix = "\u001b[200~"
+paste_suffix = "\u001b[201~"
+submit = "\r"
+interrupt = "\u0003"
+interrupt_ends_turn = true
+late_prompt_exit = 2
+ready = "session_started"
+idle = "program_state"
+event = "/hook_event_name"
+session = "/session_id"
+files = {}
+
+[session.pty.new]
+mint = "uuid"
+args = ["--session-id", "{session}"]
+resume_args = ["--resume", "{session}"]
+refused = "No conversation found with session ID: {session}"
+
+[session.pty.inline_json]
+argument = "--settings"
+base = '{"sandbox":{"enabled":false},"permissions":{"ask":["Bash"]}}'
+event_key = "hooks"
+entry = '[{"hooks":[{"type":"command","command":"{hook}","timeout":"{timeout}"}]}]'
+account = '{"statusLine":{"type":"command","command":"{account_hook}"}}'
+
+[session.pty.events]
+SessionStart = { kind = "session_started" }
+UserPromptSubmit = { kind = "prompt_submitted", prompt = "/prompt" }
+PreToolUse = { kind = "progress", phase = "start", turn = "/prompt_id", item = "/tool_use_id", tool = "/tool_name", questions = ["/tool_input/questions", "/tool_input"] }
+PostToolUse = { kind = "progress", phase = "end", turn = "/prompt_id", item = "/tool_use_id", tool = "/tool_name" }
+PermissionRequest = { kind = "permission", turn = "/prompt_id", tool = "/tool_name", request = "{uuid}", summary = "/tool_input/command", summary_fallback = "/tool_input/file_path", entry = '[{"hooks":[{"type":"command","command":"{hook}","timeout":"{timeout}","onFailure":"block"}]}]' }
+Notification = { kind = "notification", reason = "/notification_type" }
+Stop = { kind = "turn_stopped", reported_end = true, answer = "/last_assistant_message" }
+StopFailure = { kind = "turn_stopped", reported_end = true, fallback = "failed", answer = "/last_assistant_message" }
+
+[session.pty.permissions]
+tools = { Bash = "command", Write = "file_change", Edit = "file_change", MultiEdit = "file_change", NotebookEdit = "file_change" }
+user_answers = ["AskUserQuestion", "ExitPlanMode"]
+allow = '{"hookSpecificOutput":{"hookEventName":"PermissionRequest","decision":{"behavior":"allow","message":""}}}'
+deny = '{"hookSpecificOutput":{"hookEventName":"PermissionRequest","decision":{"behavior":"deny","message":{reason}}}}'
+pass = ""
+
+[session.pty.folder_trust]
+setting = "home"
+file = ".claude.json"
+path = ["projects", "{folder}", "hasTrustDialogAccepted"]
+owned_flag = "hasCompletedOnboarding"
 
 [env]
 remove = ["ANTHROPIC_API_KEY"]
-set = { CLAUDE_CODE_TMPDIR = "{tmp}", CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC = "1" }
+set = { CLAUDE_CODE_TMPDIR = "{tmp}", CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC = "1", XDG_RUNTIME_DIR = "{socket_folder}" }
 
 [boundary]
 egress = ["api.anthropic.com", "platform.claude.com"]
-write = ["~/.claude/projects"]
+# The selected home must be readable inside state, including its login and transcripts.
+# Protect authored configuration while allowing the harness's own session files.
+write = ["{settings.home}"]
+write_denied = [
+  "{settings.home}/settings.json", "{settings.home}/settings.local.json",
+  "{settings.home}/CLAUDE.md", "{settings.home}/agents", "{settings.home}/commands",
+  "{settings.home}/skills", "{settings.home}/plugins", "{settings.home}/hooks",
+]
 login = ["~/Library/Keychains/login.keychain-db"]
 
-[output]
-format = "jsonl"
-session = { when = { type = "result" }, field = "session_id" }
-final = { when = { type = "result" }, field = "result" }
-failure = { when = { type = "result", is_error = true }, field = "result" }
+[endpoint]
+bridge = "claude"
+
+[settings]
+home = { default = "user", choice = { user = { path = "~/.claude" }, circular = { path = "{state}/harnesses/claude", env = "CLAUDE_CONFIG_DIR" } } }
+sessions_dir = { path = "~/.claude/sessions" }
+socket_dir = { path = "/tmp/cc-socks" }
+display_name = { text = "circular" }
+from_mode = { text = "prompting" }
+
+[accounts]
+setting = "home"
+environment = "CLAUDE_CONFIG_DIR"
+session_directories = [
+  "projects", "todos", "shell-snapshots", "file-history", "session-env", "tasks",
+  "transcripts", "plans", "paste-cache",
+]
+session_files = ["history.jsonl"]
+
+[[accounts.signals]]
+source = "rate_limit_event"
+path = "/rate_limit_info/status"
+equals = "rejected"
+status = "quota_exhausted"
+scope = "account"
+reset_at = "/rate_limit_info/resetsAt"
+
+[[accounts.signals]]
+source = "statusline"
+path = "/rate_limits/five_hour/used_percentage"
+percent = true
+status = "quota_exhausted"
+scope = "five_hour"
+reset_at = "/rate_limits/five_hour/resets_at"
+
+[[accounts.signals]]
+source = "statusline"
+path = "/rate_limits/seven_day/used_percentage"
+percent = true
+status = "quota_exhausted"
+scope = "seven_day"
+reset_at = "/rate_limits/seven_day/resets_at"
+
+[[accounts.signals]]
+source = "assistant_error"
+path = "/error"
+equals = "authentication_failed"
+status = "authentication_required"
+scope = "account"
+
+[[accounts.signals]]
+source = "assistant_error"
+path = "/error"
+equals = "rate_limit"
+status = "request_limited"
+scope = "request"

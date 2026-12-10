@@ -1,25 +1,19 @@
 
 use crate::actor_support::StampedEvent;
-use crate::assemble::AssembleFactory;
 use crate::bang::EmptyConfigFactoryError;
 use crate::boundary_actor::{FormFactory, InputFactory, OutputFactory};
-use crate::counter::{CounterActor, CounterFactory};
 use crate::debounce::DebounceFactory;
-use crate::ema_state::EmaFactory;
-use crate::join::JoinFactory;
-use crate::listener_actor::ListenerFactory;
 use crate::match_actor::{MatchActor, MatchFactory};
-use crate::peer_actor::PeerFactory;
 use crate::replicator_actor::ReplicatorFactory;
 use crate::route_actor::{RouteActor, RouteFactory};
 use crate::route_config::RouteConfigError;
 use crate::tap::{TapActor, TapFactory};
-use crate::windowed_reduce::WindowedReduceFactory;
+use crate::text_actor::TextFactory;
+use crate::webhook::WebhookFactory;
 use crate::{ActorSpec, ActorType, Name, get};
 use crate::{
-    AgentFactory, AlertFactory, FileFactory, JsonFactory, NotifyFactory, RequestFactory,
-    TimerFactory, ToolExecutorFactory, fixture_panic::FixturePanicFactory,
-    keyed_reduce::KeyedReduceFactory,
+    AgentFactory, AlertFactory, FileFactory, NotifyFactory, RequestFactory, TimerFactory,
+    ToolExecutorFactory, fixture_panic::FixturePanicFactory,
 };
 use circular_core::Payload;
 pub use circular_core::Value as ProductValue;
@@ -41,6 +35,7 @@ pub fn is_entry_actor(actor_type: ActorType) -> bool {
     spec.boundary().is_some_and(|boundary| {
         boundary.direction() == circular_protocol::boundary_port::BoundaryPortDirection::Inlet
     }) || spec.is_source()
+        || spec.ports().has_injectable_inlet()
         || spec.effect().stand_ins().is_some_and(|effects| {
             effects
                 .iter()
@@ -74,26 +69,20 @@ impl ActorTypes for EditabilityTypes {
 pub enum ProductFactoryError {
     EmptyConfig(EmptyConfigFactoryError),
     Route(RouteConfigError),
-    Ema(crate::ema_state::EmaFactoryError),
     Debounce(crate::debounce::DebounceFactoryError),
-    KeyedReduce(crate::keyed_reduce::KeyedReduceConfigError),
-    WindowedReduce(crate::windowed_reduce::WindowedReduceFactoryError),
-    Join(crate::join::JoinConfigError),
     Agent(crate::agent_actor::AgentFactoryError),
     ToolExecutor(crate::tool_executor_actor::ToolExecutorFactoryError),
     File(crate::file_actor::FileFactoryError),
     Request(crate::request_actor::RequestFactoryError),
-    Peer(crate::peer_actor::PeerFactoryError),
     Notify(crate::notify_actor::NotifyFactoryError),
     Timer(crate::timer_actor::TimerFactoryError),
-    Json(crate::json_actor::JsonFactoryError),
-    Listener(crate::listener::ListenerConfigError),
+    Text(crate::text_actor::TextFactoryError),
     Alert(crate::alert_actor::AlertFactoryError),
-    Assemble(crate::assemble::AssembleConfigError),
     Replicator(crate::replicator_actor::ReplicatorFactoryError),
     FoldMismatch(circular_runtime::FoldedConfigMismatch),
     FixturePanic(crate::fixture_panic::FixturePanicConfigError),
     Otlp(crate::otlp::OtlpConfigError),
+    Webhook(crate::webhook::WebhookConfigError),
 }
 
 impl From<std::convert::Infallible> for ProductFactoryError {
@@ -133,25 +122,14 @@ macro_rules! product_factory_error_rows {
 }
 
 product_factory_error_rows! {
-    (Join, crate::join::JoinConfigError, "failed to read join config"),
     (Otlp, crate::otlp::OtlpConfigError, "ConfigRejected"),
+    (Webhook, crate::webhook::WebhookConfigError, "ConfigRejected"),
     (EmptyConfig, EmptyConfigFactoryError, bare),
     (Route, RouteConfigError, "failed to read route config"),
-    (Ema, crate::ema_state::EmaFactoryError, "failed to read ema config"),
     (
         Debounce,
         crate::debounce::DebounceFactoryError,
         "failed to read debounce config"
-    ),
-    (
-        KeyedReduce,
-        crate::keyed_reduce::KeyedReduceConfigError,
-        "failed to read keyed_reduce config"
-    ),
-    (
-        WindowedReduce,
-        crate::windowed_reduce::WindowedReduceFactoryError,
-        "failed to read windowed_reduce config"
     ),
     (Agent, crate::agent_actor::AgentFactoryError, "agent failed to start"),
     (
@@ -161,13 +139,10 @@ product_factory_error_rows! {
     ),
     (File, crate::file_actor::FileFactoryError, "file failed to start"),
     (Request, crate::request_actor::RequestFactoryError, "request failed to start"),
-    (Peer, crate::peer_actor::PeerFactoryError, "peer failed to start"),
     (Notify, crate::notify_actor::NotifyFactoryError, "notify failed to start"),
     (Timer, crate::timer_actor::TimerFactoryError, "timer failed to start"),
-    (Json, crate::json_actor::JsonFactoryError, "json failed to start"),
-    (Listener, crate::listener::ListenerConfigError, "listener failed to start"),
+    (Text, crate::text_actor::TextFactoryError, "text failed to start"),
     (Alert, crate::alert_actor::AlertFactoryError, "alert failed to start"),
-    (Assemble, crate::assemble::AssembleConfigError, "assemble failed to start"),
     (Replicator, crate::replicator_actor::ReplicatorFactoryError, "replicator failed to start"),
     (FoldMismatch, circular_runtime::FoldedConfigMismatch, bare),
     (
@@ -183,43 +158,30 @@ impl Error for ProductFactoryError {
             Self::EmptyConfig(error) => Some(error),
             Self::FoldMismatch(error) => Some(error),
             Self::Otlp(error) => Some(error),
+            Self::Webhook(error) => Some(error),
             Self::Route(_)
-            | Self::Ema(_)
             | Self::Debounce(_)
-            | Self::Join(_)
-            | Self::KeyedReduce(_)
-            | Self::WindowedReduce(_)
             | Self::Replicator(_)
             | Self::Agent(_)
             | Self::ToolExecutor(_)
             | Self::File(_)
             | Self::Request(_)
-            | Self::Peer(_)
             | Self::Notify(_)
             | Self::Timer(_)
-            | Self::Json(_)
-            | Self::Listener(_)
+            | Self::Text(_)
             | Self::Alert(_)
-            | Self::Assemble(_)
             | Self::FixturePanic(_) => None,
         }
     }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub enum ProductObservation {
-    KeyedReduce(crate::keyed_reduce::KeyedReduceTally),
-}
+pub enum ProductObservation {}
 
 impl ProductObservation {
     #[must_use]
     pub fn slots(self) -> Box<[circular_core::Value]> {
-        match self {
-            Self::KeyedReduce(tally) => Box::new([
-                circular_core::Value::Float(tally.total()),
-                circular_core::Value::int(tally.keys()),
-            ]),
-        }
+        match self {}
     }
 }
 
@@ -309,14 +271,6 @@ macro_rules! product_actor_table {
                 }
             }
 
-            fn instance_expiry(&self, intent: &circular_runtime::InstanceIntent) -> Option<circular_runtime::ScheduleSpec> {
-                match self {
-                    Self::Source(actor) => actor.instance_expiry(intent),
-                    $( Self::$pvariant(actor) => actor.instance_expiry(intent), )+
-                    $( Self::$fvariant(actor) => actor.instance_expiry(intent), )+
-                }
-            }
-
             fn instance_retirements(&self) -> Vec<circular_runtime::InstanceIntent> {
                 match self {
                     Self::Source(actor) => actor.instance_retirements(),
@@ -333,15 +287,46 @@ macro_rules! product_actor_table {
                 }
             }
 
-            fn checkpoint(&self) -> Option<ActorState<Self::StateVersion>> {
+            fn on_force_pause(&mut self) {
                 match self {
-                    Self::Source(actor) => actor.checkpoint(),
-                    $( Self::$pvariant(actor) => actor.checkpoint(), )+
-                    $( Self::$fvariant(actor) => actor.checkpoint(), )+
+                    Self::Source(actor) => actor.on_force_pause(),
+                    $( Self::$pvariant(actor) => actor.on_force_pause(), )+
+                    $( Self::$fvariant(actor) => actor.on_force_pause(), )+
                 }
             }
 
-            fn try_checkpoint(&self) -> Result<Option<ActorState<Self::StateVersion>>, circular_core::CodecError> {
+            fn close_status(&self) -> Result<bool, circular_runtime::EffectFailure> {
+                match self {
+                    Self::Source(actor) => actor.close_status(),
+                    $( Self::$pvariant(actor) => actor.close_status(), )+
+                    $( Self::$fvariant(actor) => actor.close_status(), )+
+                }
+            }
+
+            fn waiting(&self) -> Option<(circular_protocol::actor_events::ActorHealthReason, circular_core::RecordedInstant)> {
+                match self {
+                    Self::Source(actor) => actor.waiting(),
+                    $( Self::$pvariant(actor) => actor.waiting(), )+
+                    $( Self::$fvariant(actor) => actor.waiting(), )+
+                }
+            }
+
+            fn unanswered(&self) -> Vec<(Box<[u8]>, circular_core::RecordedInstant, String)> {
+                match self {
+                    Self::Source(actor) => actor.unanswered(),
+                    $( Self::$pvariant(actor) => actor.unanswered(), )+
+                    $( Self::$fvariant(actor) => actor.unanswered(), )+
+                }
+            }
+            fn hand_over(&mut self, to: &mut Self) -> bool {
+                match (self, to) {
+                    (Self::Source(actor), Self::Source(to)) => actor.hand_over(to),
+                    $( (Self::$pvariant(actor), Self::$pvariant(to)) => actor.hand_over(to), )+
+                    $( (Self::$fvariant(actor), Self::$fvariant(to)) => actor.hand_over(to), )+
+                    _ => false,
+                }
+            }
+            fn try_checkpoint(&self) -> Result<Option<ActorState<Self::StateVersion>>, circular_runtime::ActorCheckpointError> {
                 match self {
                     Self::Source(actor) => actor.try_checkpoint(),
                     $( Self::$pvariant(actor) => actor.try_checkpoint(), )+
@@ -411,6 +396,44 @@ macro_rules! product_actor_table {
                 }
             }
 
+            fn on_issued(&mut self, effect: &T::EffectId) {
+                match self {
+                    Self::Source(actor) => <crate::otlp::OtlpSource<T::StateVersion, T::EffectId> as EmittingActor<T, ProductPayload>>::on_issued(actor, effect),
+                    $( Self::$pvariant(actor) => <$pactor as EmittingActor<T, ProductPayload>>
+                        ::on_issued(actor, effect), )+
+                    $( Self::$fvariant(actor) => <$factor as EmittingActor<T, ProductPayload>>
+                        ::on_issued(actor, effect), )+
+                }
+            }
+
+            fn on_answer(
+                &mut self,
+                question: &[u8],
+                result: &circular_protocol::declaration_payload::CommandResult,
+                context: &ActorContext<'_, T::Stream, T::Grants>,
+            ) -> ActorEffects<ProductPayload> {
+                match self {
+                    Self::Source(actor) => <crate::otlp::OtlpSource<T::StateVersion, T::EffectId> as EmittingActor<T, ProductPayload>>::on_answer(actor, question, result, context),
+                    $( Self::$pvariant(actor) => <$pactor as EmittingActor<T, ProductPayload>>
+                        ::on_answer(actor, question, result, context), )+
+                    $( Self::$fvariant(actor) => <$factor as EmittingActor<T, ProductPayload>>
+                        ::on_answer(actor, question, result, context), )+
+                }
+            }
+
+            fn on_adopted(
+                &mut self,
+                context: &ActorContext<'_, T::Stream, T::Grants>,
+            ) -> ActorEffects<ProductPayload> {
+                match self {
+                    Self::Source(actor) => <crate::otlp::OtlpSource<T::StateVersion, T::EffectId> as EmittingActor<T, ProductPayload>>::on_adopted(actor, context),
+                    $( Self::$pvariant(actor) => <$pactor as EmittingActor<T, ProductPayload>>
+                        ::on_adopted(actor, context), )+
+                    $( Self::$fvariant(actor) => <$factor as EmittingActor<T, ProductPayload>>
+                        ::on_adopted(actor, context), )+
+                }
+            }
+
             fn on_lifecycle(
                 &mut self,
                 life: circular_runtime::ActorLifecycle,
@@ -422,6 +445,16 @@ macro_rules! product_actor_table {
                         ::on_lifecycle(actor, life, context), )+
                     $( Self::$fvariant(actor) => <$factor as EmittingActor<T, ProductPayload>>
                         ::on_lifecycle(actor, life, context), )+
+                }
+            }
+
+            fn owns_pending_reply(&self, inlet: &circular_core::PortId, payload: &ProductPayload) -> bool {
+                match self {
+                    Self::Source(actor) => <crate::otlp::OtlpSource<T::StateVersion, T::EffectId> as EmittingActor<T, ProductPayload>>::owns_pending_reply(actor, inlet, payload),
+                    $( Self::$pvariant(actor) => <$pactor as EmittingActor<T, ProductPayload>>
+                        ::owns_pending_reply(actor, inlet, payload), )+
+                    $( Self::$fvariant(actor) => <$factor as EmittingActor<T, ProductPayload>>
+                        ::owns_pending_reply(actor, inlet, payload), )+
                 }
             }
 
@@ -542,21 +575,6 @@ macro_rules! product_actor_table {
 
 product_actor_table! {
     published: [
-        Join => {
-            actor: Join,
-            actor: crate::join::JoinActor<T::StateVersion, T::EffectId>,
-            factory: JoinFactory,
-            boarded_without: None,
-            reason: "changing the key path replaces only the join incarnation",
-        },
-        Assemble => {
-            actor: Assemble,
-            actor: crate::assemble::AssembleActor<T::StateVersion, T::EffectId>,
-            factory: AssembleFactory,
-            judge: crate::assemble::judge,
-            boarded_without: Some("checkpoint=None; reconsumption and the checkpoint implementation are separate"),
-            reason: "configuration changes replace the window owner; uncompleted derived windows emit nothing on retirement",
-        },
         Match => {
             actor: Match,
             actor: MatchActor<T::StateVersion, T::EffectId>,
@@ -592,13 +610,6 @@ product_actor_table! {
             boarded_without: None,
             reason: "fields type what may be injected; the pass-through does not read them, so a field edit is absorbed",
         },
-        Counter => {
-            actor: Counter,
-            actor: CounterActor<T::StateVersion, T::EffectId>,
-            factory: CounterFactory,
-            boarded_without: None,
-            reason: "there is no config to change, so a restart only discards the accumulation",
-        },
         Route => {
             actor: Route,
             actor: RouteActor<T::StateVersion, T::EffectId>,
@@ -606,34 +617,12 @@ product_actor_table! {
             boarded_without: None,
             reason: "editing the cases changes the port set and the selection function together; absorbing would select an outlet that no longer exists",
         },
-        Ema => {
-            actor: Ema,
-            actor: crate::ema_state::EmaActor<T::StateVersion, T::EffectId>,
-            factory: EmaFactory,
-            boarded_without: None,
-            reason: "changing half_life changes what the recurrence means, so a new incarnation",
-        },
         Debounce => {
             actor: Debounce,
             actor: crate::debounce::DebounceActor<T::StateVersion, T::EffectId>,
             factory: DebounceFactory,
             boarded_without: None,
             reason: "with nothing pending, a quiet-window edit is absorbed; while pending, this hook cannot re-reserve, so an expiry measured against the old window would read as the new one and the actor restarts",
-        },
-        WindowedReduce => {
-            actor: WindowedReduce,
-            actor: crate::windowed_reduce::WindowedReduceActor<T::StateVersion, T::EffectId>,
-            factory: WindowedReduceFactory,
-            judge: crate::windowed_reduce::judge,
-            boarded_without: None,
-            reason: "window and period change which sample fell in which window, and reduce and seed change what the folded value was a fold of; there is nothing to absorb",
-        },
-        KeyedReduce => {
-            actor: KeyedReduce,
-            actor: crate::keyed_reduce::KeyedReduceActor<T::StateVersion, T::EffectId>,
-            factory: KeyedReduceFactory,
-            boarded_without: None,
-            reason: "changing either path kills what the accumulation was a sum of; there is nothing to absorb",
         },
         Replicator => {
             actor: Replicator,
@@ -650,10 +639,11 @@ product_actor_table! {
             actor: Agent,
             actor: crate::agent_actor::AgentActor<T::StateVersion, T::EffectId>,
             factory: AgentFactory,
+            judge: crate::agent_actor::judge,
             boarded_without: Some(
                 "provider transport: the state checkpoint and the concrete harness adapter are a later vertical slice",
             ),
-            reason: "changing harness, queue or tool changes what the active session and single-flight mean, so a new incarnation is needed",
+            reason: "changing only capabilities.Edit.approval on an existing grant preserves the session; other config changes require a new incarnation because the active session and its in-flight work use the previous settings, including the harness and tools",
         },
         ToolExecutor => {
             actor: ToolExecutor,
@@ -663,13 +653,13 @@ product_actor_table! {
             boarded_without: None,
             reason: "changing the allowlist or the effect template changes the external effect the same tool name produces, so the actor restarts",
         },
-        Listener => {
-            actor: Listener,
-            actor: crate::listener_actor::ListenerActor<T::StateVersion, T::EffectId>,
-            factory: ListenerFactory,
-            judge: crate::listener_actor::judge,
+        Webhook => {
+            actor: Webhook,
+            actor: crate::webhook::WebhookActor<T::StateVersion, T::EffectId>,
+            factory: WebhookFactory,
+            judge: crate::webhook::judge,
             boarded_without: None,
-            reason: "changing the tail path or the policy means a new durable effect and a new admission",
+            reason: "changing listen, path, or bearer_secret replaces only the webhook listener",
         },
         File => {
             actor: File,
@@ -677,15 +667,7 @@ product_actor_table! {
             factory: FileFactory,
             judge: crate::file_actor::judge,
             boarded_without: None,
-            reason: "changing path means a different file, so a new incarnation",
-        },
-        Peer => {
-            actor: Peer,
-            actor: crate::peer_actor::PeerActor<T::StateVersion, T::EffectId>,
-            factory: PeerFactory,
-            judge: crate::peer_actor::judge,
-            boarded_without: None,
-            reason: "changing adapter, realm, name, policy or capacity changes the binding, so a new incarnation",
+            reason: "changing path or mode means a different file or tail subscription, so a new incarnation",
         },
         Request => {
             actor: Request,
@@ -703,7 +685,7 @@ product_actor_table! {
             boarded_without: Some(
                 "cooldown policy: during_interval accepts suppress, latest and queue, and minimum_interval=0 means no cooling",
             ),
-            reason: "changing the channel or the notification disposition policy changes the external recipient and what submission means, so the actor restarts",
+            reason: "changing the notification sink or disposition policy changes the external recipient and what submission means, so the actor restarts",
         },
         Alert => {
             actor: Alert,
@@ -713,12 +695,13 @@ product_actor_table! {
             boarded_without: Some("restore on restart is not wired yet"),
             reason: "changing the predicate or the interval changes what sampling and reservation mean, so a new incarnation",
         },
-        Json => {
-            actor: Json,
-            actor: crate::json_actor::JsonActor<T::StateVersion, T::EffectId>,
-            factory: JsonFactory,
+        Text => {
+            actor: Text,
+            actor: crate::text_actor::TextActor<T::StateVersion, T::EffectId>,
+            factory: TextFactory,
+            judge: crate::text_actor::judge,
             boarded_without: None,
-            reason: "a readable initial becomes the current value in place, so the edit keeps the incarnation",
+            reason: "a readable text edit when emit_on_start is false becomes the current content in place; startup emission or format edits replace the incarnation",
         },
         Timer => {
             actor: Timer,
@@ -739,15 +722,12 @@ product_actor_table! {
     ],
 }
 
-fn product_observation<T>(actor: &ProductActor<T>) -> Option<T::Observation>
+fn product_observation<T>(_actor: &ProductActor<T>) -> Option<T::Observation>
 where
     T: ActorTypes<Observation = ProductObservation>,
     T::Grants: circular_runtime::InstanceAuthorityBearer,
 {
-    match actor {
-        ProductActor::KeyedReduce(actor) => Some(ProductObservation::KeyedReduce(actor.tally())),
-        _ => None,
-    }
+    None
 }
 
 pub struct ProductActorFactory<T> {
@@ -821,13 +801,13 @@ mod tests {
                 .create(
                     admitted.folded_config(),
                     &(),
-                    &inlets(crate::Shape::Base(crate::BaseShape::Int)),
+                    &inlets(crate::Shape::Base(crate::BaseShape::String)),
                 )
                 .map(|_| ()),
             Err(ProductFactoryError::Alert(
                 crate::AlertFactoryError::PredicateKindSplit(circular_expr::shapes::KindSplit {
                     operator: "_>_",
-                    left: crate::BaseShape::Int,
+                    left: crate::BaseShape::String,
                     right: crate::BaseShape::Float,
                 }),
             ))
@@ -836,6 +816,7 @@ mod tests {
             crate::ResolvedInletShapes::default(),
             inlets(crate::Shape::Any),
             inlets(crate::Shape::Base(crate::BaseShape::Float)),
+            inlets(crate::Shape::Base(crate::BaseShape::Int)),
         ] {
             assert!(
                 factory
@@ -923,7 +904,7 @@ mod tests {
             assert!(std::ptr::eq(factory.spec(), get(boarded)));
             assert_eq!(
                 crate::registration(boarded).factory(),
-                if matches!(boarded, ActorType::Otlp | ActorType::Listener) {
+                if matches!(boarded, ActorType::Otlp | ActorType::Webhook) {
                     crate::FactoryArm::Source
                 } else {
                     crate::FactoryArm::Actor
@@ -944,27 +925,32 @@ mod tests {
     }
 
     #[test]
-    fn ema_from_product_table_accepts_unstamped_input_as_first_sample() {
+    fn text_and_file_from_product_table_honor_unified_modes() {
         use circular_plan::{
             Config, Generation, GenerationVector, Incarnation, NamedActorId, ScopeId,
         };
-        use circular_runtime::ActorEffect;
+        use circular_runtime::{ActorEffect, ActorLifecycle};
 
-        let factory = product_actor_factory::<TestTypes>(ActorType::Ema).unwrap();
-        let ProductActor::Ema(mut actor) = factory
+        let text_factory = product_actor_factory::<TestTypes>(ActorType::Text).unwrap();
+        let ProductActor::Text(mut text_actor) = text_factory
             .create(
                 &folded(
-                    ActorType::Ema,
-                    ProductValue::object([("half_life", ProductValue::Int(1))]).unwrap(),
+                    ActorType::Text,
+                    ProductValue::object([
+                        ("format", ProductValue::string("json")),
+                        ("text", ProductValue::string("{\"n\":7}")),
+                        ("emit_on_start", ProductValue::Bool(true)),
+                    ])
+                    .unwrap(),
                 ),
                 &(),
                 &crate::ResolvedInletShapes::default(),
             )
             .unwrap()
         else {
-            panic!("EMA factory arm");
+            panic!("Text factory arm");
         };
-        let named = NamedActorId::new(ScopeId::root(), circular_plan::Name::from_normalized("ema"));
+        let named = NamedActorId::new(ScopeId::root(), circular_plan::Name::from_normalized("txt"));
         let generations = GenerationVector::for_actor(
             named.as_scoped(),
             vec![Generation::new(0)].into_boxed_slice(),
@@ -975,107 +961,41 @@ mod tests {
         let actor_id = named.as_actor_id();
         let config = Config::default();
         let context = ActorContext::new(&actor_id, &incarnation, &config, &());
-        let payload = ProductPayload::new(
-            crate::GroundShape::try_new(crate::Shape::Base(crate::BaseShape::Float)).unwrap(),
-            ProductValue::float(10.0),
-        );
-        assert_eq!(payload.recorded_instant(), None);
-        let input = ActorInput::new(circular_core::PortId::try_new("sample").unwrap(), payload);
-        assert_eq!(actor.state(), &crate::EmaState::Empty);
-        let effects = <crate::EmaActor<u16, circular_runtime::EffectId> as EmittingActor<
+        let opened = <crate::TextActor<u16, circular_runtime::EffectId> as EmittingActor<
             TestTypes,
             ProductPayload,
-        >>::on_event(&mut actor, &input, &context);
-        let [ActorEffect::Emit { port, payload, .. }] = effects.as_slice() else {
-            panic!("one EMA Emit");
+        >>::on_lifecycle(&mut text_actor, ActorLifecycle::Opened, &context);
+        let [ActorEffect::Emit { port, payload, .. }] = opened.as_slice() else {
+            panic!("one startup emit");
         };
-        assert_eq!(port, &circular_core::PortId::try_new("ema").unwrap());
+        assert_eq!(port.as_str(), "text");
         assert_eq!(
             payload.value(),
-            &ProductValue::object([
-                ("value", ProductValue::float(10.0)),
-                ("samples", ProductValue::Int(1))
-            ])
-            .unwrap()
+            &ProductValue::object([("n", ProductValue::Int(7))]).unwrap()
         );
-        assert_eq!(
-            actor.state(),
-            &crate::EmaState::Ready {
-                last_value: circular_core::FloatValue::new(10.0),
-                n: 1,
-                last_at: None,
-            }
-        );
-    }
 
-    #[test]
-    fn ema_from_product_table_initializes_and_halves_by_sample_count() {
-        use circular_core::{Causality, Emission, Sequence, Stamp, Tick, admit, emit};
-        use circular_plan::{
-            Config, Generation, GenerationVector, Incarnation, NamedActorId, ScopeId,
-        };
-        use circular_runtime::ActorEffect;
-
-        let factory = product_actor_factory::<StampedTypes>(ActorType::Ema);
-        assert!(factory.is_some());
-        let mut actor = factory
-            .unwrap()
+        let file_factory = product_actor_factory::<StampedTypes>(ActorType::File).unwrap();
+        let ProductActor::File(file_actor) = file_factory
             .create(
                 &folded(
-                    ActorType::Ema,
-                    ProductValue::object([("half_life", ProductValue::Int(1))]).unwrap(),
+                    ActorType::File,
+                    ProductValue::object([
+                        ("mode", ProductValue::string("tail")),
+                        ("path", ProductValue::string("/tmp/logs/*.jsonl")),
+                        ("poll", ProductValue::Int(500)),
+                    ])
+                    .unwrap(),
                 ),
                 &(),
                 &crate::ResolvedInletShapes::default(),
             )
-            .unwrap();
-        let named = NamedActorId::new(ScopeId::root(), circular_plan::Name::from_normalized("ema"));
-        let generations = GenerationVector::for_actor(
-            named.as_scoped(),
-            vec![Generation::new(0)].into_boxed_slice(),
-        )
-        .unwrap();
-        let incarnation =
-            Incarnation::new(TestRun::default(), named.as_scoped().clone(), generations);
-        let actor_id = named.as_actor_id();
-        let config = Config::default();
-        let context = ActorContext::new(&actor_id, &incarnation, &config, &());
-
-        for (sequence, time, sample, expected, samples) in
-            [(1, 0, 10.0, 10.0, 1), (2, 100, 0.0, 5.0, 2)]
-        {
-            let payload = ProductPayload::new(
-                crate::GroundShape::try_new(crate::Shape::Base(crate::BaseShape::Float)).unwrap(),
-                ProductValue::float(sample),
-            );
-            let stamp = Stamp::from_event_producer(
-                Tick::new(time),
-                named.clone(),
-                Sequence::new(sequence).unwrap(),
-                circular_core::RevisionEpochId::new(1).expect("first revision"),
-            );
-            let event = admit(
-                TestRun::default(),
-                Emission::from_runtime(emit(payload), Causality::Source, None),
-                stamp,
-            )
-            .unwrap();
-            assert_eq!(event.recorded_instant(), None);
-            let input = ActorInput::new(circular_core::PortId::try_new("sample").unwrap(), event);
-            let effects = actor.on_event(&input, &context);
-            let [ActorEffect::Emit { port, payload, .. }] = effects.as_slice() else {
-                panic!("EMA Emit");
-            };
-            assert_eq!(port, &circular_core::PortId::try_new("ema").unwrap());
-            assert_eq!(
-                payload.value(),
-                &ProductValue::object([
-                    ("value", ProductValue::float(expected)),
-                    ("samples", ProductValue::Int(samples)),
-                ])
-                .unwrap()
-            );
-        }
+            .unwrap()
+        else {
+            panic!("File factory arm");
+        };
+        let (glob, poll, _) = file_actor.tail_spec().expect("tail mode spec");
+        assert_eq!(glob, "/tmp/logs/*.jsonl");
+        assert_eq!(poll.get().get(), 500);
     }
 
     fn empty_config() -> ProductValue {
@@ -1091,7 +1011,7 @@ mod tests {
     fn a_folded_config_of_another_actor_type_never_reaches_the_arm() {
         let factory = product_actor_factory::<TestTypes>(ActorType::Route).unwrap();
         let Err(error) = factory.create(
-            &folded(ActorType::Counter, empty_config()),
+            &folded(ActorType::Tap, empty_config()),
             &(),
             &crate::ResolvedInletShapes::default(),
         ) else {
@@ -1101,6 +1021,6 @@ mod tests {
             panic!("the reason is a pairing mismatch, not a route config defect");
         };
         assert_eq!(mismatch.expected(), ActorType::Route);
-        assert_eq!(mismatch.found(), ActorType::Counter);
+        assert_eq!(mismatch.found(), ActorType::Tap);
     }
 }

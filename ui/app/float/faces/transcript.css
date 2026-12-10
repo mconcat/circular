@@ -1,0 +1,56 @@
+.node .tk-k{box-sizing:border-box;padding:6px 0;background:var(--well);font:400 var(--fs-term)/20px var(--mono);color:var(--ink);overflow:hidden;position:relative;box-shadow:inset 0 1px 0 var(--well-hi)}
+/* The face's pane keeps the world size (n.w × n.h, transcript.mjs sets it). When the crop stage shrinks the
+   window's box the pane does not flow again: it is cut, its top left kept. */
+.node .tk-k.pane{display:block}
+.node .tk-k>*{flex:none}
+.node .tk-k .rec{position:relative;height:20px;display:grid;column-gap:7px;align-items:center;padding:0 12px;white-space:nowrap;cursor:default;box-sizing:border-box;border-bottom:1px solid color-mix(in srgb,var(--well-rim) 55%,transparent)}
+.node .tk-k .rec[data-k="0"]{background:color-mix(in srgb,var(--em-fill) 48%,var(--panel))}
+.node .tk-k .rec::before{content:"";position:absolute;inset:0;pointer-events:none}
+.node .tk-k .rec:hover::before{background:var(--rowh)}
+.node .tk-k .rec.fresh::before{animation:tk-fresh .5s ease-out}
+@keyframes tk-fresh{from{background:var(--em-fill)}to{background:transparent}}
+.node .tk-k .a{display:block;width:7px;height:2px;border-radius:1px;background:var(--ink);transition:background-color .3s,box-shadow .3s;position:relative}
+.node .tk-k .a[data-age="0"]{background:var(--em-age-0);box-shadow:0 0 6px var(--em-halo)}
+.node .tk-k .a[data-age="1"]{background:var(--em-age-1)}
+.node .tk-k .a[data-age="2"]{background:var(--em-age-2)}
+.node .tk-k .a[data-age="3"]{background:var(--em-age-3)}
+.node[data-plate="paused"] .tk-k .a[data-age="0"],.node[data-plate="forced"] .tk-k .a[data-age="0"],
+.node[data-standing="sunken"] .tk-k .a[data-age="0"],.node[data-standing="outline"] .tk-k .a[data-age="0"]{box-shadow:none}
+.node[data-plate="paused"] .tk-k .rec[data-k="0"],.node[data-plate="forced"] .tk-k .rec[data-k="0"],
+.node[data-standing="sunken"] .tk-k .rec[data-k="0"],.node[data-standing="outline"] .tk-k .rec[data-k="0"]{background:transparent}
+/* A row recorded whose inlet passed no value, and none yet: a hollow tick (3 high, a 1px --pr2 print rim). */
+.node .tk-k .a.o{height:3px;background:transparent;box-shadow:inset 0 0 0 1px var(--pr2)}
+/* A failed emission: a tick filled in the block colour. */
+.node .tk-k .a.x{background:var(--k-block);box-shadow:0 0 5px color-mix(in srgb,var(--k-block) 45%,transparent)}
+.node .tk-k .ix{font-size:10.5px;color:var(--ink2);text-align:right;font-variant-numeric:tabular-nums;position:relative}
+.node .tk-k .rec[data-k="0"] .ix{color:var(--ink);font-weight:500}
+.node .tk-k .hd{font-weight:500;color:var(--hc,var(--ink2));overflow:hidden;text-overflow:ellipsis;position:relative}
+.node .tk-k .v{overflow:hidden;text-overflow:ellipsis;position:relative;min-width:0}
+.node .tk-k .v .nm{color:var(--ink2)}
+.node .tk-k .v .sp,.node .tk-k .v .nl{color:var(--ink3)}
+/* A line break (values an inlet passed, joined; a break inside a text): one punctuation piece. */
+.node .tk-k .v .nl{padding:0 .25em}
+.node .tk-k .v .em{font-family:var(--sans);font-size:11px;color:var(--ink2)}
+.node .tk-k .v.fail{color:var(--kt-block);font-weight:500}
+/* Print: no index, no port, the word of a value held back, the overflow line, the empty slot. */
+.node .tk-k .v.pr,.node .tk-k .more,.node .tk-k .slot .pr,.node .tk-k .ago,.node .tk-k .ix.no,.node .tk-k .hd.no{font:500 10px/20px var(--sans);color:var(--pr3);letter-spacing:.02em}
+.node .tk-k .ago{position:relative;text-align:right}
+.node .tk-k .more{padding:0 12px 0 26px;height:20px;white-space:nowrap;overflow:hidden;background:var(--bezel);box-shadow:inset 0 1px 0 var(--well-rim)}
+/* The newest row's second line: the newest row alone, only when its value overflows one line. Its line
+   goes from 20 to 36 (two 16s, 2 above and under); its first line's middle is a one-line row's. */
+.node .tk-k .rec.two{height:36px;align-items:start;padding-top:2px;padding-bottom:2px;box-sizing:border-box}
+.node .tk-k .rec.two>*{line-height:16px}
+.node .tk-k .rec.two .a{margin-top:7.2px}
+.node .tk-k .rec.two .a.o{margin-top:6.5px}
+.node .tk-k .slot{height:20px;margin:0 12px;box-sizing:border-box;display:flex;align-items:center;gap:7px}
+.node .tk-k .slot.ruled{border-bottom:1px solid var(--well-rim)}
+.node .tk-k .slot .ix{font:500 10px/20px var(--sans);color:var(--pr3);letter-spacing:.02em}
+/* For measuring (never seen). */
+.node .tk-k .kf-m{position:absolute;left:0;top:0;visibility:hidden;white-space:nowrap;pointer-events:none}
+/* The far zoom (CROP_FAR (float/core.mjs) and under, kit far): the overflow line and the newest row's end print go. */
+.node.ins-far .tk-k .more,.node.ins-far .tk-k .ago{visibility:hidden}
+@media (prefers-reduced-motion:reduce){.node .tk-k .rec.fresh::before{animation:none}.node .tk-k .a{transition:none}}
+/* In a headless window a row of a kind alone: its head stands in the value slot. */
+.node .tk-k .v .hdv{font-weight:500;color:var(--hc,var(--ink2))}
+/* Keep a transcript row readable when the window has room for a wider hint. */
+#ins-tip .tk-tip{max-width:380px}

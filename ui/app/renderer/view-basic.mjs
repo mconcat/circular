@@ -2,7 +2,7 @@ import { journalRows, readFirstPage } from './query.mjs';
 import { draw, escape, spark, formatReading, formatRate, kicker } from './view-registry.mjs';
 import { distribute } from './arrivals.mjs';
 import { observeActors } from './scene.mjs';
-import { codeText, reason, reasonText } from './reasons.mjs';
+import { codeText, reason, reasonText, readFailureCode } from './reasons.mjs';
 import { tallyCell } from './journal.mjs';
 import { RATE_SECONDS, RATE_UNIT } from './activity.mjs';
 
@@ -27,14 +27,13 @@ export async function readBasicArrivals(session, graph, observedPage, mine) {
   const mark = (read, basicDiagnostic) => observeActors(read, () => ({basicDiagnostic}), drawn);
   if (observedPage) return mark(graph, null);
   try { return mark(distribute(graph, await readFirstPage(session, 'actor.events', null, journalRows), drawn), null); }
-  catch (error) { return mark(distribute(graph, {items: []}, drawn), codeText(error.code ?? 'READ_UNAVAILABLE')); }
+  catch (error) { return mark(distribute(graph, {items: []}, drawn), codeText(readFailureCode(error))); }
 }
 
 const arrivalsRecorded = count => count == null ? '—' : `${count} ${String(count) === '1' ? 'arrival' : 'arrivals'} recorded`;
-const displayTime = () => globalThis.window?.StudyApp?.displayTime?.() ?? globalThis.window?.StudySource?.head ?? 0;
-const spell = seconds => globalThis.window?.studyTimeFormat?.(seconds) ?? `${seconds.toFixed(3)} s`;
+const spell = seconds => `${seconds.toFixed(3)} s`;
 
-export function updateBasicView(card, node, t = displayTime(), source = globalThis.window?.StudySource) {
+export function updateBasicView(card, node, t = 0, source) {
   const viewer = card?.querySelector('.node-viewer[data-viewer="basic"]');
   if (!viewer) return;
   const reading = basicReading(node, t, source);
@@ -109,7 +108,7 @@ export default {
   size: { height: 206, min: 174 },
   input: basicInput,
   update: updateBasicView,
-  tick: 'replace',
+  painter: false,
   read: readBasicArrivals,
   page: node => node.basicDiagnostic ? { basicDiagnostic: null } : undefined,
 };

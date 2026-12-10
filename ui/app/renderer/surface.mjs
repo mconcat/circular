@@ -1,10 +1,13 @@
+import { rowFailure } from './value-text.mjs';
+import { roleWords } from './record-words.mjs';
 import { views } from './views.mjs';
-import { escape as e, renderView, liveViewers, formatTime } from './view-registry.mjs';
+import { escape as e, renderView, formatTime, choiceConfig } from './view-registry.mjs';
 import { latestRow, viewRecords } from './arrivals.mjs';
-import { recordValue } from './record-text.mjs';
+import { recordValue, display } from './record-text.mjs';
 import { codeText, reasonText } from './reasons.mjs';
+import { actorRecordResults } from './node-state.mjs';
 
-const unavailable = (code, detail = '') => `<p class="surface-reason" data-reason="${e(codeText(code))}" role="status">${e(reasonText(code))}${detail ? ` · ${e(detail)}` : ''}</p>`;
+const unavailable = (code, detail = '', text = reasonText(code)) => `<p class="surface-reason" data-reason="${e(codeText(code))}" role="status">${e(text)}${detail ? ` · ${e(detail)}` : ''}</p>`;
 const staticValue = (value, definition) => value?.$circular === 'parameter'
   ? definition.params?.[value.name]?.default : value;
 export const surfaceTitle = definition => definition?.surfaces?.map(mark => staticValue(mark.spec?.title, definition))
@@ -12,8 +15,9 @@ export const surfaceTitle = definition => definition?.surfaces?.map(mark => stat
 const bound = (surface, ref) => surface.views.find(view => view.role === ref?.role);
 const directionOf = binding => binding?.node?.in?.some(([port]) => port === binding.port)
   && !binding.node.out?.some(([port]) => port === binding.port) ? 'arrivals' : 'emitted';
-const rowsOf = binding => binding?.node
+export const surfacePortRows = binding => binding?.node
   ? viewRecords(binding.node, directionOf(binding)).filter(row => row.port === binding.port) : [];
+const rowsOf = surfacePortRows;
 const inputKey = (surface, path) => `${surface.id}/${path}`;
 const ownInput = (viewer, binding, surface, path) => viewer?.card(binding?.actor).surfaceInputs?.[inputKey(surface, path)] ?? {};
 const markAt = (surface, path) => path.split('.').reduce((parent, index) => parent?.children?.[Number(index)],
@@ -31,26 +35,57 @@ function cellStyle(mark) {
 
 export function surfacePortView(binding, kind, registry = views) {
   if (!binding?.node) return { code: 'READ_UNAVAILABLE' };
+  const descriptor = registry.of(kind);
+  const card = { id: binding.actor, viewKind: { kind, code: null }, config: display(binding.node.declaration?.config) };
+  if (descriptor.when && !registry.accepts(kind, binding.node.type, choiceConfig(binding.node))) return { code: 'VIEW_ACTOR_TYPE_UNREGISTERED' };
+  const exported = descriptor.surfaceInput?.({ ...binding, direction: directionOf(binding) }, binding.context);
+  if (exported) return {node:{...card, ...exported}, code:null};
   const rows = rowsOf(binding), direction = directionOf(binding);
-  const observation = { id: binding.node.id, declaration: binding.node.declaration, config: binding.node.config,
-    viewConfig: binding.node.viewConfig,
+  const observation = { id: binding.node.id, declaration: binding.node.declaration,
+    viewConfig: binding.node.viewConfig, preprocessed: binding.node.preprocessed,
+    ...(direction === 'arrivals' ? { recordedArrivals: binding.node.recordedArrivals } : {}),
     in: (binding.node.in ?? []).filter(([port]) => direction === 'arrivals' && port === binding.port),
     out: (binding.node.out ?? []).filter(([port]) => direction === 'emitted' && port === binding.port),
     portRecords: { port: binding.port, direction, rows } };
-  const descriptor = registry.of(kind);
   Object.assign(observation, descriptor.page?.(observation, { items: viewRecords(observation) }));
   const input = descriptor.input?.(observation, binding.context);
-  return { node: { id: binding.actor, viewKind: { kind, code: null }, ...input },
+  return { node: { ...card, ...input },
     code: rows.length ? null : direction === 'arrivals' ? 'ARRIVAL_UNOBSERVED' : 'EMISSION_UNOBSERVED' };
+}
+
+function observedBody(binding, reading, options) {
+  const results = binding?.node ? actorRecordResults(binding.node, binding.context?.graph?.problems) : [];
+  const evidence = results.map(result => `<p class="surface-result" data-failed="${Boolean(result.failed)}" data-reason="${e(result.code)}">${e(result.text)}</p>`).join('');
+  const render = options.renderView ?? ((node, own) => renderView(options.registry, node, own));
+  return evidence + (reading.code ? unavailable(reading.code, binding?.role) : render(reading.node, {}));
 }
 
 function observedMark(mark, surface, path, options, kind) {
   return [mark.spec?.role, mark.spec?.own].filter(Boolean).map((ref, index) => {
     const binding = bound(surface, ref), reading = surfacePortView(binding, kind, options.registry);
-    if (reading.code) return unavailable(reading.code, ref.role);
-    const render = options.renderView ?? ((node, own) => renderView(options.registry, node, own));
-    return `<div class="output-content" data-output-mark="${e(path)}" data-output-stream="${index}" data-output-node="${e(binding.actor)}" ${portHost(binding)}>${render(reading.node, {})}</div>`;
+    if (!binding) return unavailable(reading.code, ref.role);
+    return `<div class="output-content" data-output-mark="${e(path)}" data-output-stream="${index}" data-output-node="${e(binding.actor)}" ${portHost(binding)}>${observedBody(binding, reading, options)}</div>`;
   }).join('');
+}
+
+function boundInlets(binding, kind, page, registry) {
+  if (!binding?.node || directionOf(binding) !== 'arrivals') return [];
+  const rows = registry.of(kind).inlets?.(binding.node,
+    { ...page, items: (page?.items ?? []).filter(row => row.port === binding.port) });
+  return rows ? [[binding.node.id, rows]] : [];
+}
+const observed = kind => Object.assign((mark, surface, path, options) => observedMark(mark, surface, path, options, kind), {
+  inlets: (mark, surface, page, registry) => [mark.spec?.role, mark.spec?.own].filter(Boolean)
+    .flatMap(ref => boundInlets(bound(surface, ref), kind, page, registry)),
+});
+
+export function surfaceInlets(surface, page, registry) {
+  const visit = mark => [...(marks.get(mark.mark)?.inlets?.(mark, surface, page, registry) ?? []),
+    ...(mark.children ?? []).flatMap(visit)];
+  return surface.declaration.surface
+    ? (surface.declaration.surface.surfaces ?? []).flatMap(visit)
+    : surface.views.filter(binding => binding.role !== 'request')
+      .flatMap(binding => boundInlets(binding, binding.node?.viewKind?.kind, page, registry));
 }
 
 function control(mark, surface, path, options) {
@@ -76,10 +111,11 @@ function control(mark, surface, path, options) {
       break;
     }
     case 'toggle': {
-      const recorded = latestRow(rowsOf(binding))?.body;
-      const checked = own.value ?? (spec.bind === undefined ? recorded : recorded?.[spec.bind]);
+      const row = latestRow(rowsOf(binding)), failure = rowFailure(row);
+      const checked = failure ? undefined : own.value ?? (spec.bind === undefined ? row?.body : row?.body?.[spec.bind]);
       body = `<label><input name="value" type="checkbox"${checked === true ? ' checked' : ''}${typeof checked !== 'boolean' ? ' data-unobserved="true"' : ''}${disabled}>${e(label ?? 'Toggle')}</label>`;
-      if (typeof checked !== 'boolean') body += unavailable(checked === undefined ? 'EMISSION_UNOBSERVED' : 'CONFIG_VALUE_INVALID');
+      if (failure) body += unavailable(failure.code, '', failure.whole);
+      else if (typeof checked !== 'boolean') body += unavailable(checked === undefined ? 'EMISSION_UNOBSERVED' : 'CONFIG_VALUE_INVALID');
       break;
     }
     case 'select': body = `<label>${e(label ?? 'Select')}<select name="value"${disabled}><option value="" disabled${own.value === undefined ? ' selected' : ''}>Select…</option>${(spec.options ?? []).map(option => `<option value="${e(option)}"${own.value === option ? ' selected' : ''}>${e(option)}</option>`).join('')}</select></label>`; break;
@@ -103,9 +139,9 @@ const marks = new Map([
     const value = staticValue(mark.spec?.value, surface.declaration.surface);
     return value === undefined ? unavailable('READ_UNAVAILABLE') : `<p class="surface-label">${e(value)}</p>`;
   }],
-  ['messages', (m, s, p, o) => observedMark(m, s, p, o, 'feed')],
-  ['terminal', (m, s, p, o) => observedMark(m, s, p, o, 'transcript')],
-  ['transcript', (m, s, p, o) => observedMark(m, s, p, o, 'transcript')],
+  ['messages', observed('feed')],
+  ['terminal', observed('terminal')],
+  ['transcript', observed('transcript')],
   ...['textInput', 'button', 'toggle', 'select', 'composer'].map(kind => [kind, control]),
 ]);
 function children(mark, surface, path, options) {
@@ -124,8 +160,10 @@ function renderMark(mark, surface, path, options) {
 
 function provenance(surface) {
   const seen = surface.views.filter(binding => binding.role !== 'request').map(binding => {
-    const at = time(latestRow(rowsOf(binding)));
-    return `<p><span>Updated from ${e(binding.node?.title ?? binding.role)}</span> ${at ? `<span title="${e(at.title)}">${e(at.text)}</span>` : `<span data-reason="EMISSION_UNOBSERVED">${e(reasonText('EMISSION_UNOBSERVED'))}</span>`}</p>`;
+    const row = latestRow(rowsOf(binding)), at = time(row);
+    const code = !binding.node ? 'READ_UNAVAILABLE' : row ? 'TIME_UNRECORDED'
+      : directionOf(binding) === 'arrivals' ? 'ARRIVAL_UNOBSERVED' : 'EMISSION_UNOBSERVED';
+    return `<div><p>Updated from ${e(binding.node?.title ?? binding.role)}</p>${at ? `<p title="${e(at.title)}">${e(at.text)}</p>` : `<p data-reason="${code}">${e(reasonText(code))}</p>`}</div>`;
   }).join('');
   return `<footer class="surface-provenance">${seen}</footer>`;
 }
@@ -135,7 +173,7 @@ function details(surface) {
   return `<details class="surface-details"><summary>Source & details</summary><ul>${rows}</ul><pre>${e(JSON.stringify(recordValue(identifiers), null, 2))}</pre></details>`;
 }
 
-const injectingKind = (node, registry) => [node?.viewKind?.kind, registry.defaultFor(node?.type)?.kind]
+const injectingKind = (node, registry) => [node?.viewKind?.kind, registry.defaultFor(node?.type, choiceConfig(node))?.kind]
   .find(kind => registry.has(kind) && registry.of(kind).traits.injects);
 function requestBody(binding, opts, render) {
   const kind = binding.node && injectingKind(binding.node, opts.registry);
@@ -143,7 +181,7 @@ function requestBody(binding, opts, render) {
   const { node } = surfacePortView(binding, kind, opts.registry);
   return `<div class="output-content" data-output-role="${e(binding.role)}" data-output-node="${e(binding.actor)}" ${portHost(binding)}>${render(node, opts.viewer?.card?.(binding.actor) ?? {})}</div>`;
 }
-const roleWord = role => role.charAt(0).toUpperCase() + role.slice(1);
+const roleWord = role => roleWords[role] ?? role;
 
 function rolesBody(surface, opts) {
   const render = opts.renderView ?? ((node, own) => renderView(opts.registry, node, own));
@@ -151,8 +189,7 @@ function rolesBody(surface, opts) {
   return `<header><h2>${e(surface.name)}</h2><div class="surface-roles">${roles}</div></header>` + surface.views.map(binding => {
     if (binding.role === 'request') return requestBody(binding, opts, render);
     const reading = surfacePortView(binding, binding.node?.viewKind?.kind ?? 'basic', opts.registry);
-    if (reading.code) return unavailable(reading.code, binding.role);
-    return `<div class="output-content" data-output-role="${e(binding.role)}" data-output-node="${e(binding.actor)}" ${portHost(binding)}>${render(reading.node, {})}</div>`;
+    return `<div class="output-content" data-output-role="${e(binding.role)}" data-output-node="${e(binding.actor)}" ${portHost(binding)}>${observedBody(binding, reading, opts)}</div>`;
   }).join('');
 }
 
@@ -167,21 +204,6 @@ export function renderSurface(surface, options = {}) {
     : rolesBody(surface, opts);
   const ended = surface.ended ? ` data-reason="${e(codeText(surface.ended.code))}"` : '';
   return `<article class="surface-card"${declared ? ' data-surface-layout="declared"' : ''} data-export-surface="${e(surface.id)}"${ended}>${pin(surface, opts.pinned, opts.pinRefused)}${body}${provenance(surface)}${details(surface)}</article>`;
-}
-
-export function updateSurface(element, surface, { registry = views } = {}) {
-  const source = { observation: (node, t) => ({ value: null, ...registry.of(node.viewKind.kind).sample?.(node, t) }) };
-  const viewers = liveViewers(registry, { StudySource: source, StudyPaint: globalThis.window?.StudyPaint });
-  for (const host of element.querySelectorAll('[data-output-mark],[data-output-role]')) {
-    const mark = host.dataset.outputRole ? null : markAt(surface, host.dataset.outputMark);
-    const ref = mark ? (Number(host.dataset.outputStream) ? mark.spec.own : mark.spec.role) : { role: host.dataset.outputRole };
-    const kind = host.querySelector('[data-viewer]')?.dataset.viewer;
-    if (!kind) continue;
-    const binding = bound(surface, ref);
-    host.viewProjection = () => ({ node: surfacePortView(binding, kind, registry).node, source });
-    viewers.update(host, undefined, globalThis.window?.StudyApp?.displayTime?.() ?? globalThis.window?.StudySource?.head ?? Infinity);
-  }
-  for (const input of element.querySelectorAll('[data-surface-input] input[type="checkbox"]')) input.indeterminate = input.hasAttribute('data-unobserved');
 }
 
 export function bindSurfaceInputs(root, { surfaces, viewer, inject }) {

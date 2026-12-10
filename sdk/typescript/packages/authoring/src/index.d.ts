@@ -9,7 +9,7 @@ import type {
 } from "@circular/generator";
 
 import type {
-  AcceptedCommitMetadata,
+  EditAnswerMetadata,
   AnnotationId,
   AuthoringEnvironment,
   AuthoringSnapshotAnchor,
@@ -22,10 +22,11 @@ import type {
   CurrentAuthoringRevision,
   DeclarationContentCommand,
   Diagnostic,
+  EditRequest,
   Digest,
   EdgeAttributes,
   EdgeId,
-  EpochAddressDomain,
+  AbsoluteAddressDomain,
   ExportName,
   ActorDeclaration,
   ActorId,
@@ -36,9 +37,10 @@ import type {
   Rejected,
   RelativeAddressDomain,
   ScopeId,
+  ScopeSegment,
   SourceSpan,
 } from "@circular/protocol";
-import type { Session } from "@circular/client";
+import type { EditResult } from "@circular/client";
 import type {
   CurrentEdgeHandle,
   CurrentActorHandle,
@@ -62,7 +64,7 @@ type Nominal<Base, Name extends string> = Base & {
   readonly [authoringNominal]: Name;
 };
 
-/** A pinned semantic-prepass and canonical-authoring profile identity. */
+/** Identifies the pinned semantic-prepass and canonical-authoring profile. */
 export type AuthoringProfileId = Nominal<string, "AuthoringProfileId">;
 
 /** A version of the semantic-prepass transform and recognition rules. */
@@ -73,7 +75,7 @@ export type CanonicalVirtualModuleSpecifier = "circular:current";
 
 /** An opaque expression term captured from an admitted dataflow callback. */
 export interface SemanticExpressionTerm {
-  /** Prevents arbitrary values from masquerading as validated expression terms. */
+  /** Marks expression terms that have passed validation. */
   readonly [expressionTermBrand]: true;
 }
 
@@ -81,7 +83,7 @@ export interface SemanticExpressionTerm {
 export interface BundleModuleRequest {
   /** The module containing the dependency reference. */
   readonly referrer: NormalizedModulePath;
-  /** The literal manifest-relative module specifier recorded by prepass. */
+  /** The literal module specifier recorded by the semantic prepass, relative to the manifest. */
   readonly specifier: string;
 }
 
@@ -95,14 +97,14 @@ export interface ResolvedBundleModule {
 
 /** A bundle-only resolver used by the code execution host. */
 export interface BundleModuleResolver {
-  /** Resolves a static dependency or returns diagnostics without escaping the supplied bundle. */
+  /** Resolves a static dependency within the supplied bundle or returns diagnostics. */
   resolve(
     bundle: SourceProgramBundle,
     request: BundleModuleRequest,
   ): SdkOperationResult<ResolvedBundleModule, AuthoringDiagnostic>;
 }
 
-/** One generated-to-original source mapping segment produced by semantic prepass. */
+/** One source-map segment linking generated code to its original range after the semantic prepass. */
 export interface AuthoringSourceMapSegment {
   /** The range in the transformed module evaluated by a host. */
   readonly generated: SourceSpan;
@@ -138,7 +140,7 @@ export interface PreparedModuleDependency {
   readonly resolved: NormalizedModulePath;
 }
 
-/** A prepassed executable bundle whose semantic metadata cannot be forged by callers. */
+/** An executable bundle prepared by the semantic prepass. Callers cannot supply their own semantic metadata. */
 export interface PreparedProgram {
   /** The original submitted source bundle. */
   readonly source: SourceProgramBundle;
@@ -158,84 +160,82 @@ export interface PreparedProgram {
 export interface SemanticPrepassOptions {
   /** The bundle-only resolver used for nested scope and template module references. */
   readonly moduleResolver?: BundleModuleResolver;
-  /** Maximum child scope depth; defaults to 64. */
+  /** Maximum nesting depth for child scopes. Defaults to 64. */
   readonly maximumDepth?: number;
 }
 
-/** Prepasses a whole module bundle without executing it or opening a mutation epoch. */
+/** Runs the semantic prepass on the entire module bundle without executing it or sending an edit. */
 export declare function semanticPrepass(
   bundle: SourceProgramBundle,
   profile: SemanticPrepassProfile,
   options: SemanticPrepassOptions,
 ): SdkOperationResult<PreparedProgram, AuthoringDiagnostic>;
 
-/** One reconstructive snapshot item using the protocol's existing declaration-command codec. */
+/** One declaration command used to reconstruct a snapshot, encoded with the protocol's declaration-command codec. */
 export type AuthoringSnapshotItem = ReconstructiveDeclarationCommand<RelativeAddressDomain>;
 
-/** One anchored protocol query page of existing reconstructive declaration commands. */
+/** One anchored page of protocol query results containing the declaration commands used to reconstruct a snapshot. */
 export type AuthoringSnapshotPage = QueryPage<AuthoringSnapshotItem, AuthoringSnapshotAnchor>;
 
-/** A complete current authored-state reconstruction suitable for direct client folding. */
+/** The complete current authored state in a form the client can fold directly. */
 export interface CompleteAuthoringSnapshot {
-  /** The exact revision, topology, cursor, environment, and queried scope consistency cut. */
+  /** The queried scope, revision, topology, cursor, and environment for the same point in the snapshot. */
   readonly anchor: AuthoringSnapshotAnchor;
-  /** The compacted ordered reconstructive subset of the existing declaration-command union. */
+  /** The ordered declaration commands that remain after compaction and reconstruct the authored state. */
   readonly commands: CompactedDeclarationCommandList;
-  /** Prevents partial pages or unchecked command arrays from masquerading as a complete snapshot. */
+  /** Distinguishes complete snapshots from partial pages and unchecked command arrays. */
   readonly [completeAuthoringSnapshotBrand]: true;
 }
 
-/** A current authored-scope handle whose removal lowers to explicit scope retirement. */
+/** A handle for a scope in the current snapshot. Calling `remove()` adds `RetireScope` to the edit. */
 export interface CurrentScopeHandle {
   /** The stable current scope identity bound to one snapshot anchor. */
   readonly id: ScopeId;
-  /** Enqueues explicit removal in the current mutation epoch. */
+  /** Adds the request to remove this scope to the program's edit. */
   remove(): void;
 }
 
-/** A current export-mount handle whose removal lowers to explicit mount retirement. */
+/** A handle for an export mount in the current snapshot. Calling `remove()` adds `RetireExportMount` to the edit. */
 export interface CurrentExportHandle {
-  /** The stable export name bound to one snapshot anchor. */
+  /** Snapshot-relative name accepted by `current.export(name)` for this mount. */
   readonly name: ExportName;
-  /** Enqueues explicit removal in the current mutation epoch. */
+  /** Adds the request to remove this export mount to the program's edit. */
   remove(): void;
 }
 
-/** A current annotation handle whose removal lowers to explicit annotation retirement. */
+/** A handle for an annotation in the current snapshot. Calling `remove()` adds `RetireAnnotation` to the edit. */
 export interface CurrentAnnotationHandle {
-  /** The stable annotation identity bound to one snapshot anchor. */
+  /** Snapshot-relative name accepted by `current.annotation(id)` for this annotation. */
   readonly id: AnnotationId;
-  /** Enqueues explicit removal in the current mutation epoch. */
+  /** Adds the request to remove this annotation to the program's edit. */
   remove(): void;
 }
 
 /**
- * A source-level exact edge key validated and nominalized by the current-module resolver.
- * The key is the JSON text of the edge's `EdgeId` value with object keys sorted, in
- * snapshot-relative form: `{"from":{"actor":{"local":"a","scope":[]},"port":"<outlet id>"},
- * "ordinal":0,"to":{"actor":{"local":"b","scope":[]},"port":"<inlet id>"}}`. A port is its
- * port id as the daemon answers it (`authoring.actor-ports`); an `input` actor's outlet and a
- * container boundary port carry a derived id (e.g. `_bi1_…`) that the author never spelled.
- * Read the exact key from the snapshot's `UpsertEdge.edge.value`, or look the edge up by its
- * endpoints instead: `current.edge(source, target, { ordinal })`.
+ * To look up a wire by key, serialize the snapshot-relative `UpsertEdge.edge.value` as compact JSON
+ * with object keys sorted at every level. For example, a key for two actors in this scope is
+ * `'{"from":{"actor":{"local":"a","scope":[]},"port":"<outlet id>"},"ordinal":0,"to":{"actor":{"local":"b","scope":[]},"port":"<inlet id>"}}'`.
+ * Use the port IDs returned by `authoring.actor-ports`, including derived boundary port IDs.
+ * To look up the wire by its endpoints, use
+ * `current.edge(source, target, { ordinal })`.
  */
 export type CurrentEdgeKey = string | EdgeId;
 
-/** A source-level exact scope key validated and nominalized by the current-module resolver. */
+/** The string `current.scope` uses to look up a scope handle in the snapshot. */
 export type CurrentScopeKey = string | ScopeId;
 
-/** A source-level exact export key validated and nominalized by the current-module resolver. */
+/** The name `current.export` uses to look up an export handle in the snapshot. */
 export type CurrentExportKey = string | ExportName;
 
-/** A source-level exact annotation key validated and nominalized by the current-module resolver. */
+/** The name `current.annotation` uses to look up an annotation handle in the snapshot. */
 export type CurrentAnnotationKey = string | AnnotationId;
 
 /** Complete snapshot-bound lookups shared by the named exports and `current` namespace. */
 export interface CurrentLookupNamespace {
   /** Resolves one exact canonical binding or snapshot-relative actor address. */
   actor(binding: string | CanonicalBindingName): CurrentActorHandle<PublicActorSpelling>;
-  /** Resolves one exact current edge for explicit disconnection or a delay/policy change.
-   * Preprocess steps change by redeclaring the edge, not through this handle. */
+  /** Looks up a wire in the current snapshot so you can disconnect it or change its delay or policy.
+   * To change its preprocessing steps, redeclare the wire. */
   edge(id: CurrentEdgeKey): CurrentEdgeHandle;
   /** Resolves one exact current edge by its endpoints: `source` is an
    * outlet (`handle.out.x`, or a handle with a primary outlet), `target` an inlet (`handle.in.x`, or a
@@ -280,13 +280,14 @@ export interface CurrentProjectResolver {
   ): SdkOperationResult<CurrentProjectModule, AuthoringDiagnostic>;
 }
 
-/** Ephemeral complete lookup index; it is never serialized, canonical, or sent over RPC. */
+/** An in-memory lookup index built from the complete snapshot. The index is derived from the snapshot and
+ * is never serialized or sent over RPC. */
 export interface CurrentSnapshotIndex {
   /** The exact snapshot anchor used to build every handle. */
   readonly anchor: AuthoringSnapshotAnchor;
   /** Exact canonical-binding or relative-address actor lookups. */
   readonly actors: ReadonlyMap<string, CurrentActorHandle<PublicActorSpelling>>;
-  /** Exact edge lookups. */
+  /** Wire lookups by exact key. */
   readonly edges: ReadonlyMap<string, CurrentEdgeHandle>;
   /** Exact scope lookups. */
   readonly scopes: ReadonlyMap<string, CurrentScopeHandle>;
@@ -298,46 +299,44 @@ export interface CurrentSnapshotIndex {
 
 /** Eagerly binds a complete snapshot through the host's relative-to-live identity binder. */
 export interface CurrentSnapshotIndexer {
-  /** Builds all lookup entries before user code starts; this method must not perform lazy field RPC. */
+  /** Builds all lookup entries before user code starts. This method must not fetch individual fields lazily over RPC. */
   index(snapshot: CompleteAuthoringSnapshot): SdkOperationResult<CurrentSnapshotIndex, AuthoringDiagnostic>;
 }
 
-/** Creates the safe complete-snapshot resolver used by `circular:current`. */
+/** Creates the resolver that `circular:current` uses with a complete snapshot. */
 export declare function createCurrentProjectResolver(indexer: CurrentSnapshotIndexer): CurrentProjectResolver;
 
-/** All host-supplied inputs required to execute one authored program as one implicit declaration epoch. */
+/** All host-supplied inputs required to execute one authored program and send it as one edit. */
 export interface CodeExecutionOptions {
-  /** The user-authored scope receiving relative declarations. */
-  readonly targetScope: ScopeId;
-  /** The mandatory authored-state CAS baseline. */
+  /** The user-authored scope for relative declarations, given as a list of segments from the root. Use `[]` for the root. */
+  readonly targetScope: readonly ScopeSegment[];
+  /** The authoring revision required for the edit to proceed. */
   readonly expectedRevision: CurrentAuthoringRevision;
-  /** The mandatory authoring-environment CAS baseline. */
+  /** The authoring environment used to lower the commands. */
   readonly expectedEnvironment: AuthoringEnvironment;
-  /** The client-chosen durable deduplication identity for this user action. */
+  /** The client-chosen key recorded with this edit's commit. Resending the same edit with this key returns its original response. */
   readonly commitId: CommitId;
   /**
-   * The complete snapshot the epoch is fenced by, or null before the first commit. It binds
-   * `circular:current` handles when the program imports them, and a presentation axis the program does
-   * not say keeps its value in it. With null, an actor's presentation starts from the defaults.
+   * The complete snapshot that constrains the edit, or null before the first commit. Imported
+   * `circular:current` handles bind to this snapshot. Any presentation setting the program omits
+   * keeps its snapshot value. With null, an actor's presentation starts from the defaults.
    */
   readonly currentSnapshot: CompleteAuthoringSnapshot | null;
 }
 
-/** A durably committed program. Use waitForAdoption(session, commit.cursor) before injection. */
+/** A program whose commit has been durably recorded. Before injecting, call `waitForAdoption(session, result.commit)`. */
 export interface CodeExecutionCommitted {
-  /** The committed terminal discriminant. */
   readonly status: "committed";
-  /** The server-accepted commit metadata and cursor. */
-  readonly commit: AcceptedCommitMetadata;
+  /** The metadata from the accepted edit reply. */
+  readonly commit: EditAnswerMetadata;
   /** Existing declaration content commands emitted for optimistic inspection. */
-  readonly commands: readonly DeclarationContentCommand<EpochAddressDomain>[];
+  readonly commands: readonly DeclarationContentCommand<AbsoluteAddressDomain>[];
   /** Stable ordered host and admission warnings. */
   readonly diagnostics: readonly AuthoringDiagnostic[];
 }
 
 /** A rejected or aborted execution that never exposes a partial committed state. */
 export interface CodeExecutionRejected {
-  /** The rejected terminal discriminant. */
   readonly status: "rejected";
   /** The structured protocol rejection when the failure reached an RPC boundary. */
   readonly protocol: Rejected | null;
@@ -346,24 +345,39 @@ export interface CodeExecutionRejected {
 }
 
 /**
- * CommitEpoch was sent and its answer never arrived, and the commit record did not show it.
- * The daemon may have committed the program — this is not a rejection. Read the authoring
- * snapshot (its revision moves when the commit lands) or look for `commitId` in the
- * authoring-commits feed before retrying.
+ * The outcome is `unknown`, as in `edit` from `@circular/client`. This happens if a response is not
+ * the Edit's `CommandResult`, or if the first response was lost and a single retry with the same
+ * `commitId` produced no readable response. The retry may also have lost its response, failed
+ * before sending, or had no session available. The diagnostics give the reason. The daemon may have
+ * committed or refused the edit. Before sending it again, check the authoring snapshot for a
+ * revision change or look for `commitId` in the authoring-commits feed.
  */
 export interface CodeExecutionUnknown {
-  /** The unknown-outcome discriminant. */
   readonly status: "unknown";
-  /** The durable deduplication identity this execution committed under, if it did. */
+  /** The key used to send this edit. */
   readonly commitId: CommitId;
   /** Existing declaration content commands that were submitted. */
-  readonly commands: readonly DeclarationContentCommand<EpochAddressDomain>[];
-  /** Why the outcome is unknown, and how to settle it. */
+  readonly commands: readonly DeclarationContentCommand<AbsoluteAddressDomain>[];
+  /** Why the edit's outcome is unknown and how to check it. */
   readonly diagnostics: NonEmptyReadonlyArray<AuthoringDiagnostic>;
 }
 
-/** The normal terminal result of one code-execution epoch. */
+/** The normal terminal result of one code execution. */
 export type CodeExecutionResult = CodeExecutionCommitted | CodeExecutionRejected | CodeExecutionUnknown;
+
+/**
+ * The installed host's `judge` lowered the program and submitted its commands to the
+ * `authoring.edit-admission` read query. The daemon admitted the edit without committing or recording
+ * it. The admission query omits the baseline. At commit time, the daemon checks the expected authoring
+ * revision and environment against its current values.
+ */
+export interface CodeExecutionAdmitted {
+  readonly status: "admitted";
+  /** The declaration content commands the program emitted, as they would appear in an edit. */
+  readonly commands: readonly DeclarationContentCommand<AbsoluteAddressDomain>[];
+  /** Stable ordered host and admission warnings. */
+  readonly diagnostics: readonly AuthoringDiagnostic[];
+}
 
 /** Ports resolved for one constructor under the pinned authoring environment. */
 export interface ResolvedActorPorts {
@@ -371,15 +385,15 @@ export interface ResolvedActorPorts {
   readonly defaultInput: import("@circular/protocol").PortId | null;
   /** Default output port, or null for a sink-only actor. */
   readonly defaultOutput: import("@circular/protocol").PortId | null;
-  /** Resolves one declared input name or throws a deterministic host diagnostic. */
-  input(name: string): import("@circular/protocol").PortId;
-  /** Resolves one declared output name or throws a deterministic host diagnostic. */
-  output(name: string): import("@circular/protocol").PortId;
+  /** Returns the input port ID or `undefined` for an unknown name. Connecting to that name raises `authoring.port.unknown`. */
+  input(name: string): import("@circular/protocol").PortId | undefined;
+  /** Returns the output port ID or `undefined` for an unknown name. Connecting from that name raises `authoring.port.unknown`. */
+  output(name: string): import("@circular/protocol").PortId | undefined;
 }
 
-/** Complete normalized constructor resolution supplied by specs and catalog constructor bindings. */
+/** The normalized declaration and resolved ports for a constructor, supplied by the specs and catalog bindings. */
 export interface ResolvedActorConstructor {
-  /** The exact existing protocol actor payload. */
+  /** The actor declaration in protocol format. */
   readonly declaration: ActorDeclaration;
   /** Direction-safe resolved port identities. */
   readonly ports: ResolvedActorPorts;
@@ -392,45 +406,44 @@ export interface AuthoringActorResolver {
 }
 
 /**
- * Per-execution resolver for normalized edge attributes and the authored ordinal.
- * The ordinal is the authored one, or the handle's existing one, or 0 — never a value chosen
- * from the current graph. Redeclaring an existing identity updates it.
+ * Resolves wire attributes for one execution. The ordinal comes from the declaration, then from the
+ * existing handle if it has one, and otherwise defaults to 0. The current graph does not affect it.
+ * Redeclaring a wire with the same identity updates it.
  */
 export interface AuthoringEdgeResolver {
-  /** Resolves one exact edge payload under the pinned environment. Throws
-   * `CIRCULAR_EDGE_ORDINAL_CONFLICT` when another line of the same program already declared
-   * this (from, to, ordinal). */
+  /** Resolves a wire's attributes. Two new declarations with the same (from, to, ordinal) throw
+   * `CIRCULAR_EDGE_ORDINAL_CONFLICT`. An existing handle can update its own wire options. */
   resolve(
-    from: PortEndpoint<EpochAddressDomain>,
-    to: PortEndpoint<EpochAddressDomain>,
+    from: PortEndpoint<AbsoluteAddressDomain>,
+    to: PortEndpoint<AbsoluteAddressDomain>,
     options: EdgeOptions,
     existingOrdinal?: number,
   ): { readonly ordinal: number; readonly attrs: EdgeAttributes };
-  /** Releases the key of an edge retired earlier in the same program, so a later line may
-   * declare that (from, to, ordinal) again. The host calls it for each emitted `RetireEdge`. */
-  release?(edge: EpochAddressDomain["edge"]): void;
+  /** Releases a retired wire's key so the program can declare the same (from, to, ordinal) again.
+   * The host calls this method for each `RetireEdge` it emits. */
+  release?(edge: AbsoluteAddressDomain["edge"]): void;
 }
 
-/** Creates an isolated resolver so one program's reservations never leak across executions. */
+/** Creates a separate resolver for each execution so programs do not share reservations. */
 export interface AuthoringEdgeResolverFactory {
-  /** Binds edge defaults to one execution. */
+  /** Binds the wire defaults for one execution. */
   create(options: CodeExecutionOptions): AuthoringEdgeResolver;
 }
 
-/** Pinned authored-option interpreter that returns the full existing protocol attribute payload. */
+/** Interprets authored options under the pinned policy and returns the full protocol attribute payload. */
 export interface AuthoringEdgePolicyResolver {
   /** Resolves omitted and explicit options without relying on core hard-coded defaults. */
   resolve(options: EdgeOptions): EdgeAttributes;
 }
 
-/** Inputs for the per-execution edge resolver. */
+/** Options for resolving wires in one execution. */
 export interface AuthoringEdgeResolverFactoryOptions {
-  /** Environment-pinned default and option interpreter. */
+  /** Interprets defaults and explicit options for the pinned environment. */
   readonly policies: AuthoringEdgePolicyResolver;
 }
 
-/** Creates the per-execution edge resolver over a caller-supplied pinned policy interpreter.
- * An omitted ordinal is 0 of its (from, to) pair; the current graph never shifts it. */
+/** Creates a wire resolver for each execution using the supplied policy interpreter.
+ * If the ordinal is omitted, the resolver uses the existing handle's ordinal or 0 for a new wire. */
 export declare function createAuthoringEdgeResolverFactory(
   options: AuthoringEdgeResolverFactoryOptions,
 ): AuthoringEdgeResolverFactory;
@@ -443,27 +456,39 @@ export interface AuthoringVirtualModules {
 
 /** Synchronous evaluator implemented by an outer CLI, MCP code tool, or embedded V8 adapter. */
 export interface AuthoringProgramEvaluator {
-  /** Evaluates one already prepared module; top-level await and post-return SDK calls are forbidden. */
+  /** Evaluates one prepared module. Top-level await and SDK calls after the module returns are forbidden. */
   evaluate(program: PreparedProgram, modules: AuthoringVirtualModules): void;
+  /**
+   * Returns the absolute address of a declaration in the program. The evaluator resolves the
+   * program's names. The host does not allocate its own addresses.
+   */
+  allocateReference<Kind extends import("@circular/core/internal").ExecutionReferenceKind>(
+    kind: Kind,
+    declaration?: unknown,
+  ): import("@circular/core/internal").ExecutionReferenceMap[Kind];
 }
 
 /** Dependencies that give a code host its only live authored-state write path. */
 export interface CodeExecutionHostDependencies {
-  /** The established session whose declaration partition carries all mutations. */
-  readonly session: Pick<Session, "declarations">;
+  /** Sends the program's commands as a single edit. The installed host binds `edit(session, request)` here. */
+  readonly session: { edit(request: EditRequest): Promise<EditResult> };
   /** The resolver used only when a prepared program imports the current virtual module. */
   readonly currentProjectResolver: CurrentProjectResolver;
   /** Catalog constructor resolver used by the core package. */
   readonly actors: AuthoringActorResolver;
-  /** Per-execution edge/default/ordinal resolver used by the core package. */
+  /** Resolves wire defaults and ordinals for the core package during one execution. */
   readonly edges: AuthoringEdgeResolverFactory;
   /** Outer sandbox or loader that evaluates the submitted prepared program exactly once. */
   readonly evaluator: AuthoringProgramEvaluator;
 }
 
-/** Executes each submitted program through one host-owned implicit declaration epoch. */
+/** Executes each submitted program and sends what it emitted as one edit. */
 export interface CodeExecutionHost {
-  /** Begins, evaluates once, drains exact emitted commands, validates and commits; failures abort. */
+  /**
+   * Evaluates the program once and collects its commands. When evaluation finishes, the host sends
+   * them as one edit. If the program throws, the host sends nothing. If the daemon refuses the
+   * edit, the result is a rejection with an `Admission` diagnostic.
+   */
   execute(
     program: PreparedProgram,
     options: CodeExecutionOptions,
@@ -475,7 +500,7 @@ export declare function createCodeExecutionHost(
   dependencies: CodeExecutionHostDependencies,
 ): CodeExecutionHost;
 
-/** A logical content-addressed reference whose physical encoding remains contract-versioned. */
+/** A logical reference to an artifact by content. The contract version determines its encoding. */
 export interface ContentAddressedRef<Kind extends string> {
   /** The referenced artifact family. */
   readonly kind: Kind;
@@ -483,14 +508,22 @@ export interface ContentAddressedRef<Kind extends string> {
   readonly digest: Digest;
 }
 
-/** The installed five-seam host. Omitted `policies` means the product default. */
+/** Dependencies for the installed host. If you omit `policies`, the host uses the product default. */
 export interface InstalledCodeExecutionHostDependencies {
   readonly session: import('@circular/client').OwnerLocalSession;
+  /**
+   * Opens a new session for `edit`'s single retry if the response was lost for a reason other than
+   * a request timeout, such as `session` ending. See `EditOptions.openSession` in
+   * `@circular/client`. The caller owns each session it opens. If this option is omitted, the
+   * edit's outcome in that case is `unknown`.
+   */
+  readonly openSession?: () => Promise<import('@circular/client').OwnerLocalSession>;
   readonly policies?: AuthoringEdgePolicyResolver;
   readonly profile: SemanticPrepassProfile;
   readonly pageLimit?: number;
 }
-/** Config pair; admissionPath distinguishes a measured admission from the container catalog fallback. */
+/** The authored and admitted configurations. For a replicator checked by `actor.create-admission`,
+ * `admissionPath` names that query. */
 export interface AdmissionConfigPair {
   readonly module: string;
   readonly binding: string;
@@ -501,13 +534,19 @@ export interface AdmissionConfigPair {
   readonly admissionPath?: 'actor.create-admission' | 'catalog';
   readonly diagnostics?: readonly Diagnostic[];
 }
-/** Prepares, queries the daemon, then executes through the existing one-epoch host. */
+/**
+ * Creates a host whose `execute` method evaluates the program and sends its commands as one edit. Its
+ * `judge` method uses the same preparation and lowering, then checks the commands through
+ * `authoring.edit-admission` without committing or recording them. A refusal carries the same code,
+ * message, and source location as an edit refusal.
+ */
 export declare function createCodeExecutionHost(dependencies: InstalledCodeExecutionHostDependencies): {
   execute(program: SourceProgramBundle | PreparedProgram, options: CodeExecutionOptions): Promise<CodeExecutionResult & { readonly admissionPairs?: readonly AdmissionConfigPair[]; readonly declarations?: { readonly path: string; readonly text: string; readonly modules?: ReadonlyMap<string, string> } }>;
+  judge(program: SourceProgramBundle | PreparedProgram, options: Omit<CodeExecutionOptions, "commitId">): Promise<(CodeExecutionAdmitted | CodeExecutionRejected) & { readonly admissionPairs?: readonly AdmissionConfigPair[]; readonly declarations?: { readonly path: string; readonly text: string; readonly modules?: ReadonlyMap<string, string> } }>;
 };
-/** Generates anchor-specific named exports with structural PortFlow hints.
- * Stream/Signal rates are omitted; connection validity remains the daemon Shape layer.
- * Catalog/admission ports without flow retain CircularValue. */
+/** Generates named exports for the snapshot. The `turn` and `keys` inputs on an `agent` have
+ * specific type hints. Other ports use the known flow's item shape or fall back to `CircularValue`.
+ * The daemon checks whether ports can connect. */
 export declare function generateCurrentModule(index: CurrentSnapshotIndex): CurrentProjectModule & {
   readonly text: string;
   readonly declarations: string;

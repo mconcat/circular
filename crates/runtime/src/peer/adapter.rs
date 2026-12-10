@@ -6,7 +6,6 @@ use super::protocol::*;
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct PeerAdapterCapabilities {
-    discovery: PeerDiscoveryMode,
     advertisement: PeerAdvertisementMode,
     idle_wakeup: bool,
     active_turn_inject: bool,
@@ -21,7 +20,6 @@ impl PeerAdapterCapabilities {
     #[allow(clippy::too_many_arguments)]
     #[must_use]
     pub fn new(
-        discovery: PeerDiscoveryMode,
         advertisement: PeerAdvertisementMode,
         idle_wakeup: bool,
         active_turn_inject: bool,
@@ -32,7 +30,6 @@ impl PeerAdapterCapabilities {
         remote_realms: bool,
     ) -> Self {
         Self {
-            discovery,
             advertisement,
             idle_wakeup,
             active_turn_inject,
@@ -42,11 +39,6 @@ impl PeerAdapterCapabilities {
             provider_dedupe,
             remote_realms,
         }
-    }
-
-    #[must_use]
-    pub const fn discovery(&self) -> PeerDiscoveryMode {
-        self.discovery
     }
 
     #[must_use]
@@ -99,9 +91,11 @@ pub trait PeerAdapter {
 
     fn capabilities(&self) -> &PeerAdapterCapabilities;
 
-    fn discover(&mut self, request: DiscoverRequest) -> Result<PeerSnapshot, PeerFailure>;
-
-    fn bind(&mut self, request: BindRequest) -> Result<PeerBinding, PeerFailure>;
+    fn bind(
+        &mut self,
+        request: BindRequest,
+        resume: &crate::BindResume,
+    ) -> Result<PeerBinding, PeerFailure>;
 
     fn send(&mut self, request: SendRequest) -> Result<SubmissionReceipt, PeerFailure>;
 
@@ -116,5 +110,12 @@ pub trait PeerAdapter {
         committed: DurablyCommittedPeerEvent,
     ) -> Result<AdmittedPeerEvent, PeerAcknowledgeError>;
 
+    /// Pending events remain available to Receive/Acknowledge: release returns
+    /// BindingHasPendingEvents until their custody has been resolved.
     fn unbind(&mut self, binding: &PeerBindingId) -> Result<UnbindReceipt, PeerFailure>;
+
+    /// Stop advertising and release underlying resources when the host port unbinds
+    /// without issuing a `PeerEffect::Unbind`. When `close_now` is false, already
+    /// handed envelopes remain available for `acknowledge_receive`.
+    fn deactivate(&mut self, _close_now: bool) {}
 }

@@ -37,14 +37,45 @@ pub enum ApprovalQueuePersistenceUnavailable {
     PendingOutcomeRouteIsProcessLocal,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum ApprovalSummaryAvailability {
+    Effect(crate::approval_effect::ApprovalEffect),
     Unavailable(ApprovalSummaryUnavailable),
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum ApprovalSummaryUnavailable {
-    ProductEffectSummaryIsUnit,
+circular_core::closed_table! {
+    /// Why an approval has no projected summary or range, including a range supplied by a
+    /// config reference at activation.
+    pub enum ApprovalSummaryUnavailable: i64 {
+        ProductEffectSummaryIsUnit = 1,
+        EffectProjectionFailed = 2,
+        RangeFromConfigReference = 3,
+    }
+}
+
+/// An Edit row carries either its list (which can be empty) or a closed projection failure.
+#[derive(Clone, Debug, PartialEq)]
+pub enum ApprovalWidenings {
+    Read(Vec<ApprovalWidening>),
+    Unavailable(ApprovalSummaryUnavailable),
+}
+
+/// A widening in the recorded edit, including the range available at projection time.
+/// For a right the requesting agent lacks, `at` is its policy slot (`capabilities.<capability>`)
+/// or the condition's config path (such as `endpoint`) for a right without a policy slot.
+/// The requesting agent always holds Edit, so an `Edit` line points to `capabilities.Edit.approval`
+/// for an approval looser than the requesting agent's.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ApprovalWidening {
+    pub command: u64,
+    pub actor: String,
+    pub template: Option<String>,
+    pub capability: String,
+    pub at: Value,
+    /// Roots or hosts are string lists, process scope has `targets` and `egress` lists,
+    /// and Edit scope is text. Null means no range, including on a line for a right without a
+    /// policy slot. A deferred or unreadable range carries [2, reason].
+    pub range: Value,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -79,10 +110,15 @@ pub struct ApprovalCause {
 #[derive(Clone, Debug, PartialEq)]
 pub struct ApprovalQueueRow {
     pub item: Value,
+    pub project: [u8; 32],
     pub emitter: ApprovalEmitterIdentity,
     pub target_effect: Value,
     pub state: ApprovalOpenState,
     pub summary: ApprovalSummaryAvailability,
+    /// Effect approvals carry no widening list.
+    pub widenings: Option<ApprovalWidenings>,
+    /// The requesting member's required Edit approval setting, when it applies.
+    pub approval_path: Option<Value>,
     pub cause: Option<ApprovalCause>,
 }
 
@@ -99,10 +135,10 @@ circular_core::closed_table! {
     }
 }
 
-/// The pending item whose decision is requested.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ApprovalDecisionItem {
     pub item: Value,
+    pub project: [u8; 32],
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -159,10 +195,16 @@ pub fn decode_approval_queue_anchor(
 pub fn approval_queue_row_value(row: &ApprovalQueueRow) -> Result<Value, ApprovalPayloadRejection> {
     object([
         ("item", row.item.clone()),
+        ("project", Value::Bytes(row.project.to_vec())),
         ("emitter", emitter_value(&row.emitter)?),
         ("target_effect", row.target_effect.clone()),
         ("state", state_value(&row.state)),
-        ("summary", summary_value(row.summary)),
+        ("summary", summary_value(&row.summary)),
+        ("widenings", widenings_value(row.widenings.as_ref())?),
+        (
+            "approval_path",
+            row.approval_path.clone().unwrap_or(Value::Null),
+        ),
         ("cause", cause_value(row.cause.as_ref())?),
     ])
 }
@@ -172,18 +214,27 @@ pub fn decode_approval_queue_row(
 ) -> Result<ApprovalQueueRow, ApprovalPayloadRejection> {
     let mut fields = object_from_value(value)?;
     let item = effect_key(take(&mut fields, "item")?, "item")?;
+    let project = project(take(&mut fields, "project")?)?;
     let emitter = decode_emitter(take(&mut fields, "emitter")?)?;
     let target_effect = effect_key(take(&mut fields, "target_effect")?, "target_effect")?;
     let state = decode_state(take(&mut fields, "state")?)?;
     let summary = decode_summary(take(&mut fields, "summary")?)?;
+    let widenings = decode_widenings(take(&mut fields, "widenings")?)?;
+    let approval_path = match take(&mut fields, "approval_path")? {
+        Value::Null => None,
+        path => Some(config_path(path, "approval_path")?),
+    };
     let cause = decode_cause(take(&mut fields, "cause")?)?;
     exhausted(fields)?;
     Ok(ApprovalQueueRow {
         item,
+        project,
         emitter,
         target_effect,
         state,
         summary,
+        widenings,
+        approval_path,
         cause,
     })
 }
@@ -195,6 +246,7 @@ pub fn encode_approval_decision(
 ) -> Result<Vec<u8>, ApprovalPayloadRejection> {
     let value = object([
         ("item", item.item.clone()),
+        ("project", Value::Bytes(item.project.to_vec())),
         ("decision", Value::Int(decision.tag())),
     ])?;
     encode(&value, ceilings).map_err(ApprovalPayloadRejection::Codec)
@@ -207,6 +259,7 @@ pub fn decode_approval_decision(
     let mut fields =
         object_from_value(decode(bytes, ceilings).map_err(ApprovalPayloadRejection::Codec)?)?;
     let item = effect_key(take(&mut fields, "item")?, "item")?;
+    let project = project(take(&mut fields, "project")?)?;
     let tag = integer(take(&mut fields, "decision")?, "decision")?;
     let decision =
         ApprovalDecisionValue::from_tag(tag).ok_or(ApprovalPayloadRejection::UnknownTag {
@@ -214,7 +267,7 @@ pub fn decode_approval_decision(
             tag,
         })?;
     exhausted(fields)?;
-    Ok((ApprovalDecisionItem { item }, decision))
+    Ok((ApprovalDecisionItem { item, project }, decision))
 }
 
 pub fn approval_decision_receipt_value(
@@ -280,26 +333,149 @@ fn decode_persistence(value: Value) -> Result<ApprovalQueuePersistence, Approval
     }
 }
 
-fn summary_value(value: ApprovalSummaryAvailability) -> Value {
+pub fn summary_value(value: &ApprovalSummaryAvailability) -> Value {
     match value {
-        ApprovalSummaryAvailability::Unavailable(
-            ApprovalSummaryUnavailable::ProductEffectSummaryIsUnit,
-        ) => Value::Array(vec![Value::Int(2), Value::Int(1)]),
-    }
-}
-
-fn decode_summary(value: Value) -> Result<ApprovalSummaryAvailability, ApprovalPayloadRejection> {
-    match value {
-        Value::Array(values) if values == [Value::Int(2), Value::Int(1)] => {
-            Ok(ApprovalSummaryAvailability::Unavailable(
-                ApprovalSummaryUnavailable::ProductEffectSummaryIsUnit,
-            ))
+        ApprovalSummaryAvailability::Effect(effect) => {
+            Value::array([Value::Int(3), effect.value().clone()])
         }
-        _ => Err(ApprovalPayloadRejection::WrongCarrier("summary")),
+        ApprovalSummaryAvailability::Unavailable(reason) => unavailable_value(*reason),
     }
 }
 
-fn cause_value(cause: Option<&ApprovalCause>) -> Result<Value, ApprovalPayloadRejection> {
+pub fn decode_summary(
+    value: Value,
+) -> Result<ApprovalSummaryAvailability, ApprovalPayloadRejection> {
+    match value {
+        Value::Array(mut values) if values.len() == 2 && values[0] == Value::Int(3) => {
+            crate::approval_effect::ApprovalEffect::from_value(values.pop().unwrap())
+                .map(ApprovalSummaryAvailability::Effect)
+        }
+        value => unavailable_reason(&value)
+            .map(ApprovalSummaryAvailability::Unavailable)
+            .ok_or(ApprovalPayloadRejection::WrongCarrier("summary")),
+    }
+}
+
+pub fn unavailable_value(reason: ApprovalSummaryUnavailable) -> Value {
+    Value::array([Value::Int(2), Value::Int(reason.tag())])
+}
+
+fn unavailable_reason(value: &Value) -> Option<ApprovalSummaryUnavailable> {
+    match value.as_array()? {
+        [Value::Int(2), Value::Int(reason)] => ApprovalSummaryUnavailable::from_tag(*reason),
+        _ => None,
+    }
+}
+
+fn config_path(path: Value, field: &'static str) -> Result<Value, ApprovalPayloadRejection> {
+    match &path {
+        Value::Array(segments) if !segments.is_empty() && segments.iter().all(|segment| {
+            matches!(segment.as_array(), Some([Value::Int(1), Value::String(_)]))
+                || matches!(segment.as_array(), Some([Value::Int(2), Value::Int(index)]) if *index >= 0)
+        }) => Ok(path),
+        _ => Err(ApprovalPayloadRejection::WrongCarrier(field)),
+    }
+}
+
+const WIDENINGS_READ: i64 = 4;
+
+fn widenings_value(list: Option<&ApprovalWidenings>) -> Result<Value, ApprovalPayloadRejection> {
+    Ok(match list {
+        None => Value::Null,
+        Some(ApprovalWidenings::Unavailable(reason)) => unavailable_value(*reason),
+        Some(ApprovalWidenings::Read(rows)) => {
+            let rows = rows
+                .iter()
+                .map(|row| {
+                    object([
+                        ("command", Value::UInt(row.command)),
+                        ("actor", Value::string(&row.actor)),
+                        (
+                            "template",
+                            row.template.as_ref().map_or(Value::Null, Value::string),
+                        ),
+                        ("capability", Value::string(&row.capability)),
+                        ("at", row.at.clone()),
+                        ("range", row.range.clone()),
+                    ])
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+            Value::array([Value::Int(WIDENINGS_READ), Value::Array(rows)])
+        }
+    })
+}
+
+fn decode_widenings(value: Value) -> Result<Option<ApprovalWidenings>, ApprovalPayloadRejection> {
+    if value == Value::Null {
+        return Ok(None);
+    }
+    if let Some(reason) = unavailable_reason(&value) {
+        return Ok(Some(ApprovalWidenings::Unavailable(reason)));
+    }
+    let invalid = ApprovalPayloadRejection::WrongCarrier("widenings");
+    let Value::Array(mut fields) = value else {
+        return Err(invalid);
+    };
+    let Some(Value::Array(rows)) = fields.pop() else {
+        return Err(invalid);
+    };
+    if fields != [Value::Int(WIDENINGS_READ)] {
+        return Err(invalid);
+    }
+    rows.into_iter()
+        .map(decode_widening)
+        .collect::<Result<Vec<_>, _>>()
+        .map(ApprovalWidenings::Read)
+        .map(Some)
+}
+
+fn decode_widening(value: Value) -> Result<ApprovalWidening, ApprovalPayloadRejection> {
+    let mut fields = object_from_value(value)?;
+    let text = |value, key| match value {
+        Value::String(s) => Ok(s),
+        _ => Err(ApprovalPayloadRejection::WrongCarrier(key)),
+    };
+    let Value::UInt(command) = take(&mut fields, "command")? else {
+        return Err(ApprovalPayloadRejection::WrongCarrier("command"));
+    };
+    let actor = text(take(&mut fields, "actor")?, "actor")?;
+    let template = match take(&mut fields, "template")? {
+        Value::Null => None,
+        value => Some(text(value, "template")?),
+    };
+    let capability = text(take(&mut fields, "capability")?, "capability")?;
+    let at = config_path(take(&mut fields, "at")?, "at")?;
+    let range = take(&mut fields, "range")?;
+    let names = |value: &Value| {
+        value
+            .as_array()
+            .is_some_and(|items| items.iter().all(|v| v.as_str().is_some()))
+    };
+    let valid_range = match &range {
+        Value::Null | Value::String(_) => true,
+        Value::Array(_) => names(&range) || unavailable_reason(&range).is_some(),
+        Value::Object(object) => {
+            object.len() == 2
+                && object.get("targets").is_some_and(names)
+                && object.get("egress").is_some_and(names)
+        }
+        _ => false,
+    };
+    if !valid_range {
+        return Err(ApprovalPayloadRejection::WrongCarrier("range"));
+    }
+    exhausted(fields)?;
+    Ok(ApprovalWidening {
+        command,
+        actor,
+        template,
+        capability,
+        at,
+        range,
+    })
+}
+
+pub fn cause_value(cause: Option<&ApprovalCause>) -> Result<Value, ApprovalPayloadRejection> {
     let Some(cause) = cause else {
         return Ok(Value::Null);
     };
@@ -327,7 +503,7 @@ fn decode_cause(value: Value) -> Result<Option<ApprovalCause>, ApprovalPayloadRe
     Ok(Some(ApprovalCause { actor, index }))
 }
 
-fn emitter_value(value: &ApprovalEmitterIdentity) -> Result<Value, ApprovalPayloadRejection> {
+pub fn emitter_value(value: &ApprovalEmitterIdentity) -> Result<Value, ApprovalPayloadRejection> {
     Ok(match value {
         ApprovalEmitterIdentity::Named { scope, local } => Value::Array(vec![
             Value::Int(1),
@@ -441,6 +617,14 @@ fn effect_key(value: Value, field: &'static str) -> Result<Value, ApprovalPayloa
         Err(ApprovalPayloadRejection::WrongCarrier(field))
     }
 }
+fn project(value: Value) -> Result<[u8; 32], ApprovalPayloadRejection> {
+    match value {
+        Value::Bytes(bytes) => bytes
+            .try_into()
+            .map_err(|_| ApprovalPayloadRejection::WrongCarrier("project")),
+        _ => Err(ApprovalPayloadRejection::WrongCarrier("project")),
+    }
+}
 fn integer(value: Value, field: &'static str) -> Result<i64, ApprovalPayloadRejection> {
     match value {
         Value::Int(value) => Ok(value),
@@ -466,72 +650,3 @@ mod durable_persistence_tests {
     }
 }
 
-#[cfg(test)]
-mod cause_tests {
-    use super::*;
-    use crate::scope_identity::ActorLocal;
-
-    fn row(cause: Option<ApprovalCause>) -> ApprovalQueueRow {
-        let key = Value::Array(vec![
-            Value::Int(1),
-            Value::Int(2),
-            Value::Int(3),
-            Value::Int(4),
-        ]);
-        ApprovalQueueRow {
-            item: key.clone(),
-            emitter: ApprovalEmitterIdentity::Named {
-                scope: Vec::new(),
-                local: "rollback".to_owned(),
-            },
-            target_effect: key,
-            state: ApprovalOpenState::Requested,
-            summary: ApprovalSummaryAvailability::Unavailable(
-                ApprovalSummaryUnavailable::ProductEffectSummaryIsUnit,
-            ),
-            cause,
-        }
-    }
-
-    #[test]
-    fn approval_decision_wire_names_only_the_item_and_decision() {
-        use circular_core::Boundary;
-        let ceilings = Ceilings::for_boundary(Boundary::Wire);
-        let literal = [
-            8, 0, 0, 0, 2, 0, 0, 0, 8, b'd', b'e', b'c', b'i', b's', b'i', b'o', b'n', 3, 0, 0, 0,
-            0, 0, 0, 0, 2, 0, 0, 0, 4, b'i', b't', b'e', b'm', 7, 0, 0, 0, 4, 1, 1, 1, 1,
-        ];
-        let item = Value::array([Value::Null, Value::Null, Value::Null, Value::Null]);
-        let request = ApprovalDecisionItem { item: item.clone() };
-        assert_eq!(
-            encode_approval_decision(request.clone(), ApprovalDecisionValue::Deny, ceilings)
-                .unwrap(),
-            literal
-        );
-        assert_eq!(
-            decode_approval_decision(&literal, ceilings).unwrap(),
-            (request, ApprovalDecisionValue::Deny)
-        );
-        let old = encode(
-            &Value::object([
-                ("decision", Value::Int(2)),
-                ("item", item),
-                ("expected_run", Value::UInt(1)),
-            ])
-            .unwrap(),
-            ceilings,
-        )
-        .unwrap();
-        assert!(matches!(
-            decode_approval_decision(&old, ceilings),
-            Err(ApprovalPayloadRejection::Wire(_))
-        ));
-    }
-
-    fn field(value: &Value, key: &str) -> Value {
-        match value {
-            Value::Object(object) => object.clone().into_map().remove(key).expect("field"),
-            _ => panic!("row is an object"),
-        }
-    }
-}

@@ -1,4 +1,10 @@
+use circular_actors::{
+    ConfigPath, CreateInputAdmissionError, RequireRule, capability_config, config_reference_paths,
+    overlaps_reference,
+};
+use circular_core::{ActorType, Value};
 use circular_plan::ActorDecl;
+use circular_protocol::declaration_payload::{ConfigReference, PlanActorKey};
 use circular_runtime::{Capability, FoldedConfig, FsReadGrant, FsWriteGrant, PathScopes};
 
 pub(crate) fn config(declaration: &ActorDecl) -> Result<circular_runtime::FoldedConfig, String> {
@@ -9,26 +15,6 @@ pub(crate) fn config(declaration: &ActorDecl) -> Result<circular_runtime::Folded
     .map_err(|error| error.to_string())
 }
 
-pub(crate) fn required(declaration: &ActorDecl, capability: Capability) -> bool {
-    required_config(
-        *declaration.domain().actor_type(),
-        declaration.domain().config(),
-        capability,
-    )
-}
-
-pub(crate) fn required_config(
-    actor_type: circular_core::ActorType,
-    config: &circular_plan::Config,
-    capability: Capability,
-) -> bool {
-    use circular_actors::capability_config::{PolicyDemand, demand};
-    if demand(actor_type) != Some(PolicyDemand::AuthoredTools) {
-        return true;
-    }
-    crate::fold_config(actor_type, config).is_ok_and(|folded| required_folded(&folded, capability))
-}
-
 pub(crate) fn required_folded(config: &FoldedConfig, capability: Capability) -> bool {
     circular_actors::capability_config::required_by_tools(
         config.actor_type(),
@@ -37,16 +23,59 @@ pub(crate) fn required_folded(config: &FoldedConfig, capability: Capability) -> 
     )
 }
 
-pub(crate) fn roots(config: &FoldedConfig, capability: Capability) -> Result<PathScopes, String> {
-    if !required_folded(config, capability) {
-        return Ok(PathScopes::new([]));
+pub(crate) use circular_actors::capability_config::condition_holds;
+
+pub(crate) fn required_rules(
+    actor_type: ActorType,
+    config: &Value,
+) -> impl Iterator<Item = &'static RequireRule> {
+    circular_actors::registration(actor_type)
+        .spec()
+        .requires()
+        .iter()
+        .filter(move |rule| {
+            capability_config::required_by_tools(actor_type, rule.capability(), config)
+                && condition_holds(rule.condition(), config)
+        })
+}
+
+#[derive(Debug)]
+pub(crate) enum RangeError {
+    FromConfigReference,
+    Invalid(CreateInputAdmissionError),
+}
+
+impl std::fmt::Display for RangeError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::FromConfigReference => f.write_str("a config reference supplies the range"),
+            Self::Invalid(error) => std::fmt::Display::fmt(error, f),
+        }
     }
-    circular_actors::capability_config::roots(config.value(), capability)
-        .map_err(|error| error.to_string())
+}
+
+pub(crate) fn literal_range(
+    path: &ConfigPath,
+    references: &[ConfigReference<PlanActorKey>],
+) -> Result<(), RangeError> {
+    if overlaps_reference(path, &config_reference_paths(references)) {
+        return Err(RangeError::FromConfigReference);
+    }
+    Ok(())
+}
+
+pub(crate) fn roots(
+    config: &circular_core::Value,
+    capability: Capability,
+    references: &[ConfigReference<PlanActorKey>],
+) -> Result<PathScopes, RangeError> {
+    literal_range(&capability_config::path(capability, "roots"), references)?;
+    capability_config::roots(config, capability).map_err(RangeError::Invalid)
 }
 
 pub(crate) fn filesystem(config: &FoldedConfig) -> (FsReadGrant, FsWriteGrant) {
-    let scope = |capability| roots(config, capability).unwrap_or_else(|_| PathScopes::new([]));
+    let scope =
+        |capability| roots(config.value(), capability, &[]).unwrap_or_else(|_| PathScopes::new([]));
     (
         FsReadGrant::fs_read(scope(Capability::FsRead)),
         FsWriteGrant::fs_write(scope(Capability::FsWrite)),
@@ -62,9 +91,7 @@ pub(crate) mod tests {
         Some(match actor_type {
             ActorType::ToolExecutor => &["FsRead", "FsWrite", "ProcessSpawn"],
             ActorType::File | ActorType::FixtureTap => &["FsRead", "FsWrite"],
-            ActorType::Listener => &["FsRead"],
             ActorType::Request => &["HttpFetch"],
-            ActorType::Cli => &["ProcessSpawn"],
             ActorType::Notify => &["UserNotify"],
             _ => return None,
         })

@@ -1,0 +1,34 @@
+.node .frp .frp-cells{display:flex;flex-direction:column;gap:2px}
+.node .frp .frp-k{display:grid;grid-template-columns:auto minmax(0,1fr) 12px;gap:6px;align-items:baseline;width:100%;text-align:left;background:transparent;border:0;padding:0 2px;margin:0 -2px;font:400 var(--fs-term)/16px var(--mono);color:var(--ink);cursor:pointer;border-radius:2px}
+.node .frp .frp-k:hover{background:rgb(from var(--ink) r g b / .07)}
+.node .frp .frp-k:focus-visible{outline:2px solid var(--ink);outline-offset:1px}
+.node .frp .frp-k i{font:400 10.5px/16px var(--mono);font-style:normal;color:var(--ink2);text-align:right;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.node .frp .frp-k u{text-decoration:none;color:var(--ink)}
+.node .frp .frp-k:disabled{cursor:default;background:transparent}
+.node .frp .frp-k:disabled u{color:var(--ink3)}
+.node .frp .frp-more{font:500 10px/14px var(--sans);color:var(--ink2);text-align:right}
+.node .fsc.frp .fsc-in{margin-top:4px}
+@media (pointer:coarse){
+  .node .frp .frp-k{position:relative}
+  .node .frp .frp-k::after{content:"";position:absolute;inset:-1px -10px}
+  .node .frp .frp-k:first-child::after{top:-10px}
+  .node .frp .frp-k:last-of-type::after{bottom:-3px}
+  .node .fsc.frp .fsc-in::after{top:-3px}
+}
+
+.node .frp [hidden]{display:none}
+.node .frp .frp-more{align-self:flex-end;border:0;background:none;cursor:pointer}
+.node .frp .frp-policy{font:400 10.5px/14px var(--mono);color:var(--ink2)}
+@keyframes float-cell-mint{from{background:var(--ink);color:var(--panel)}}
+@keyframes float-cell-retire{to{opacity:0}}
+.node .frp .minted{animation:float-cell-mint .25s ease-out}
+.node .frp .leaving{animation:float-cell-retire .4s ease-out forwards}
+@media(prefers-reduced-motion:reduce){.node .frp .minted{animation:none}.node .frp .leaving{animation-duration:.001s}}
+
+.node .frp .frp-k[data-tone="hum"] i, .float-sheet .jump-note[data-tone="hum"] { color: var(--kt-hum); }
+.node .frp .frp-k[data-tone="block"] i, .float-sheet .jump-note[data-tone="block"] { color: var(--kt-block); }
+.node .frp .frp-k[data-tone="faint"] i, .float-sheet .jump-note[data-tone="faint"], .float-sheet .r[data-tone="faint"] .v { color: var(--ink3); }
+.float-sheet .hd:has(.sheet-summary) { flex-wrap: wrap; gap: 0 8px; }
+.float-sheet .sheet-summary { flex-basis: 100%; font: 400 var(--fs-term)/16px var(--mono); }
+.float-sheet .child-jump:has(.jump-note) { display: grid; grid-template-columns: minmax(0,1fr) auto 12px; gap: 6px; align-items: baseline; padding: 3px 8px; }
+.float-sheet .jump-name { font-family: var(--mono); overflow-wrap: anywhere; }

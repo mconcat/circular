@@ -1,6 +1,7 @@
 use crate::daemon::query_catalog::{QueryCatalogState, QueryId};
 use crate::daemon::replay::ReplayLens;
 use crate::daemon::session::QUERY_RESULT;
+use crate::kernel::system::{Pipeline, Stopped};
 use circular_protocol::Partition;
 use circular_protocol::rejection_code::RejectionReason;
 #[path = "query_handlers.rs"]
@@ -14,7 +15,74 @@ use pages::{OpenProjectionQuery, projection_page, query_rejection, rejection};
 pub(crate) struct OpenQueries {
     authoring: Vec<OpenAuthoringQuery>,
     projections: Vec<OpenProjectionQuery>,
+    waiting: Vec<WaitingQuery>,
 }
+
+struct WaitingQuery {
+    header: EnvelopeHeader,
+    waiting: Waiting,
+}
+
+enum Waiting {
+    Login {
+        answer: tokio::sync::oneshot::Receiver<QueryResult>,
+        cancellation: LoginCheckCancel,
+    },
+    Wire(WireAnswer),
+}
+
+struct LoginCheckCancel(engine::harness_login::LoginCancellation);
+impl Drop for LoginCheckCancel {
+    fn drop(&mut self) {
+        self.0.cancel();
+    }
+}
+
+pub(crate) struct LoginCheck {
+    pub(crate) targets: Vec<engine::harness_login::LoginTarget>,
+    pub(crate) deadline: std::time::Instant,
+    pub(crate) answer: Box<
+        dyn FnOnce(&[circular_protocol::agent_harness_payload::HarnessLogin]) -> QueryResult + Send,
+    >,
+}
+
+type WireAnswer = std::pin::Pin<Box<dyn Future<Output = Result<Prepared<WireAsk>, Rejected>>>>;
+
+pub(crate) struct WireAsk {
+    send: Box<dyn FnOnce(&Pipeline, std::sync::Arc<engine::wake::Wake>) -> Result<(), Stopped>>,
+    answer: WireAnswer,
+}
+
+fn stopped_kernel() -> Rejected {
+    handlers::unresolved_arrival("the actor kernel stopped before it received the request")
+}
+
+impl WireAsk {
+    pub(crate) fn new<T: 'static>(
+        send: impl FnOnce(&Pipeline, engine::wake::WakeReply<T>) -> Result<(), Stopped> + 'static,
+        answer: impl FnOnce(T) -> Result<Prepared<WireAsk>, Rejected> + 'static,
+    ) -> Self {
+        let (reply, answered) = tokio::sync::oneshot::channel();
+        Self {
+            send: Box::new(move |pipeline, wake| {
+                send(pipeline, engine::wake::WakeReply::new(reply, wake))
+            }),
+            answer: Box::pin(async move {
+                let value = answered.await.map_err(|_| {
+                    handlers::unresolved_arrival("the actor ended before it answered")
+                })?;
+                answer(value)
+            }),
+        }
+    }
+}
+
+pub(crate) enum Prepared<Ask> {
+    Page(QueryPage),
+    Check(LoginCheck),
+    Ask(Ask),
+}
+
 impl OpenQueries {
     pub(crate) fn contains(&self, correlation: u32) -> bool {
         self.authoring.iter().any(|q| q.correlation == correlation)
@@ -22,11 +90,150 @@ impl OpenQueries {
                 .projections
                 .iter()
                 .any(|q| q.correlation == correlation)
+            || self
+                .waiting
+                .iter()
+                .any(|q| q.header.correlation() == correlation)
     }
 
     pub(crate) fn finish(&mut self, correlation: u32) {
         self.authoring.retain(|q| q.correlation != correlation);
         self.projections.retain(|q| q.correlation != correlation);
+        self.waiting
+            .retain(|q| q.header.correlation() != correlation);
+    }
+
+    pub(crate) fn apply_prepared(
+        &mut self,
+        header: EnvelopeHeader,
+        prepared: Result<Prepared<WireAsk>, Rejected>,
+        system: Option<&crate::daemon::root_execution::Execution>,
+        wake: &std::sync::Arc<engine::wake::Wake>,
+    ) -> Option<QueryResult> {
+        match prepared {
+            Ok(Prepared::Page(page)) => Some(QueryResult::Page(page)),
+            Ok(Prepared::Check(check)) => self.wait(header, check, wake),
+            Ok(Prepared::Ask(ask)) => match system {
+                Some(system) => self.ask(header, ask, system, wake),
+                None => Some(query_rejection(
+                    RejectionReason::TargetMismatch,
+                    "an inlet wire requires a pipeline session",
+                )),
+            },
+            Err(reason) => Some(QueryResult::Rejected(reason)),
+        }
+    }
+
+    pub(crate) fn wait(
+        &mut self,
+        header: EnvelopeHeader,
+        check: LoginCheck,
+        wake: &std::sync::Arc<engine::wake::Wake>,
+    ) -> Option<QueryResult> {
+        let (reply, answer) = tokio::sync::oneshot::channel();
+        let reply = engine::wake::WakeReply::new(reply, wake.clone());
+        let cancellation = engine::harness_login::LoginCancellation::default();
+        let worker = cancellation.clone();
+        let spawned = std::thread::Builder::new()
+            .name("login-check".to_owned())
+            .spawn(move || {
+                let measured =
+                    engine::harness_login::measure(&check.targets, check.deadline, &worker);
+                reply.answer((check.answer)(&measured));
+            });
+        match spawned {
+            Ok(_) => {
+                self.waiting.push(WaitingQuery {
+                    header,
+                    waiting: Waiting::Login {
+                        answer,
+                        cancellation: LoginCheckCancel(cancellation),
+                    },
+                });
+                None
+            }
+            Err(_) => Some(query_rejection(
+                RejectionReason::QueryUnanswered,
+                "the sign-in check could not start",
+            )),
+        }
+    }
+
+    pub(crate) fn ask(
+        &mut self,
+        header: EnvelopeHeader,
+        ask: WireAsk,
+        system: &crate::daemon::root_execution::Execution,
+        wake: &std::sync::Arc<engine::wake::Wake>,
+    ) -> Option<QueryResult> {
+        let WireAsk { send, answer } = ask;
+        match system
+            .standing()
+            .map(|owner| send(&owner.pipeline, wake.clone()))
+        {
+            Some(Ok(())) => {
+                self.waiting.push(WaitingQuery {
+                    header,
+                    waiting: Waiting::Wire(answer),
+                });
+                None
+            }
+            _ => Some(QueryResult::Rejected(stopped_kernel())),
+        }
+    }
+
+    pub(crate) fn answered(
+        &mut self,
+    ) -> Vec<(EnvelopeHeader, Result<Prepared<WireAsk>, Rejected>)> {
+        use tokio::sync::oneshot::error::TryRecvError;
+        let mut answered = Vec::new();
+        for WaitingQuery { header, waiting } in std::mem::take(&mut self.waiting) {
+            let waiting = match waiting {
+                Waiting::Login {
+                    mut answer,
+                    cancellation,
+                } => match answer.try_recv() {
+                    Ok(result) => {
+                        answered.push((
+                            header,
+                            match result {
+                                QueryResult::Page(page) => Ok(Prepared::Page(page)),
+                                QueryResult::Rejected(reason) => Err(reason),
+                            },
+                        ));
+                        continue;
+                    }
+                    Err(TryRecvError::Closed) => {
+                        answered.push((
+                            header,
+                            Err(rejection(
+                                RejectionReason::QueryUnanswered,
+                                "the sign-in check ended without an answer",
+                            )),
+                        ));
+                        continue;
+                    }
+                    Err(TryRecvError::Empty) => Waiting::Login {
+                        answer,
+                        cancellation,
+                    },
+                },
+                Waiting::Wire(mut answer) => {
+                    match answer
+                        .as_mut()
+                        .poll(&mut std::task::Context::from_waker(std::task::Waker::noop()))
+                    {
+                        std::task::Poll::Ready(result) => {
+                            answered.push((header, result));
+                            continue;
+                        }
+                        std::task::Poll::Pending => Waiting::Wire(answer),
+                    }
+                }
+            };
+            self.waiting.push(WaitingQuery { header, waiting });
+        }
+        answered
     }
 
     pub(crate) fn close(&mut self, correlation: u32) -> QueryResult {
@@ -35,7 +242,8 @@ impl OpenQueries {
             .iter()
             .position(|q| q.correlation == correlation)
         {
-            authoring_snapshot_anchor(&self.authoring.remove(index).snapshot)
+            let open = self.authoring.remove(index);
+            authoring_snapshot_anchor(&open.snapshot, open.project)
         } else if let Some(index) = self
             .projections
             .iter()
@@ -45,7 +253,7 @@ impl OpenQueries {
         } else {
             return query_rejection(
                 RejectionReason::Unresolved,
-                "this correlation names no open page sequence",
+                "there is no open page sequence for this correlation",
             );
         };
         match anchor {
@@ -67,19 +275,14 @@ impl OpenQueries {
 use crate::daemon::{actor_access, actor_catalog, approval, ledger};
 use circular_core::{Boundary, Ceilings, Value};
 use circular_protocol::approval_payload::ApprovalProducerAvailability;
-use circular_protocol::authoring_snapshot::{
-    current_revision_value, environment_value, scope_identity_value,
-};
+use circular_protocol::authoring_snapshot::current_revision_value;
 #[cfg(test)]
 use circular_protocol::declaration_payload::decode_query;
-use circular_protocol::declaration_payload::{
-    QueryPage, QueryResult, Rejected, Terminal, decode_scope_identity,
-};
+use circular_protocol::declaration_payload::{QueryPage, QueryResult, Rejected, Terminal};
 use circular_protocol::{
     Cursor as FsmCursor, EnvelopeHeader, PageEnd as FsmPageEnd, PageStep as FsmPageStep,
     QueryCursorFsm,
 };
-use circular_transport::{OwnerLocalChannelId, write_envelope};
 use engine::authoring_assembly::ledger as authoring;
 use engine::execution_profile::ProductExecutionProfile;
 
@@ -105,47 +308,39 @@ pub(crate) fn runtime_cut(
     Ok(circular_runtime::LogCut::new(components))
 }
 
-pub(crate) fn record_sources(
-    sources: crate::daemon::subscription::records::Sources,
-    server: Option<&ledger::ServerRead>,
-    lens: Option<&ReplayLens>,
-    upto: Option<&circular_protocol::replay_payload::LogCut>,
-) -> Result<crate::daemon::subscription::records::Sources, String> {
-    if let Some(upto) = upto {
-        return sources.with_upto(server, &runtime_cut(upto)?);
-    }
-    match lens {
-        None => Ok(sources),
-        Some(lens) => {
-            let standing = server
-                .filter(|standing| standing.stream().get() == lens.stream())
-                .ok_or("the stream this replay reads is no longer held")?;
-            sources.within_lens(standing, lens)
-        }
-    }
-}
-
 pub(crate) struct QueryRequestContext<'a> {
-    pub(crate) server: Option<&'a ledger::ServerRead>,
+    pub(crate) settings: &'a crate::daemon::harness_settings::RootSettings,
+    pub(crate) run: crate::daemon::read_world::RunRead<'a>,
     pub(crate) replay_lens: Option<&'a ReplayLens>,
     pub(crate) authoring: &'a authoring::AuthoringState,
-    pub(crate) system: Option<&'a ledger::SystemRuntime>,
-    pub(crate) authoring_store: &'a crate::daemon::authoring_store::AuthoringStore,
+    pub(crate) system: &'a crate::daemon::root_execution::Execution,
     pub(crate) execution: &'a ProductExecutionProfile,
     pub(crate) state_directory: &'a std::path::Path,
     pub(crate) authoring_queries: &'a mut OpenQueries,
+    pub(crate) wake: &'a std::sync::Arc<engine::wake::Wake>,
 }
 
 /// The immutable sources already held by this request. A handler cannot mutate
 /// the session's other queries; retained cursors are owned separately below.
 pub(crate) struct QuerySources<'a> {
-    server: Option<&'a ledger::ServerRead>,
+    settings: &'a crate::daemon::harness_settings::RootSettings,
+    run: crate::daemon::read_world::RunRead<'a>,
     bound: Option<ledger::ReadBound>,
     authoring: &'a authoring::AuthoringState,
-    system: Option<&'a ledger::SystemRuntime>,
-    authoring_store: &'a crate::daemon::authoring_store::AuthoringStore,
+    system: &'a crate::daemon::root_execution::Execution,
     execution: &'a ProductExecutionProfile,
     state_directory: &'a std::path::Path,
+}
+
+impl QuerySources<'_> {
+    fn published(&self) -> Result<&crate::kernel::system::SystemPublication, Rejected> {
+        match &self.run {
+            crate::daemon::read_world::RunRead::Run { publication, .. } => Ok(publication),
+            crate::daemon::read_world::RunRead::NoRun { .. } => {
+                Err(no_standing_pipeline_rejection())
+            }
+        }
+    }
 }
 
 type ProjectionHandler = fn(
@@ -160,11 +355,18 @@ pub(crate) struct RecordQueryHandler {
         &circular_protocol::declaration_payload::Query,
         &std::path::Path,
         &mut dyn FnMut() -> crate::daemon::subscription::records::Sources,
-    ) -> Result<ledger::projection::ProjectionSnapshot, String>,
+    ) -> Result<ledger::projection::ProjectionSnapshot, Rejected>,
 }
 
 #[derive(Clone, Copy)]
 pub(crate) enum QueryHandler {
+    Daemon(
+        fn(
+            circular_protocol::declaration_payload::Query,
+            &crate::daemon::session::DaemonHands,
+        ) -> Result<QueryPage, Rejected>,
+    ),
+    Catalog,
     Immediate(
         fn(
             circular_protocol::declaration_payload::Query,
@@ -179,11 +381,24 @@ pub(crate) enum QueryHandler {
             &mut Vec<OpenAuthoringQuery>,
         ) -> QueryResult,
     ),
+    DaemonCheck(
+        fn(
+            circular_protocol::declaration_payload::Query,
+            &crate::daemon::session::DaemonHands,
+        ) -> Result<Prepared<WireAsk>, Rejected>,
+    ),
+    ImmediateCheck(
+        fn(
+            circular_protocol::declaration_payload::Query,
+            &QuerySources<'_>,
+        ) -> Result<Prepared<WireAsk>, Rejected>,
+    ),
     Projection(ProjectionHandler),
     Records(RecordQueryHandler),
 }
 
 impl QueryHandler {
+    #[cfg(test)]
     pub(crate) fn record_reader(self) -> Option<RecordQueryHandler> {
         match self {
             Self::Records(reader) => Some(reader),
@@ -201,7 +416,8 @@ pub(crate) fn prepare_query(
     context: QueryRequestContext<'_>,
 ) -> QueryResult {
     match decode_query(payload, Ceilings::for_boundary(Boundary::Wire)) {
-        Ok(query) => prepare_decoded_query(header, query, context),
+        Ok(query) => prepare_decoded_query(header, query, context)
+            .expect("these tests read queries that answer at once"),
         Err(rejection) => query_rejection(RejectionReason::Malformed, &format!("{rejection:?}")),
     }
 }
@@ -211,43 +427,52 @@ fn prepare_decoded_query(
     header: EnvelopeHeader,
     query: circular_protocol::declaration_payload::Query,
     context: QueryRequestContext<'_>,
-) -> QueryResult {
+) -> Option<QueryResult> {
     let registration = crate::daemon::query_catalog::registration(&query.name);
     prepare_registered_query(header, query, registration, context)
 }
 
 pub(crate) fn prepare_registered_query(
     header: EnvelopeHeader,
-    query: circular_protocol::declaration_payload::Query,
+    mut query: circular_protocol::declaration_payload::Query,
     registration: Option<crate::daemon::query_catalog::QueryRegistration>,
     context: QueryRequestContext<'_>,
-) -> QueryResult {
+) -> Option<QueryResult> {
     let QueryRequestContext {
-        server,
+        settings,
+        mut run,
         replay_lens,
         authoring,
         system,
-        authoring_store,
         execution,
         state_directory,
         authoring_queries,
+        wake,
     } = context;
+    if matches!(&run, crate::daemon::read_world::RunRead::Run { publication, .. }
+        if publication.applied == crate::kernel::system::Applied::At(circular_core::RevisionEpochId::EMPTY))
+    {
+        run = crate::daemon::read_world::RunRead::NoRun {
+            publication: run.publication().cloned(),
+        };
+    }
     let mut sources = QuerySources {
-        server,
+        settings,
+        run,
         bound: None,
         authoring,
         system,
-        authoring_store,
         execution,
         state_directory,
     };
+    let server = sources.run.read();
     if query.since.is_some()
         && !registration.is_some_and(|registration| registration.accepts_since())
     {
-        return query_rejection(
+        return Some(query_rejection(
             RejectionReason::Malformed,
             "this query does not accept since",
-        );
+        ));
     }
     let bounded = registration.is_some_and(|registration| {
         matches!(
@@ -255,7 +480,8 @@ pub(crate) fn prepare_registered_query(
             QueryId::Rollup
                 | QueryId::ArrivalScan
                 | QueryId::ActorEvents
-                | QueryId::DaemonHealth
+                | QueryId::ActorLatestEmissions
+                | QueryId::PipelineHealth
                 | QueryId::DeadLetters
                 | QueryId::Transitions
                 | QueryId::Records
@@ -264,40 +490,59 @@ pub(crate) fn prepare_registered_query(
     let accepts_upto = bounded
         || registration.is_some_and(|registration| registration.id() == QueryId::AuthoringSnapshot);
     if query.upto.is_some() && !accepts_upto {
-        return query_rejection(
+        return Some(query_rejection(
             RejectionReason::Malformed,
             "this query does not accept upto",
-        );
+        ));
+    }
+    let historical = if registration.is_some_and(|r| {
+        matches!(
+            r.id(),
+            QueryId::AuthoringSnapshot | QueryId::AuthoringActorPorts
+        )
+    }) {
+        match handlers::authoring_at(&mut query, &sources) {
+            Ok(state) => state,
+            Err(reason) => return Some(QueryResult::Rejected(reason)),
+        }
+    } else {
+        None
+    };
+    if let Some(state) = &historical {
+        sources.authoring = state;
     }
     if query.lens.is_some() && !bounded {
-        return query_rejection(
+        return Some(query_rejection(
             RejectionReason::Malformed,
             "this query does not accept a lens",
-        );
+        ));
     }
-    sources.bound = match (query.upto.as_ref(), replay_lens) {
-        (Some(upto), _) => {
+    let read_bound = match (query.upto.as_ref(), replay_lens) {
+        (Some(upto), _) if bounded => {
             let Some(standing) = server else {
-                return QueryResult::Rejected(no_standing_pipeline_rejection());
+                return Some(QueryResult::Rejected(no_standing_pipeline_rejection()));
             };
             match read_bound_of(standing, upto) {
-                Ok(bound) => Some(bound),
-                Err(reason) => return query_rejection(RejectionReason::Unresolved, &reason),
+                Ok(bound) => Some((standing, bound)),
+                Err(reason) => {
+                    return Some(query_rejection(RejectionReason::Unresolved, &reason));
+                }
             }
         }
         (None, Some(lens)) if bounded => match server {
             Some(standing) if standing.stream().get() == lens.stream() => {
-                Some(lens.position().clone())
+                Some((standing, lens.position().clone()))
             }
             _ => {
-                return query_rejection(
+                return Some(query_rejection(
                     RejectionReason::Unresolved,
-                    "the stream this replay reads is no longer held",
-                );
+                    "the stream used by this replay is no longer available",
+                ));
             }
         },
         _ => None,
     };
+    sources.bound = read_bound.as_ref().map(|(_, bound)| bound.clone());
     let is_projection =
         registration.is_some_and(|registration| registration.uses_immutable_pager());
     if (is_projection
@@ -311,20 +556,35 @@ pub(crate) fn prepare_registered_query(
                 .iter()
                 .any(|entry| entry.correlation == header.correlation()))
     {
-        return query_rejection(
+        return Some(query_rejection(
             RejectionReason::Malformed,
             "query registration differs from the retained cursor",
-        );
+        ));
     }
     let Some(registration) = registration else {
-        return query_rejection(
+        return Some(query_rejection(
             RejectionReason::Unresolved,
             &format!("no query named {:?} is registered", query.name),
-        );
+        ));
     };
-    match registration.handler() {
+    Some(match registration.handler() {
+        QueryHandler::Catalog => {
+            handlers::catalog(query, &sources).map_or_else(QueryResult::Rejected, QueryResult::Page)
+        }
+        QueryHandler::Daemon(_) | QueryHandler::DaemonCheck(_) => query_rejection(
+            RejectionReason::TargetMismatch,
+            "query requires a daemon session",
+        ),
         QueryHandler::Immediate(prepare) => {
             prepare(query, &sources).map_or_else(QueryResult::Rejected, QueryResult::Page)
+        }
+        QueryHandler::ImmediateCheck(prepare) => {
+            return authoring_queries.apply_prepared(
+                header,
+                prepare(query, &sources),
+                Some(system),
+                wake,
+            );
         }
         QueryHandler::Retained(prepare) => prepare(
             header.correlation(),
@@ -341,18 +601,19 @@ pub(crate) fn prepare_registered_query(
             )
         }
         QueryHandler::Records(reader) => {
-            let records = match record_sources(
-                crate::daemon::subscription::records::Sources::from_parts(
-                    server,
-                    system,
-                    authoring_store,
-                ),
+            let live = crate::daemon::subscription::records::Sources::from_parts(
                 server,
-                replay_lens,
-                query.upto.as_ref(),
-            ) {
+                Some(system),
+                authoring.creation(),
+            );
+            let records = match &read_bound {
+                None => Ok(live),
+                Some((standing, bound)) if query.upto.is_some() => live.with_upto(standing, bound),
+                Some((standing, bound)) => live.within(standing, bound),
+            };
+            let records = match records {
                 Ok(records) => records,
-                Err(reason) => return query_rejection(RejectionReason::Unresolved, &reason),
+                Err(reason) => return Some(query_rejection(RejectionReason::Unresolved, &reason)),
             };
             prepare_registered_record_query(
                 header.correlation(),
@@ -363,10 +624,9 @@ pub(crate) fn prepare_registered_query(
                 || records.clone(),
             )
         }
-    }
+    })
 }
 
-/// Read-only record query entry: no world, actor driver, lifecycle projection or writer.
 #[cfg(test)]
 pub(crate) fn prepare_record_query(
     correlation: u32,
@@ -397,19 +657,8 @@ pub(crate) fn prepare_registered_record_query(
     if let Err(rejection) = (reader.admit)(query) {
         return QueryResult::Rejected(rejection);
     }
-    if open
-        .authoring
-        .iter()
-        .any(|entry| entry.correlation == correlation)
-    {
-        return query_rejection(
-            RejectionReason::Malformed,
-            "query registration differs from the retained cursor",
-        );
-    }
     projection_page(correlation, query, &mut open.projections, || {
         (reader.capture)(query, directory, &mut sources)
-            .map_err(|message| rejection(RejectionReason::Unresolved, &message))
     })
 }
 
@@ -418,17 +667,11 @@ fn no_standing_pipeline_rejection() -> Rejected {
     rejection(reason, reason.message())
 }
 
-fn query_result_encoding_failed() -> QueryResult {
-    let reason = RejectionReason::QueryResultEncodingFailed;
-    query_rejection(reason, reason.message())
-}
-
-fn query_result_encoding_failed_with_reason(error: &impl std::fmt::Debug) -> QueryResult {
-    let mut result = query_result_encoding_failed();
-    if let QueryResult::Rejected(rejection) = &mut result {
-        rejection.hint = Some(format!("{error:?}").chars().take(512).collect());
-    }
-    result
+fn query_result_encoding_failed_with_reason(error: &circular_core::CodecError) -> QueryResult {
+    QueryResult::Rejected(crate::daemon::session::encoding_rejection(
+        Partition::Query,
+        error,
+    ))
 }
 
 /// Encode and write an owned query result after releasing World.
@@ -436,34 +679,28 @@ pub(crate) fn answer_query(
     stream: &mut impl circular_transport::LocalByteStream<Error = std::io::Error>,
     header: EnvelopeHeader,
     result: QueryResult,
-) {
-    let body = match result.encode(Ceilings::for_boundary(Boundary::Wire)) {
-        Ok(body) => body,
-        Err(error) => {
-            eprintln!("circular-daemon: could not build a query result: {error:?}");
-            query_result_encoding_failed_with_reason(&error)
-                .encode(Ceilings::for_boundary(Boundary::Wire))
-                .expect("the fixed query encoding rejection fits the wire ceilings")
-        }
-    };
-    if let Err(error) = write_envelope(
+) -> Result<(), circular_transport::SessionIoError> {
+    crate::daemon::session::answer_encoded(
         stream,
-        OwnerLocalChannelId::new(1),
-        header.protocol_version(),
+        header,
         QUERY_RESULT,
-        header.correlation(),
-        &body,
-    ) {
-        eprintln!("circular-daemon: could not answer the query: {error}");
-    }
+        result.encode(Ceilings::for_boundary(Boundary::Wire)),
+    )
 }
 
-fn agent_harnesses_page(
+pub(crate) fn agent_harnesses_page(
+    registry: &engine::harness_adapter::HarnessRegistry,
+    harness_path: Option<&str>,
+    state_directory: &std::path::Path,
     standing: &[(
         circular_runtime::AgentHarnessName,
         circular_runtime::NormalizedPath,
+        std::collections::BTreeMap<String, String>,
+        Option<circular_protocol::agent_harness_payload::HarnessPool>,
     )],
     saved: &[crate::daemon::environment::AgentHarnessBinding],
+    applications: std::collections::BTreeMap<String, Value>,
+    mut logins: impl FnMut(bool, usize) -> Vec<circular_protocol::agent_harness_payload::HarnessLogin>,
 ) -> QueryPage {
     use circular_protocol::agent_harness_payload::{AgentHarnessRow, agent_harness_row_value};
     fn row<'a>(
@@ -472,18 +709,52 @@ fn agent_harnesses_page(
     ) -> &'a mut AgentHarnessRow {
         rows.entry(name.to_owned())
             .or_insert_with(|| AgentHarnessRow {
+                application: Value::Null,
                 name: name.to_owned(),
                 program: None,
                 saved: None,
+                settings: Default::default(),
+                saved_settings: Default::default(),
+                pool: None,
+                saved_pool: None,
+                login: None,
+                saved_login: None,
+                version: None,
             })
     }
     let text = |path: &std::path::Path| path.to_string_lossy().into_owned();
+    let home = super::environment::binding_home().ok();
+    let version = |name: &str, program: &std::path::Path| {
+        registry
+            .get(name)
+            .and_then(|declaration| match home.as_deref() {
+                Some(home) => {
+                    declaration.probe_version(program, harness_path, state_directory, home)
+                }
+                None => declaration.version().map(|v| v.unknown()),
+            })
+    };
     let mut rows = std::collections::BTreeMap::new();
-    for (name, program) in standing {
-        row(&mut rows, name.as_str()).program = Some(text(program.as_path()));
+    for (index, (name, program, settings, pool)) in standing.iter().enumerate() {
+        let entry = row(&mut rows, name.as_str());
+        entry.pool = pool.clone();
+        entry.settings = settings.clone();
+        entry.program = Some(text(program.as_path()));
+        entry.login = Some(logins(false, index));
+        entry.version = version(name.as_str(), program.as_path());
     }
-    for binding in saved {
-        row(&mut rows, binding.name()).saved = Some(text(binding.program()));
+    for (index, binding) in saved.iter().enumerate() {
+        let entry = row(&mut rows, binding.name());
+        entry.saved_pool = binding.pool.clone();
+        entry.saved_settings = binding.authored_settings().clone();
+        entry.saved = Some(text(binding.program()));
+        entry.saved_login = Some(logins(true, index));
+        if entry.version.is_none() {
+            entry.version = version(binding.name(), binding.program());
+        }
+    }
+    for (name, application) in applications {
+        row(&mut rows, &name).application = application;
     }
     let items = rows
         .values()
@@ -500,24 +771,44 @@ fn agent_harnesses_page(
 }
 
 fn agent_harness_candidates_page(
-    detected: Vec<(
-        &'static str,
-        Option<crate::daemon::environment::AgentHarnessBinding>,
-    )>,
+    detected: Vec<crate::daemon::environment::DetectedHarness>,
+    mut logins: impl FnMut(usize) -> Vec<circular_protocol::agent_harness_payload::HarnessLogin>,
 ) -> Result<QueryPage, String> {
     let items = detected
-        .iter()
-        .map(|(name, found)| {
-            Value::object([
-                ("name", Value::String((*name).to_owned())),
+        .into_iter()
+        .enumerate()
+        .map(|(index, candidate)| {
+            let mut entries = vec![
+                ("name", Value::string(candidate.declaration.name())),
+                (
+                    "transports",
+                    Value::array(
+                        candidate
+                            .declaration
+                            .transports()
+                            .map(|transport| Value::string(transport.as_str())),
+                    ),
+                ),
+                (
+                    "config_keys",
+                    Value::array(candidate.declaration.config_keys().map(Value::string)),
+                ),
+                ("settings", candidate.settings),
                 (
                     "found",
-                    found.as_ref().map_or(Value::Null, |binding| {
-                        Value::String(binding.program().to_string_lossy().into_owned())
+                    candidate.program.as_ref().map_or(Value::Null, |program| {
+                        Value::String(program.to_string_lossy().into_owned())
                     }),
                 ),
-            ])
-            .map_err(|error| format!("agent harness candidate: {error:?}"))
+                (
+                    "login",
+                    circular_protocol::agent_harness_payload::harness_logins_value(&logins(index)),
+                ),
+            ];
+            if let Some(version) = candidate.version {
+                entries.push(("version", version.value()));
+            }
+            Value::object(entries).map_err(|error| format!("agent harness candidate: {error:?}"))
         })
         .collect::<Result<Vec<_>, _>>()?;
     Ok(QueryPage {
@@ -534,6 +825,7 @@ fn agent_harness_candidates_page(
 pub(crate) struct OpenAuthoringQuery {
     correlation: u32,
     snapshot: authoring::AuthoringSnapshot,
+    project: [u8; 32],
     cursor: QueryCursorFsm<
         &'static str,
         Option<Vec<u8>>,
@@ -544,6 +836,7 @@ pub(crate) struct OpenAuthoringQuery {
 
 pub(crate) fn authoring_snapshot_page(
     correlation: u32,
+    project: [u8; 32],
     query: circular_protocol::declaration_payload::Query,
     capture: impl FnOnce(
         Vec<circular_protocol::declaration_payload::ScopeSegment>,
@@ -566,7 +859,7 @@ pub(crate) fn authoring_snapshot_page(
                 Err(_) => {
                     return QueryResult::Rejected(RejectionReason::Malformed.reject(
                         Partition::Query,
-                        "authoring-snapshot page limit exceeds this process".to_owned(),
+                        "authoring-snapshot page limit is too large for this process".to_owned(),
                     ));
                 }
             };
@@ -577,7 +870,7 @@ pub(crate) fn authoring_snapshot_page(
                     Err(_) => {
                         return QueryResult::Rejected(RejectionReason::Malformed.reject(
                             Partition::Query,
-                            "authoring-snapshot cursor exceeds this process".to_owned(),
+                            "authoring-snapshot cursor is too large for this process".to_owned(),
                         ));
                     }
                 },
@@ -595,7 +888,8 @@ pub(crate) fn authoring_snapshot_page(
     let existing = open
         .iter()
         .position(|entry| entry.correlation == correlation);
-    let (snapshot, offset, is_new, mut cursor, request) = match (existing, supplied_cursor) {
+    let (snapshot, project, offset, is_new, mut cursor, request) = match (existing, supplied_cursor)
+    {
         (None, None) => match capture(scope.clone()) {
             Ok(snapshot) => {
                 let cursor = QueryCursorFsm::new(
@@ -603,7 +897,14 @@ pub(crate) fn authoring_snapshot_page(
                     snapshot.authoring_revision.clone(),
                     scope.clone(),
                 );
-                (snapshot, 0, true, cursor, FsmPageStep::First { limit })
+                (
+                    snapshot,
+                    project,
+                    0,
+                    true,
+                    cursor,
+                    FsmPageStep::First { limit },
+                )
             }
             Err(rejection) => {
                 return QueryResult::Rejected(
@@ -615,6 +916,7 @@ pub(crate) fn authoring_snapshot_page(
             let entry = &open[index];
             (
                 entry.snapshot.clone(),
+                entry.project,
                 offset,
                 false,
                 entry.cursor.clone(),
@@ -645,10 +947,43 @@ pub(crate) fn authoring_snapshot_page(
     if offset > snapshot.items.len() {
         return QueryResult::Rejected(RejectionReason::Malformed.reject(
             Partition::Query,
-            "authoring-snapshot cursor is past the retained item list".to_owned(),
+            "authoring-snapshot cursor is past the end of the retained item list".to_owned(),
         ));
     }
-    let end = offset.saturating_add(limit).min(snapshot.items.len());
+    let maximum = offset.saturating_add(limit).min(snapshot.items.len());
+    let anchor = match authoring_snapshot_anchor(&snapshot, project) {
+        Ok(anchor) => anchor,
+        Err(message) => {
+            return QueryResult::Rejected(
+                RejectionReason::Malformed.reject(Partition::Query, message),
+            );
+        }
+    };
+    let result = pages::fit_page(
+        snapshot.items[offset..maximum].iter().cloned().map(Ok),
+        |items| {
+            let end = offset + items.len();
+            QueryPage {
+                cut: None,
+                folded_from: None,
+                reached: None,
+                anchor: anchor.clone(),
+                items: items.to_vec(),
+                terminal: if end < snapshot.items.len() {
+                    Terminal::More(Value::Int(i64::try_from(end).unwrap_or(i64::MAX)))
+                } else {
+                    Terminal::Complete
+                },
+            }
+        },
+    );
+    let QueryResult::Page(page) = &result else {
+        if let Some(index) = existing {
+            open.remove(index);
+        }
+        return result;
+    };
+    let end = offset + page.items.len();
     let more = end < snapshot.items.len();
     let page_end: FsmPageEnd<FsmCursor<Option<Vec<u8>>, Vec<_>, usize>, ()> = if more {
         FsmPageEnd::More {
@@ -668,6 +1003,7 @@ pub(crate) fn authoring_snapshot_page(
             open.push(OpenAuthoringQuery {
                 correlation,
                 snapshot: snapshot.clone(),
+                project,
                 cursor,
             });
         } else if let Some(index) = existing {
@@ -677,90 +1013,8 @@ pub(crate) fn authoring_snapshot_page(
         open.remove(index);
     }
 
-    let anchor = match authoring_snapshot_anchor(&snapshot) {
-        Ok(anchor) => anchor,
-        Err(message) => {
-            return QueryResult::Rejected(
-                RejectionReason::Malformed.reject(Partition::Query, message),
-            );
-        }
-    };
-    QueryResult::Page(QueryPage {
-        cut: None,
-        folded_from: None,
-        reached: None,
-        anchor,
-        items: snapshot.items[offset..end].to_vec(),
-        terminal: if more {
-            Terminal::More(Value::Int(i64::try_from(end).unwrap_or(i64::MAX)))
-        } else {
-            Terminal::Complete
-        },
-    })
+    result
 }
 
-fn authoring_snapshot_scope(
-    value: Value,
-) -> Result<Vec<circular_protocol::declaration_payload::ScopeSegment>, String> {
-    let Value::Object(object) = value else {
-        return Err("authoring-snapshot args must be an object containing scope".to_owned());
-    };
-    let mut fields = object.into_map();
-    let scope = fields
-        .remove("scope")
-        .ok_or_else(|| "authoring-snapshot args.scope is required".to_owned())?;
-    if let Some((unexpected, _)) = fields.into_iter().next() {
-        return Err(format!(
-            "authoring-snapshot args carries an unknown field {unexpected:?}"
-        ));
-    }
-    decode_scope_identity(scope).map_err(|error| format!("invalid snapshot scope: {error}"))
-}
+use crate::authoring_read::{authoring_snapshot_anchor, authoring_snapshot_scope};
 
-fn authoring_snapshot_anchor(snapshot: &authoring::AuthoringSnapshot) -> Result<Value, String> {
-    let cursor = i64::try_from(snapshot.cursor)
-        .map_err(|_| "authoring snapshot cursor exceeds the Int carrier".to_owned())?;
-    Value::object([
-        (
-            "authoring_revision",
-            current_revision_value(snapshot.authoring_revision.as_deref()),
-        ),
-        ("cursor", Value::Int(cursor)),
-        ("environment", environment_value(&snapshot.environment)?),
-        ("scope", scope_identity_value(&snapshot.scope)),
-        (
-            "topology_revision",
-            current_revision_value(snapshot.topology_revision.as_deref()),
-        ),
-    ])
-    .map_err(|error| format!("authoring snapshot anchor: {error:?}"))
-}
- #[cfg(test)]
-mod tests {
-    use std::num::NonZeroU64;
-
-    use super::{agent_harnesses_page, authoring_snapshot_page};
-    use circular_core::Value;
-    use circular_protocol::declaration_payload::{
-        ActorDeclaration, ActorFlags, AddressRef, AuthoredLocal, AuthoringEnvironment, BeginEpoch,
-        ExpectedRevision, PageRequest, PlanActorKey, Query, QueryResult, Terminal,
-    };
-    use engine::authoring_assembly::ledger as authoring;
-
-    fn actor(local: &str) -> PlanActorKey {
-        PlanActorKey {
-            scope: Vec::new(),
-            local: AuthoredLocal::try_new(local)
-                .expect("test actor local is authored")
-                .into(),
-        }
-    }
-
-    #[test]
-    fn no_configured_agent_harnesses_is_a_successful_empty_page() {
-        let page = agent_harnesses_page(&[], &[]);
-        assert_eq!(page.anchor, Value::Array(Vec::new()));
-        assert!(page.items.is_empty());
-        assert!(matches!(page.terminal, Terminal::Complete));
-    }
-}

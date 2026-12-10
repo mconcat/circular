@@ -91,12 +91,9 @@ impl circular_core::ProducerLocalOperation<ActorId> for OperationId {
     }
 }
 
-pub type ProductAuthoringCut = crate::manifest::AuthoringCut<
+pub type ProductCreation = crate::manifest::Creation<
     [u8; circular_protocol::SESSION_TOKEN_BYTES],
-    u64,
     circular_protocol::declaration_payload::AuthoringEnvironment,
-    circular_protocol::RevisionDigest<circular_protocol::AuthoringRevision>,
-    circular_protocol::RevisionDigest<circular_protocol::TopologyRevision>,
 >;
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
@@ -109,7 +106,7 @@ impl ManifestSchema for ProductStore {
     type Failure = EncodedPayload;
     type Versions = EncodedPayload;
     type RevisionId = OpaqueId;
-    type AuthoringCut = ProductAuthoringCut;
+    type Creation = ProductCreation;
     type ScopeId = ScopeId;
     type GrantSet = EncodedPayload;
     type InputValue = EncodedPayload;
@@ -168,9 +165,15 @@ impl StoreSchema for ProductStore {
     type ObservationKindKey = BuiltinObservationName;
     type ObservationIdentityKey = OpaqueId;
     type ExternalOrigin = EncodedPayload;
+    type CapabilitySender = circular_runtime::CapabilitySender;
+    type CapabilityQuestion = circular_runtime::CapabilityQuestion;
+    type CapabilityRight = circular_runtime::CapabilityRight;
+    fn capability_is_answer(right: &Self::CapabilityRight) -> bool {
+        right.is_answer()
+    }
     type EffectTerm = EncodedPayload;
     type EffectOutcome = EncodedPayload;
-    type GraphRevision = EncodedPayload;
+
     type DisplayPayload = EncodedPayload;
     type ObservationPayload = EncodedPayload;
 }
@@ -188,6 +191,30 @@ impl TransactionSchema for ProductTransaction {
         crate::transaction::RecordDigest::of_bytes(observation.as_bytes())
     }
 
+    fn indexed_record_key(key: &Self::RecordKey) -> Option<[u8; 8]> {
+        Some(key.get().to_be_bytes())
+    }
+
+    fn indexed_observation_key(key: &Self::ObservationKey) -> Option<[u8; 8]> {
+        Some(key.get().to_be_bytes())
+    }
+
+    fn encode_effect_id(id: &Self::EffectId) -> Option<Vec<u8>> {
+        id.encode().ok()
+    }
+
+    fn decode_effect_id(bytes: &[u8]) -> Option<Self::EffectId> {
+        circular_runtime::EffectId::decode(bytes).ok()
+    }
+
+    fn encode_approval_key(key: &Self::ApprovalKey) -> Option<Vec<u8>> {
+        key.encode().ok()
+    }
+
+    fn decode_approval_key(bytes: &[u8]) -> Option<Self::ApprovalKey> {
+        circular_runtime::EffectId::decode(bytes).ok()
+    }
+
     type RecordKey = OpaqueId;
     type Record = EncodedPayload;
     type EffectId = circular_runtime::EffectId;
@@ -195,11 +222,6 @@ impl TransactionSchema for ProductTransaction {
     type ApprovalKey = circular_runtime::EffectId;
     type Approval = EncodedPayload;
     type ApprovalTicket = circular_runtime::EffectId;
-    type ActorId = ActorId;
-    type Incarnation = IncarnationId;
-    type CheckpointStamp = OpaqueId;
-    type CheckpointState = EncodedPayload;
-    type Outcome = EncodedPayload;
     type ObservationKey = OpaqueId;
     type Observation = EncodedPayload;
 }

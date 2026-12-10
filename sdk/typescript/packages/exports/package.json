@@ -1,6 +1,7 @@
 {
   "name": "@circular/exports",
   "version": "0.1.0",
+  "license": "MIT",
   "type": "module",
   "types": "./src/index.d.ts",
   "exports": {

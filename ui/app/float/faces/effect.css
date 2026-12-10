@@ -1,0 +1,96 @@
+.node .efx{padding:6px 10px;box-sizing:border-box;height:100%;overflow:hidden;font:400 var(--fs-read)/var(--lh-read) var(--sans);color:var(--ink2);position:relative;--vw:128px;--sqw:26px}
+.node .efx.one{--vw:92px}
+.node .efx .top,.node .efx .bot{flex:none;position:relative}
+.node .efx .top{overflow:hidden;background:var(--well);margin:0 -6px;padding:0 6px;border-radius:2px;box-shadow:inset 0 0 0 1px var(--well-rim),inset 0 1px 0 var(--well-hi)}
+.node .efx .g{display:grid;grid-template-columns:7px var(--sqw) minmax(0,1fr) var(--vw);column-gap:6px;align-items:center}
+/* A narrow window (the crop stage, one a hand made small): when the name column goes under 48px the index
+   column goes first. */
+.node .efx.nsq .g{grid-template-columns:7px 0 minmax(0,1fr) var(--vw)}
+.node .efx.nsq .sq{visibility:hidden}
+/* Lines are not squeezed (flex:none, fixed height). */
+.node .efx .rec{flex:none;height:20px;position:relative;cursor:default}
+.node .efx .bot .rec{border-bottom:1px solid color-mix(in srgb,var(--well-rim) 55%,transparent);box-sizing:border-box}
+.node .efx .bot .rec:last-child{border-bottom:none}
+.node .efx .bl,.node .efx .mo{flex:none;height:16px;position:relative}
+.node .efx .rec::before{content:"";position:absolute;inset:0 -10px;pointer-events:none}
+.node .efx .top .rec::before{inset:0 -6px}
+.node .efx .rec:hover::before{background:var(--rowh)}
+.node .efx .bot .rec.cur::before{background:color-mix(in srgb,var(--em-fill) 45%,transparent)}
+.node .efx .rec.fl::before{background:var(--em-fill)}
+/* The head line: machined bezel strip inside the top well */
+.node .efx .rec.hd{grid-template-columns:7px var(--sqw) minmax(0,1fr) minmax(var(--vw),max-content);background:var(--bezel);margin:0 -6px;padding:0 6px;border-bottom:1px solid var(--well-rim)}
+.node .efx.nsq .rec.hd{grid-template-columns:7px 0 minmax(0,1fr) minmax(var(--vw),max-content)}
+/* The mark, 7×7 machined status pip. */
+.node .efx .pip{width:7px;height:7px;border-radius:1.5px;box-sizing:border-box;display:block}
+.node .efx .pip.ok{background:var(--k-pass);box-shadow:0 0 5px color-mix(in srgb,var(--k-pass) 45%,transparent)}
+.node .efx .pip.failed{background:var(--k-block);box-shadow:0 0 5px color-mix(in srgb,var(--k-block) 45%,transparent)}
+.node .efx .pip.exit{box-shadow:inset 0 0 0 1.5px var(--k-block)}
+.node .efx .pip.int{background:linear-gradient(90deg,var(--ink2) 0 50%,transparent 50%);box-shadow:inset 0 0 0 1px var(--ink2)}
+.node .efx .pip.pend{border-radius:50%;background:var(--em-fill);box-shadow:inset 0 0 0 1.5px var(--em-core)}
+.node .efx .pip.none{box-shadow:inset 0 0 0 1px var(--pr2)}
+.node[data-plate="paused"] .efx :is(.pip.ok,.pip.failed),.node[data-plate="forced"] .efx :is(.pip.ok,.pip.failed),
+.node[data-standing="sunken"] .efx :is(.pip.ok,.pip.failed),.node[data-standing="outline"] .efx :is(.pip.ok,.pip.failed){box-shadow:none}
+/* A line that cannot say its state: no mark; the value column's words say it. */
+.node .efx .pip.unk{box-shadow:none;background:none}
+.node .efx .sq{font:400 10.5px/16px var(--mono);color:var(--ink2);font-variant-numeric:tabular-nums;white-space:nowrap;text-align:right;overflow:hidden}
+.node .efx .sq.no{color:var(--ink3);font:400 var(--fs-grain)/16px var(--mono)}
+.node .efx .nm{min-width:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;display:flex;align-items:baseline;gap:6px}
+.node .efx .nm b{font:500 var(--fs-read)/var(--lh-read) var(--mono);color:var(--ink);flex:none;max-width:100%;overflow:hidden;text-overflow:ellipsis}
+.node .efx .rec.hd .nm b,.node .efx .rec.cur .nm b{font-weight:600}
+.node .efx .nm .pr{flex:0 100 auto;min-width:0;overflow:hidden;text-overflow:ellipsis}
+.node .efx .nm.nto .to,.node .efx .nm.nto .pr{display:none}
+.node .efx .nm .to{flex:none;font:400 10.5px/16px var(--mono);color:var(--em-core);font-variant-numeric:tabular-nums}
+/* A target declared and never called: its name falls to the print ink too. */
+.node .efx .rec.un .nm b{color:var(--pr3);font-weight:400}
+/* The value column: a hairline in front. Numbers are monospaced, tabular, right-aligned. */
+.node .efx .v{align-self:stretch;display:flex;align-items:center;justify-content:flex-end;gap:5px;border-left:1px solid var(--well-rim);padding-left:6px;min-width:0;white-space:nowrap;overflow:hidden;font:400 var(--fs-term)/16px var(--mono);color:var(--ink);font-variant-numeric:tabular-nums}
+.node .efx .v .w{font:400 11.5px/16px var(--sans);color:var(--ink2)}
+.node .efx .v.exit,.node .efx .v.failed{color:var(--kt-block);font-weight:500}
+.node .efx .v.failed{font-size:10.5px;justify-content:flex-start}
+.node .efx .v.failed span{overflow:hidden;text-overflow:ellipsis}
+.node .efx .v .sz{color:var(--ink)}
+/* The top tier has no vertical divider hairline. */
+.node .efx .top .v{border-left-color:transparent}
+/* A printed empty value slot: the result is not recorded. It is not 0. */
+.node .efx .na{display:block;width:26px;height:1px;background:var(--pr2)}
+/* The seal: 11.5px 600, machined badge in the value column. */
+.node .efx .seal{display:inline-block;flex:none;font:600 11px/14px var(--sans);padding:1px 6px;border-radius:2px;border:1px solid currentColor;background:color-mix(in srgb,currentColor 12%,var(--panel));color:var(--kt-pass);white-space:nowrap}
+.node .efx .seal.exit,.node .efx .seal.failed{color:var(--kt-block);border-width:1.5px}
+.node .efx .seal.exit{font-family:var(--mono);font-weight:500}
+.node .efx .seal.int{color:var(--ink2);border-style:dashed}
+/* The seal's place with no result yet: a printed empty rim. */
+.node .efx .seal.wait{color:transparent;border:1px dashed var(--pr2);width:30px;height:16px;padding:0;box-sizing:border-box;background:transparent}
+/* What was received uses the line up to the value column's right end. */
+.node .efx .tx{grid-column:3/5;min-width:0;font:400 var(--fs-term)/var(--lh-term) var(--mono);color:var(--ink2);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.node .efx .tx.sans{font:400 var(--fs-read)/var(--lh-read) var(--sans)}
+.node .efx .tx.title{font-weight:600;color:var(--ink);white-space:normal;display:-webkit-box;-webkit-box-orient:vertical;align-self:start}
+.node .efx .bl.tt{align-items:start}
+.node .efx .tx.doc{color:var(--ink)}
+.node .efx .tx.failed{color:var(--kt-block);font-size:10.5px}
+/* A ledger line's received text stands in the name column alone. */
+.node .efx .nm .tx{grid-column:auto;flex:0 1 auto}
+.node .efx .nm .tx.sans{color:var(--ink2)}
+/* An empty text: one short ink underline. */
+.node .efx .empty{display:inline-block;width:22px;height:1.5px;background:var(--ink);vertical-align:middle}
+/* The "n more" print */
+.node .efx .mt{grid-column:3/5;font:500 10px/16px var(--sans);color:var(--pr3);letter-spacing:.02em;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.node .efx .mt .bad{color:var(--kt-block)}
+.node .efx .rule{flex:none;height:1px;background:var(--well-rim);margin:4px -10px 3px}
+/* Over a past line the top tier answers in that pair's words. */
+.node .efx .top.pk .nm b,.node .efx .top.pk .v .sz,.node .efx .top.pk .tx,.node .efx .top.pk .tx.title,.node .efx .top.pk .tx.doc,.node .efx .top.pk .seal{color:var(--ink2)}
+/* The flap: only the letters that changed turn (one cell .18 s). */
+.node .efx i.c{font-style:normal;display:inline-block;transform-origin:50% 55%}
+/* Empty: a band 36 high, padding 8 11 7, one line. */
+.node .efx.rest{height:36px;padding:8px 11px 7px;display:flex;flex-direction:row;justify-content:space-between;align-items:center;gap:12px;white-space:nowrap;background:var(--well)}
+.node .efx.rest .who{min-width:0;overflow:hidden;font:500 var(--fs-term)/16px var(--mono);color:var(--ink2);display:flex;gap:0;align-items:baseline}
+.node .efx.rest .who .mt{font:500 10px/16px var(--sans);margin-left:6px}
+.node .efx .blank{display:inline-block;width:64px;height:1px;background:var(--pr2);vertical-align:middle}
+.node .efx.rest .st{flex:none;color:var(--pr3);font:500 10.5px/16px var(--sans)}
+.node .efx.bare .top .rec{grid-template-columns:7px var(--sqw) minmax(0,1fr) minmax(var(--vw),max-content)}
+.node .efx.bare.nsq .top .rec{grid-template-columns:7px 0 minmax(0,1fr) minmax(var(--vw),max-content)}
+/* A window not filled: the past-pair lines it could hold */
+.node .efx .rec.prt:hover::before{background:none}
+.node .efx .st1{font:400 var(--fs-read)/var(--lh-read) var(--sans);color:var(--ink2);white-space:nowrap}
+.node[data-standing="sunken"] .efx .seal{background:transparent}
+/* Far (CROP_FAR and under) */
+.node.ins-far .efx .sq,.node.ins-far .efx .nm,.node.ins-far .efx .tx,.node.ins-far .efx .mt,.node.ins-far .efx .v>:not(.seal),.node.ins-far .efx.rest>*{visibility:hidden}

@@ -11,6 +11,32 @@ pub(crate) enum IssueError {
     Stamp(circular_core::StampIssueError),
 }
 
+impl IssueError {
+    pub(crate) fn detail(&self) -> circular_actors::FailureDetail {
+        let code = match self {
+            Self::Exhausted => "issue.exhausted",
+            Self::NotEventProducer => "issue.not_event_producer",
+            Self::Stamp(circular_core::StampIssueError::LogicalCounterExhausted { .. }) => {
+                "issue.stamp_logical_counter_exhausted"
+            }
+            Self::Stamp(circular_core::StampIssueError::SequenceDidNotIncrease { .. }) => {
+                "issue.stamp_sequence_did_not_increase"
+            }
+        };
+        circular_actors::FailureDetail::new(code, None)
+    }
+}
+
+impl std::fmt::Display for IssueError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Exhausted => f.write_str("coordinate sequence exhausted"),
+            Self::NotEventProducer => f.write_str("the actor is not an event producer"),
+            Self::Stamp(error) => write!(f, "{error}"),
+        }
+    }
+}
+
 pub(crate) fn owner(record: &Record<ProductStore>) -> &ActorId {
     match record.header().key() {
         ClassKey::Boundary(BoundaryKey::Arrival { actor, .. }) => actor,
@@ -25,7 +51,7 @@ pub(crate) struct LifeStart {
 }
 
 impl LifeStart {
-    fn of(record: &Record<ProductStore>) -> Option<(&ActorId, Self)> {
+    pub(crate) fn of(record: &Record<ProductStore>) -> Option<(&ActorId, Self)> {
         let (Record::Boundary(boundary), ClassKey::Boundary(BoundaryKey::Arrival { actor, .. })) =
             (record, record.header().key())
         else {
@@ -43,11 +69,7 @@ impl LifeStart {
         if !super::actor::is_lifecycle(inlet) {
             return None;
         }
-        let value = circular_core::decode(
-            body.payload()?.body(),
-            circular_core::Ceilings::for_boundary(circular_core::Boundary::Journal),
-        )
-        .ok()?;
+        let value = crate::recorded::RecordedPayload::journal_value(body.payload()?).ok()?;
         matches!(
             super::turn::lifecycle(inlet, &value),
             Ok(Some(super::actor::Life::Activate))
@@ -63,8 +85,20 @@ impl LifeStart {
         })
     }
 
+    pub(crate) fn from_parts(index: ArrivalIndex, at: Stamp<ActorId>) -> Self {
+        Self { index, at }
+    }
+
+    pub(crate) const fn at(&self) -> &Stamp<ActorId> {
+        &self.at
+    }
+
     pub(crate) const fn index(&self) -> ArrivalIndex {
         self.index
+    }
+
+    pub(crate) fn revision(&self) -> circular_core::RevisionEpochId {
+        self.at.revision()
     }
 
     pub(crate) fn holds(&self, at: &Stamp<ActorId>) -> bool {
@@ -72,21 +106,48 @@ impl LifeStart {
     }
 }
 
-#[derive(Default)]
-pub(crate) struct LifeStarts(BTreeMap<ActorId, LifeStart>);
+#[derive(Clone, Default)]
+pub(crate) struct LifeStarts(BTreeMap<ActorId, BTreeMap<ArrivalIndex, LifeStart>>);
 
 impl LifeStarts {
+    pub(crate) fn columns(
+        &self,
+    ) -> impl Iterator<Item = (&ActorId, impl DoubleEndedIterator<Item = &LifeStart>)> {
+        self.0
+            .iter()
+            .map(|(actor, starts)| (actor, starts.values()))
+    }
+
+    pub(crate) fn entries(&self) -> impl Iterator<Item = (&ActorId, &LifeStart)> {
+        self.columns()
+            .flat_map(|(actor, starts)| starts.map(move |start| (actor, start)))
+    }
+
+    pub(crate) fn from_entries(entries: Vec<(ActorId, LifeStart)>) -> Self {
+        let mut map = BTreeMap::<ActorId, BTreeMap<ArrivalIndex, LifeStart>>::new();
+        for (actor, start) in entries {
+            map.entry(actor).or_default().insert(start.index, start);
+        }
+        Self(map)
+    }
+
+    pub(crate) fn merge(&mut self, other: &Self) {
+        for (actor, starts) in &other.0 {
+            let target = self.0.entry(actor.clone()).or_default();
+            for (&index, start) in starts {
+                target.insert(index, start.clone());
+            }
+        }
+    }
+
     pub(crate) fn retain(&mut self, record: &Record<ProductStore>) {
         let Some((actor, start)) = LifeStart::of(record) else {
             return;
         };
-        match self.0.get_mut(actor) {
-            Some(known) if known.index >= start.index => {}
-            Some(known) => *known = start,
-            None => {
-                self.0.insert(actor.clone(), start);
-            }
-        }
+        self.0
+            .entry(actor.clone())
+            .or_default()
+            .insert(start.index, start);
     }
 
     pub(crate) fn of<'a>(records: impl IntoIterator<Item = &'a Record<ProductStore>>) -> Self {
@@ -98,7 +159,7 @@ impl LifeStarts {
     }
 
     pub(crate) fn get(&self, actor: &ActorId) -> Option<&LifeStart> {
-        self.0.get(actor)
+        self.0.get(actor)?.values().next_back()
     }
 
     pub(crate) fn holds(&self, actor: &ActorId, at: &Stamp<ActorId>) -> bool {
@@ -107,17 +168,10 @@ impl LifeStarts {
 
     pub(crate) fn emitted<'a>(
         &self,
-        records: impl IntoIterator<Item = &'a Record<ProductStore>>,
+        stamps: impl IntoIterator<Item = &'a Stamp<ActorId>>,
     ) -> BTreeMap<ActorId, Emitted> {
         let mut emitted = BTreeMap::<ActorId, Emitted>::new();
-        for record in records {
-            let Record::Boundary(boundary) = record else {
-                continue;
-            };
-            if !matches!(boundary.fact(), BoundaryFact::EmissionBody { .. }) {
-                continue;
-            }
-            let at = record.header().at();
+        for at in stamps {
             if self.holds(at.producer(), at) {
                 continue;
             }
@@ -134,12 +188,34 @@ pub(crate) struct Emitted {
 }
 
 impl Emitted {
+    pub(crate) const fn from_parts(last: Option<Sequence>, own: Option<Hlc>) -> Self {
+        Self { last, own }
+    }
+
+    pub(crate) const fn parts(&self) -> (Option<Sequence>, Option<Hlc>) {
+        (self.last, self.own)
+    }
+
+    pub(crate) fn retain_parts(&mut self, last: Option<Sequence>, own: Option<Hlc>) {
+        if let Some(last) = last {
+            self.last = self.last.max(Some(last));
+        }
+        if let Some(own) = own {
+            self.own = self.own.max(Some(own));
+        }
+    }
+
+    pub(crate) fn retain_stamp(&mut self, at: &Stamp<ActorId>) {
+        self.retain(at);
+    }
+
     fn retain(&mut self, at: &Stamp<ActorId>) {
         self.last = self.last.max(Some(at.sequence()));
         self.own = self.own.max(Some(at.hlc()));
     }
 }
 
+#[derive(Clone)]
 pub(crate) struct Issuer {
     actor: ActorId,
     stamps: StampIssuer<ActorId>,
@@ -173,7 +249,11 @@ impl Issuer {
                 _ => {}
             }
         }
-        if matches!(self.actor, ActorId::System(_)) || matches!(record, Record::Observation(_)) {
+        let arrival = matches!(record, Record::Boundary(boundary)
+            if matches!(boundary.fact(), BoundaryFact::Arrival { .. }));
+        if (matches!(self.actor, ActorId::System(_)) && !arrival)
+            || matches!(record, Record::Observation(_))
+        {
             self.stamps
                 .retain_issued(Some(at.hlc()), &self.actor, Some(at.sequence()));
         }
@@ -213,10 +293,16 @@ impl Issuer {
     ) -> Result<(ArrivalIndex, Stamp<ActorId>), IssueError> {
         let index = self.next;
         let sequence = Sequence::new(index.get()).map_err(|_| IssueError::Exhausted)?;
-        let at = self
-            .stamps
-            .issue_arrival(sample, self.named()?, sequence, parents, revision)
-            .map_err(IssueError::Stamp)?;
+        let at = match &self.actor {
+            ActorId::System(_) => self
+                .stamps
+                .issue_system_arrival(sample, self.actor.clone(), sequence, parents, revision)
+                .ok_or(IssueError::NotEventProducer)?,
+            _ => self
+                .stamps
+                .issue_arrival(sample, self.named()?, sequence, parents, revision),
+        }
+        .map_err(IssueError::Stamp)?;
         Ok((index, at))
     }
 
@@ -242,6 +328,43 @@ impl Issuer {
 
     pub(crate) fn resume_emissions(&mut self, last: Option<Sequence>, own: Option<Hlc>) {
         self.emissions.retain_issued(own, &self.actor, last);
+    }
+
+    pub(crate) fn snapshot_parts(
+        &self,
+    ) -> (
+        Option<Hlc>,
+        Option<Sequence>,
+        Option<Hlc>,
+        Option<Sequence>,
+        ArrivalIndex,
+    ) {
+        (
+            self.stamps.own(),
+            self.stamps.last_sequence(&self.actor),
+            self.emissions.own(),
+            self.emissions.last_sequence(&self.actor),
+            self.next,
+        )
+    }
+
+    pub(crate) fn from_snapshot_parts(
+        actor: ActorId,
+        stamp_own: Option<Hlc>,
+        stamp_last: Option<Sequence>,
+        emission_own: Option<Hlc>,
+        emission_last: Option<Sequence>,
+        next: ArrivalIndex,
+    ) -> Self {
+        let mut issuer = Self::new(actor);
+        issuer
+            .stamps
+            .retain_issued(stamp_own, &issuer.actor, stamp_last);
+        issuer
+            .emissions
+            .retain_issued(emission_own, &issuer.actor, emission_last);
+        issuer.next = next;
+        issuer
     }
 
     pub(crate) fn observation(

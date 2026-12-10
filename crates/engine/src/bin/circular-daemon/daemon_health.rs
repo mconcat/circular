@@ -1,13 +1,38 @@
 
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, path::Path};
 
+use crate::actor_records::{SelectedRecord, read_selected_records};
 use circular_core::{Boundary, Ceilings, Stamp, Value};
 use circular_protocol::actor_events::ActorHealthTransition;
 use circular_protocol::declaration_payload::{QueryPage, Terminal};
-use circular_store::{ClassKey, ObservationFact, ObservationKey, Record};
+use circular_store::{ObservationFact, Record, SqliteJournal};
 
-/// Registered name. The daemon owns this spelling the way it owns
-/// `pipelines`; nothing about it belongs to the protocol crate's vocabulary.
+/// Process-owned configuration observations, independent of root execution.
+pub(crate) fn daemon_page(defaults: &[(Box<str>, u64)]) -> QueryPage {
+    let defaults = defaults
+        .iter()
+        .map(|(key, value)| {
+            Value::object([
+                ("key", Value::string(key.as_ref())),
+                ("value", Value::UInt(*value)),
+            ])
+            .unwrap()
+        })
+        .collect();
+    QueryPage {
+        cut: None,
+        folded_from: None,
+        reached: None,
+        anchor: Value::object([
+            ("config_defaults", Value::Array(defaults)),
+            ("version", Value::UInt(1)),
+        ])
+        .unwrap(),
+        items: Vec::new(),
+        terminal: circular_protocol::declaration_payload::Terminal::Complete,
+    }
+}
+
 pub(crate) const DAEMON_HEALTH_QUERY: &str = "daemon.health";
 
 /// Anchor body version. One number, so a reader never guesses which fields a
@@ -25,7 +50,6 @@ struct RecordedHealth {
     latest: BTreeMap<Vec<u8>, (Value, ActorHealthTransition, u64)>,
     dead_letter: Option<Stamp<circular_plan::ActorId>>,
     journal: Option<(ActorHealthTransition, u64)>,
-    wall_clock: Option<(u64, u64)>,
 }
 
 /// The journal owner's identity as a health transition names it — the run's
@@ -37,29 +61,16 @@ fn journal_owner() -> Result<circular_protocol::scope_identity::PlanActorKey, St
         .map_err(|error| format!("journal owner identity: {error:?}"))
 }
 
-pub(crate) fn recorded_journal_ceiling(
+use crate::product_arrival_journal::ceiling_code;
+
+#[cfg(test)]
+fn recorded_journal_ceiling(
     records: &circular_store::JournalView,
 ) -> Result<Option<String>, String> {
-    let observed = fold_records(Some(records), None)?;
-    Ok(observed
-        .journal
-        .as_ref()
-        .and_then(|(transition, _)| ceiling_code(transition))
-        .map(ToOwned::to_owned))
-}
-
-fn ceiling_code(transition: &ActorHealthTransition) -> Option<&str> {
-    if transition.state != circular_protocol::actor_events::ActorHealthState::Backpressure {
-        return None;
-    }
-    let reason = transition.reason.as_ref()?;
-    if reason.code != circular_protocol::actor_events::ActorHealthReasonCode::Capacity {
-        return None;
-    }
-    match reason.detail.as_object()?.get("code")? {
-        Value::String(code) => Some(code.as_str()),
-        _ => None,
-    }
+    crate::product_arrival_journal::recorded_journal_ceiling(
+        records,
+        &crate::daemon::ledger::actor_health_producer(),
+    )
 }
 
 fn journal_value(
@@ -91,25 +102,50 @@ fn journal_value(
     .map_err(|error| format!("journal: {error:?}"))
 }
 
-/// Read the System column from the same immutable journal prefix as actor health.
-/// Diagnostic outcomes are not in the lifecycle index.
-pub(crate) fn system_fold(
-    records: Option<&circular_store::JournalView>,
-    bound: Option<&crate::daemon::ledger::ReadBound>,
-) -> Result<SystemFold, String> {
+/// Read the latest record of each System kind within the published ordinal bound.
+/// A live read takes the fold the standing System published instead.
+pub(crate) fn system_fold(journal_path: &Path, through: u64) -> Result<SystemFold, String> {
+    let journal = SqliteJournal::open_read_only_namespace(
+        journal_path,
+        engine::state_journal::ARRIVAL_JOURNAL_NAMESPACE,
+    )
+    .map_err(|error| error.to_string())?;
+    journal
+        .read_transaction(|journal| {
+            let mut selections = Vec::new();
+            select_system(journal, through, &mut selections)?;
+            fold_system_records(&read_selected_records(journal, selections)?)
+        })
+        .map_err(|error| error.to_string())?
+}
+
+fn select_system(
+    journal: &SqliteJournal,
+    through: u64,
+    selections: &mut Vec<circular_store::SelectionAddress>,
+) -> Result<(), String> {
+    use circular_core::BuiltinObservationName as Kind;
+    for kind in [
+        Kind::SystemActivationOutcome,
+        Kind::SystemRevisionAdoptionOutcome,
+        Kind::SystemRecoveryOutcome,
+        Kind::SystemPauseAccepted,
+        Kind::SystemResumeAccepted,
+    ] {
+        selections.extend(
+            journal
+                .latest_selection(kind.tag(), 0, through)
+                .map_err(|error| error.to_string())?,
+        );
+    }
+    Ok(())
+}
+
+fn fold_system_records(records: &[SelectedRecord]) -> Result<SystemFold, String> {
     let mut fold = SystemFold::default();
-    let Some(records) = records else {
-        return Ok(fold);
-    };
-    for row in records.all_rows()? {
-        let row = row?;
-        let record = row.record();
-        if let Some(bound) = bound {
-            if !bound.admits(row.position()) {
-                continue;
-            }
-        }
-        if let Some(body) = SystemBody::read(&record)? {
+    for (selection, record) in records {
+        if (41..=45).contains(&selection.kind) {
+            let body = SystemBody::read(record)?.ok_or("selected System record is unreadable")?;
             fold.apply(record.header().at(), &body);
         }
     }
@@ -152,43 +188,101 @@ pub(crate) fn lifecycle_word(fold: &SystemFold) -> LifecycleWord {
         .map(|(_, _, failed)| *failed);
     match uncovered {
         Some(failed) => failed,
-        None if fold.pause.is_some() => LifecycleWord::Stopped,
-        None => LifecycleWord::Running,
+        None => LifecycleWord::Standing,
     }
 }
 
 #[cfg(test)]
 pub(crate) fn health_page(
+    journal_path: &Path,
     records: &circular_store::JournalView,
     stream: Option<circular_store::StreamId>,
-    storage: Option<circular_protocol::rejection_code::RejectionReason>,
+    storage: Option<engine::ArrivalRecorderStop>,
 ) -> Result<QueryPage, String> {
-    health_page_within(Some(records), stream, storage, &[], None, None)
+    health_page_within(
+        journal_path,
+        Some(records),
+        stream,
+        None,
+        storage.map(|stop| crate::daemon::root_execution::Failure::Recorder(stop.reason().clone())),
+        None,
+        None,
+    )
+}
+
+pub(crate) fn pause_value(system: Option<&SystemFold>) -> Result<Value, String> {
+    system
+        .and_then(|system| system.pause)
+        .map_or(Ok(Value::Null), |force| {
+            Value::object([("force", Value::Bool(force))])
+                .map_err(|error| format!("pause value: {error:?}"))
+        })
 }
 
 pub(crate) fn health_page_within(
+    journal_path: &Path,
     records: Option<&circular_store::JournalView>,
     stream: Option<circular_store::StreamId>,
-    storage: Option<circular_protocol::rejection_code::RejectionReason>,
-    config_defaults: &[(Box<str>, u64)],
+    live: Option<(&SystemFold, Option<circular_core::RevisionEpochId>)>,
+    storage: Option<crate::daemon::root_execution::Failure>,
     bound: Option<&crate::daemon::ledger::ReadBound>,
     journal_usage: Option<crate::daemon::runtime_arrival_retention::JournalMeasure>,
 ) -> Result<QueryPage, String> {
-    let system = system_fold(records, bound)?;
-    let word = stream.map(|_| lifecycle_word(&system));
-    let observed = fold_records(records, bound)?;
-    let config_defaults = config_defaults
-        .iter()
-        .map(|(key, value)| {
-            Value::object([
-                ("key", Value::string(key.as_ref())),
-                ("value", Value::UInt(*value)),
-            ])
-            .map_err(|error| format!("daemon health config default: {error:?}"))
-        })
-        .collect::<Result<Vec<_>, String>>()?;
+    let system = live.map(|(fold, _)| fold);
+    let selected = if let Some(records) = records {
+        let through = bound.map_or(records.end(), |bound| records.end().min(bound.end())) as u64;
+        let journal = SqliteJournal::open_read_only_namespace(
+            journal_path,
+            engine::state_journal::ARRIVAL_JOURNAL_NAMESPACE,
+        )
+        .map_err(|error| error.to_string())?;
+        journal
+            .read_transaction(|journal| {
+                let mut selections = Vec::new();
+                for (subject, _) in journal
+                    .selection_subjects()
+                    .map_err(|error| error.to_string())?
+                {
+                    for kind in [
+                        circular_core::BuiltinObservationName::DiagnosticOccurrence,
+                        circular_core::BuiltinObservationName::DeadLetterEntry,
+                    ] {
+                        selections.extend(
+                            journal
+                                .latest_selection(kind.tag(), subject, through)
+                                .map_err(|error| error.to_string())?,
+                        );
+                    }
+                }
+                for kind in [
+                    circular_core::BuiltinObservationName::StreamStart,
+                    circular_core::BuiltinObservationName::Restart,
+                ] {
+                    selections.extend(
+                        journal
+                            .selections_of_kind(kind.tag(), through, i64::MAX as u64)
+                            .map_err(|error| error.to_string())?,
+                    );
+                }
+                if system.is_none() {
+                    select_system(journal, through, &mut selections)?;
+                }
+                read_selected_records(journal, selections)
+            })
+            .map_err(|error| error.to_string())??
+    } else {
+        Vec::new()
+    };
+    let folded = if system.is_none() {
+        Some(fold_system_records(&selected)?)
+    } else {
+        None
+    };
+    let system = stream.and(system.or(folded.as_ref()));
+    let word = system.map(lifecycle_word);
+    let pause = pause_value(system)?;
+    let observed = fold_records(&selected)?;
     let anchor = Value::object([
-        ("config_defaults", Value::array(config_defaults)),
         (
             "dead_letter",
             observed
@@ -206,27 +300,28 @@ pub(crate) fn health_page_within(
             "lifecycle",
             word.map_or(Value::Null, |word| Value::string(word.as_str())),
         ),
+        ("pause", pause),
         (
-            "wall_clock",
-            observed
-                .wall_clock
-                .map_or(Ok(Value::Null), |(wall_ms, at_ms)| {
-                    Value::object([
-                        ("at_ms", Value::UInt(at_ms)),
-                        ("wall_ms", Value::UInt(wall_ms)),
-                    ])
-                    .map_err(|error| format!("daemon health wall clock: {error:?}"))
-                })?,
+            "plan_revision",
+            live.and_then(|(_, revision)| revision)
+                .map_or(Value::Null, |revision| Value::UInt(revision.get())),
         ),
         (
             "storage",
-            storage.map_or(Value::Null, |reason| {
-                Value::UInt(u64::from(reason.recorded_code()))
+            storage.as_ref().map_or(Value::Null, |stop| {
+                Value::UInt(u64::from(stop.reason().recorded_code()))
             }),
         ),
+        (
+            "storage_detail",
+            storage
+                .as_ref()
+                .map_or(Value::Null, |stop| stop.detail().to_value()),
+        ),
         ("version", Value::UInt(VERSION)),
+        ("wall_clocks", wall_clocks(&selected)?),
     ])
-    .map_err(|error| format!("daemon health anchor: {error:?}"))?;
+    .map_err(|error| format!("pipeline health anchor: {error:?}"))?;
     let items = observed
         .latest
         .into_values()
@@ -235,7 +330,7 @@ pub(crate) fn health_page_within(
                 .reason
                 .as_ref()
                 .map_or(Ok(Value::Null), |reason| row_detail(&reason.detail))?;
-            Value::object([
+            let mut fields = vec![
                 ("actor", actor),
                 ("detail", detail),
                 ("record", Value::UInt(ordinal)),
@@ -248,8 +343,17 @@ pub(crate) fn health_page_within(
                 ),
                 ("since_ms", Value::UInt(transition.since_ms)),
                 ("state", Value::string(transition.state.as_str())),
-            ])
-            .map_err(|error| format!("daemon health row: {error:?}"))
+            ];
+            if let Some(samples) = transition.mailbox_depths {
+                fields.push((
+                    "mailbox_depths",
+                    Value::array(samples.into_iter().map(|sample| {
+                        Value::object([("edge", sample.edge), ("depth", Value::UInt(sample.depth))])
+                            .expect("distinct mailbox sample fields")
+                    })),
+                ));
+            }
+            Value::object(fields).map_err(|error| format!("pipeline health row: {error:?}"))
         })
         .collect::<Result<Vec<_>, String>>()?;
     Ok(QueryPage {
@@ -272,67 +376,23 @@ fn row_detail(detail: &Value) -> Result<Value, String> {
     if shaped {
         Ok(detail.clone())
     } else {
-        Err("daemon health reason detail is an object but not {code, slot}".to_owned())
+        Err("pipeline health reason detail is an object but not {code, slot}".to_owned())
     }
 }
 
-fn fold_records(
-    records: Option<&circular_store::JournalView>,
-    bound: Option<&crate::daemon::ledger::ReadBound>,
-) -> Result<RecordedHealth, String> {
+fn fold_records(records: &[SelectedRecord]) -> Result<RecordedHealth, String> {
     let mut observed = RecordedHealth::default();
-    let Some(records) = records else {
-        return Ok(observed);
-    };
     let owner = journal_owner()?;
-    for row in records.all_rows()? {
-        let row = row?;
-        if bound.is_some_and(|bound| !bound.admits(row.position())) {
-            break;
-        }
-        let ordinal = records.ordinal(row.position())?.get();
-        if !crate::daemon::record_rows::keeps(&row, health_candidate)? {
-            continue;
-        }
-        let slot = crate::daemon::record_rows::rebuild(&row);
-        let Record::Observation(record) = &*slot else {
-            continue;
-        };
-        if let ClassKey::Observation(ObservationKey::StreamItem(_, _, item)) = record.header().key()
+    for (selection, slot) in records {
+        if selection.kind != circular_core::BuiltinObservationName::DiagnosticOccurrence.tag()
+            && selection.kind != circular_core::BuiltinObservationName::DeadLetterEntry.tag()
         {
-            let wall_millis = match record.fact() {
-                ObservationFact::Restart(payload) => Some(
-                    circular_store::ProductRestartBody::decode(payload)
-                        .map_err(|error| format!("daemon health restart body: {error}"))?
-                        .wall_millis,
-                ),
-                ObservationFact::Lifecycle(payload)
-                    if *item.kind() == circular_core::BuiltinObservationName::StreamStart =>
-                {
-                    Some(
-                        circular_store::ProductStreamStartBody::decode(payload)
-                            .map_err(|error| format!("daemon health stream start body: {error}"))?
-                            .wall_millis,
-                    )
-                }
-                _ => None,
-            };
-            if let Some(wall_millis) = wall_millis {
-                observed.wall_clock =
-                    Some((wall_millis, record.header().at().physical_time().get()));
-                continue;
-            }
-        }
-        let ClassKey::Observation(ObservationKey::StreamItem(_, _, item)) = record.header().key()
-        else {
             continue;
+        }
+        let ordinal = selection.ordinal;
+        let Record::Observation(record) = slot else {
+            return Err("selected health record is not an observation".into());
         };
-        if !crate::daemon::subscription::records::published_fact(
-            *item.kind(),
-            circular_store::observation_fact_tag(record.fact()),
-        ) {
-            continue;
-        }
         match record.fact() {
             ObservationFact::DeadLetter(_) => {
                 let at = record.header().at();
@@ -345,16 +405,16 @@ fn fold_records(
                     payload.body(),
                     Ceilings::for_boundary(Boundary::Journal),
                 )
-                .map_err(|error| format!("daemon health diagnostic body: {error:?}"))?;
+                .map_err(|error| format!("pipeline health diagnostic body: {error:?}"))?;
                 if !matches!(
                     body.as_object().and_then(|fields| fields.get("kind")),
                     Some(Value::String(kind)) if kind == engine::ACTOR_HEALTH_TRANSITION_KIND
                 ) {
-                    continue;
+                    return Err("selected diagnostic is not a health transition".into());
                 }
                 let transition =
                     circular_protocol::actor_events::decode_actor_health_transition(body)
-                        .map_err(|error| format!("daemon health transition: {error:?}"))?
+                        .map_err(|error| format!("pipeline health transition: {error:?}"))?
                         .ok_or("recorded diagnostic is not a health transition")?;
                 if transition.actor == owner {
                     observed.journal = Some((transition, ordinal));
@@ -362,349 +422,30 @@ fn fold_records(
                 }
                 let actor =
                     circular_protocol::boundary_port::encode_boundary_actor_key(&transition.actor)
-                        .map_err(|error| format!("daemon health actor: {error:?}"))?;
+                        .map_err(|error| format!("pipeline health actor: {error:?}"))?;
                 let key = circular_core::encode(&actor, Ceilings::for_boundary(Boundary::Identity))
-                    .map_err(|error| format!("daemon health actor identity: {error:?}"))?;
+                    .map_err(|error| format!("pipeline health actor identity: {error:?}"))?;
                 observed.latest.insert(key, (actor, transition, ordinal));
             }
-            _ => {}
+            _ => return Err("selected health record has an invalid fact".into()),
         }
     }
     Ok(observed)
 }
 
-fn health_candidate(envelope: &circular_store::RecordEnvelope<'_>) -> bool {
-    let Some(kind) = crate::daemon::record_rows::observation_kind(envelope) else {
-        return false;
-    };
-    let Some(fact) = envelope.observation_fact_tag else {
-        return false;
-    };
-    if (kind == circular_core::BuiltinObservationName::Restart
-        && fact == circular_store::RESTART_FACT_TAG)
-        || (kind == circular_core::BuiltinObservationName::StreamStart
-            && fact == circular_store::LIFECYCLE_FACT_TAG)
-    {
-        return true;
+fn wall_clocks(records: &[SelectedRecord]) -> Result<Value, String> {
+    let mut pairs = Vec::new();
+    for (selection, record) in records {
+        if selection.kind != circular_core::BuiltinObservationName::StreamStart.tag()
+            && selection.kind != circular_core::BuiltinObservationName::Restart.tag()
+        {
+            continue;
+        }
+        let pair = crate::daemon::subscription::records::wall_clock(record)
+            .map_err(|error| format!("pipeline health {error}"))?
+            .ok_or("selected lifecycle record has no wall clock")?;
+        pairs.push(pair);
     }
-    matches!(
-        fact,
-        circular_store::DEAD_LETTER_FACT_TAG | circular_store::DIAGNOSTIC_FACT_TAG
-    ) && crate::daemon::subscription::records::published_fact(kind, fact)
+    Ok(Value::array(pairs))
 }
 
-#[cfg(test)]
-pub(crate) fn restored_prefix(state_directory: &std::path::Path) -> circular_store::JournalView {
-    use circular_store::Store as _;
-    let path = engine::state_journal::state_journal_path(state_directory);
-    let journal = engine::ProductDurableArrivalJournal::open_read_only(&path)
-        .expect("restored arrival prefix");
-    let page = engine::PRODUCT_STORE_PAGE_MAXIMUM;
-    let mut store = circular_store::MemoryStore::<circular_store::ProductStore>::new(
-        circular_store::PagePolicy::new(page, page).expect("accepted page policy"),
-    );
-    let records = journal.records().to_vec();
-    if !records.is_empty() {
-        match store.append(circular_store::AppendBatch::try_new(records).expect("restored batch")) {
-            circular_store::AppendResult::Committed(_) => store.seal_all(),
-            other => panic!("restored prefix append failed: {other:?}"),
-        }
-    }
-    circular_store::JournalView::memory(std::sync::Arc::new(store))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use circular_core::{
-        BuiltinObservationName, EncodedPayload, PayloadVersionTag, RevisionEpochId, Sequence, Tick,
-    };
-    use circular_plan::{Name, NamedActorId, ScopeId};
-    use circular_store::{
-        AppendBatch, ObservationBucket, ObservationItemKey, ObservationRecord, OpaqueId,
-        RecordOrigin,
-    };
-    use circular_store::{AppendResult, MemoryStore, PagePolicy, Store};
-
-    struct Fixture {
-        store: circular_store::JournalView,
-    }
-
-    fn stamp(sequence: u64) -> Stamp<circular_plan::ActorId> {
-        Stamp::from_event_producer(
-            Tick::new(10),
-            NamedActorId::new(ScopeId::root(), Name::from_normalized("agent")),
-            Sequence::new(sequence).unwrap(),
-            RevisionEpochId::new(1).unwrap(),
-        )
-    }
-
-    impl Fixture {
-        fn new() -> Self {
-            let page = engine::PRODUCT_STORE_PAGE_MAXIMUM;
-            Self {
-                store: circular_store::JournalView::memory(std::sync::Arc::new(MemoryStore::new(
-                    PagePolicy::new(page, page).unwrap(),
-                ))),
-            }
-        }
-
-        fn append(&mut self, records: Vec<Record<circular_store::ProductStore>>) {
-            let batch = AppendBatch::try_new(records).unwrap();
-            let store = self.store.memory_mut().unwrap();
-            match store.append(batch) {
-                AppendResult::Committed(_) => store.seal_all(),
-                other => panic!("prefix append failed: {other:?}"),
-            }
-        }
-
-        fn records(&self) -> &circular_store::JournalView {
-            &self.store
-        }
-    }
-
-    fn health(
-        sequence: u64,
-        local: &str,
-        state: &str,
-        reason: Option<&str>,
-    ) -> Record<circular_store::ProductStore> {
-        health_with_detail(sequence, local, state, reason, Value::Null)
-    }
-
-    fn health_with_detail(
-        sequence: u64,
-        local: &str,
-        state: &str,
-        reason: Option<&str>,
-        detail: Value,
-    ) -> Record<circular_store::ProductStore> {
-        let mut fields = vec![
-            (
-                "kind",
-                Value::String(engine::ACTOR_HEALTH_TRANSITION_KIND.into()),
-            ),
-            (
-                "actor",
-                Value::object([
-                    ("scope", Value::Array(vec![])),
-                    ("local", Value::String(local.into())),
-                ])
-                .unwrap(),
-            ),
-            ("state", Value::String(state.into())),
-            ("since_ms", Value::Int(i64::try_from(sequence).unwrap())),
-        ];
-        if let Some(reason) = reason {
-            fields.push((
-                "reason",
-                Value::object([("code", Value::String(reason.into())), ("detail", detail)])
-                    .unwrap(),
-            ));
-        }
-        let body = Value::object(fields).unwrap();
-        Record::Observation(ObservationRecord::diagnostic(
-            stamp(sequence),
-            ObservationBucket::from_millis(10),
-            RecordOrigin::Stream,
-            ObservationItemKey::new(
-                BuiltinObservationName::DiagnosticOccurrence,
-                OpaqueId::new(sequence),
-            ),
-            EncodedPayload::new(
-                PayloadVersionTag::FIRST,
-                &circular_core::encode(&body, Ceilings::for_boundary(Boundary::Journal)).unwrap(),
-            ),
-        ))
-    }
-
-    fn dead_letter(sequence: u64) -> Record<circular_store::ProductStore> {
-        Record::Observation(ObservationRecord::dead_letter(
-            stamp(sequence),
-            ObservationBucket::from_millis(10),
-            RecordOrigin::Stream,
-            ObservationItemKey::new(
-                BuiltinObservationName::DeadLetterEntry,
-                OpaqueId::new(sequence),
-            ),
-            EncodedPayload::new(
-                PayloadVersionTag::FIRST,
-                &circular_core::encode(&Value::Null, Ceilings::for_boundary(Boundary::Journal))
-                    .unwrap(),
-            ),
-        ))
-    }
-
-    fn field<'a>(page: &'a QueryPage, name: &str) -> &'a Value {
-        page.anchor
-            .as_object()
-            .expect("anchor is an object")
-            .get(name)
-            .expect("anchor field")
-    }
-
-    fn system_observation(sequence: u64, body: Value) -> Record<circular_store::ProductStore> {
-        system_observation_at(sequence, 1, body)
-    }
-
-    fn system_observation_at(
-        sequence: u64,
-        revision: u64,
-        body: Value,
-    ) -> Record<circular_store::ProductStore> {
-        use circular_core::{EncodedPayload, PayloadVersionTag};
-        use circular_store::{
-            ObservationBucket, ObservationItemKey, ObservationRecord, OpaqueId, RecordOrigin,
-        };
-        let tag = match &body.as_array().unwrap()[0] {
-            Value::UInt(tag) => *tag,
-            _ => panic!("tag"),
-        };
-        let name = circular_core::BuiltinObservationName::from_tag(tag as u8).unwrap();
-        let at = Stamp::from_system_record_producer_at(
-            circular_core::Hlc::from_physical(circular_core::Tick::new(sequence)),
-            circular_plan::ActorId::System(circular_plan::SystemActor::Pipeline),
-            circular_core::Sequence::new(sequence).unwrap(),
-            circular_core::RevisionEpochId::new(revision).unwrap(),
-        )
-        .unwrap();
-        let bytes =
-            circular_core::encode(&body, Ceilings::for_boundary(Boundary::Journal)).unwrap();
-        let payload = EncodedPayload::new(PayloadVersionTag::FIRST, &bytes);
-        let origin = RecordOrigin::Stream;
-        let item = ObservationItemKey::new(name, OpaqueId::new(0));
-        Record::Observation(if tag <= 43 {
-            ObservationRecord::diagnostic(
-                at,
-                ObservationBucket::from_millis(sequence),
-                origin,
-                item,
-                payload,
-            )
-        } else {
-            ObservationRecord::lifecycle(
-                at,
-                ObservationBucket::from_millis(sequence),
-                origin,
-                item,
-                payload,
-            )
-        })
-    }
-
-    fn running() -> Option<circular_store::StreamId> {
-        Some(circular_store::StreamId::new(1))
-    }
-
-    #[test]
-    fn the_answer_is_the_latest_transition_per_actor_with_a_closed_reason_code() {
-        let mut fixture = Fixture::new();
-        fixture.append(vec![
-            health(2, "alpha", "failed", Some("poisoned")),
-            health(3, "beta", "backpressure", Some("capacity")),
-            health(4, "gamma", "waiting", None),
-        ]);
-        fixture.append(vec![
-            health(5, "alpha", "running", None),
-            health(6, "delta", "failed", Some("interpreter_fault")),
-        ]);
-        let page = health_page(fixture.records(), running(), None).unwrap();
-        let expected = |local: &str, state: &str, reason: Option<&str>, since: u64, record: u64| {
-            Value::object([
-                (
-                    "actor",
-                    Value::object([
-                        ("local", Value::String(local.into())),
-                        ("scope", Value::Array(vec![])),
-                    ])
-                    .unwrap(),
-                ),
-                ("detail", Value::Null),
-                ("reason", reason.map_or(Value::Null, Value::string)),
-                ("record", Value::UInt(record)),
-                ("since_ms", Value::UInt(since)),
-                ("state", Value::String(state.into())),
-            ])
-            .unwrap()
-        };
-        assert_eq!(
-            page.items,
-            vec![
-                expected("beta", "backpressure", Some("capacity"), 3, 2),
-                expected("alpha", "running", None, 5, 4),
-                expected("delta", "failed", Some("interpreter_fault"), 6, 5),
-                expected("gamma", "waiting", None, 4, 3),
-            ],
-            "every recorded state remains, in canonical actor identity order"
-        );
-        assert_eq!(field(&page, "dead_letter"), &Value::Null);
-    }
-
-    fn journal_ceiling(code: &str, record: u64, since_ms: u64) -> Value {
-        Value::object([
-            ("code", Value::string(code)),
-            ("record", Value::UInt(record)),
-            ("since_ms", Value::UInt(since_ms)),
-        ])
-        .unwrap()
-    }
-
-    fn journal(ceiling: Value, usage: Value) -> Value {
-        Value::object([("ceiling", ceiling), ("usage", usage)]).unwrap()
-    }
-
-    #[test]
-    fn journal_usage_is_the_handles_measure() {
-        let fixture = Fixture::new();
-        let measure = crate::daemon::runtime_arrival_retention::JournalMeasure {
-            bytes: 7,
-            records: 3,
-            file_bytes: 11,
-            limits: crate::daemon::runtime_arrival_retention::RuntimeArrivalLimits {
-                arrivals_max_bytes: 5,
-                arrivals_max_records: 100,
-                total_max_bytes: 10,
-            },
-        };
-        let page = health_page_within(
-            Some(fixture.records()),
-            running(),
-            None,
-            &[],
-            None,
-            Some(measure),
-        )
-        .unwrap();
-        let usage = Value::object([
-            ("bytes", Value::UInt(7)),
-            ("file_bytes", Value::UInt(11)),
-            ("records", Value::UInt(3)),
-            ("arrivals_max_bytes", Value::UInt(5)),
-            ("arrivals_max_records", Value::UInt(100)),
-            ("total_max_bytes", Value::UInt(10)),
-        ])
-        .unwrap();
-        assert_eq!(field(&page, "journal"), &journal(Value::Null, usage));
-        assert_eq!(
-            measure.exceeded().map(circular_actors::FailureDetail::code),
-            Some("journal.arrivals_bytes_and_total_bytes_exceeded")
-        );
-    }
-
-    #[test]
-    fn the_fold_never_appends_and_repeats_itself() {
-        let mut fixture = Fixture::new();
-        fixture.append(vec![
-            health(2, "alpha", "failed", Some("poisoned")),
-            health(3, "beta", "running", None),
-            health(4, "gamma", "waiting", None),
-        ]);
-        let before = fixture.records().tail().records().to_vec();
-        let first = health_page(fixture.records(), running(), None).unwrap();
-        std::thread::sleep(std::time::Duration::from_millis(20));
-        let second = health_page(fixture.records(), running(), None).unwrap();
-        assert_eq!(first.items, second.items);
-        assert_eq!(first.anchor, second.anchor);
-        assert_eq!(fixture.records().tail().records().to_vec(), before);
-    }
-}

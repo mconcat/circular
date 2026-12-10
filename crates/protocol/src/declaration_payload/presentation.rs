@@ -107,7 +107,7 @@ impl fmt::Display for BoardPlacementError {
         match self {
             Self::ZeroExtent { w, h } => write!(
                 formatter,
-                "board cell occupies no cell ({w}\u{00d7}{h}); an extent of zero is not a placement"
+                "board placement has zero width or height ({w}\u{00d7}{h})"
             ),
             Self::ExtentOverflow { start, span } => write!(
                 formatter,
@@ -369,6 +369,77 @@ impl<A> Presentation<A> {
     }
 }
 
+#[derive(Clone, Debug, PartialEq)]
+pub struct PresentationPatch<A> {
+    pub label: Option<Option<String>>,
+    pub group: Option<Option<GroupName>>,
+    pub anchor: Option<Option<Anchor<A>>>,
+    pub fixed: Option<Option<LayoutPoint>>,
+    pub size: Option<Option<LayoutSize>>,
+    pub board: Option<Option<BoardPlacement>>,
+    pub view: Option<Option<ViewSpec>>,
+    pub collapsed: Option<bool>,
+}
+
+impl<A> Default for PresentationPatch<A> {
+    fn default() -> Self {
+        Self {
+            label: None,
+            group: None,
+            anchor: None,
+            fixed: None,
+            size: None,
+            board: None,
+            view: None,
+            collapsed: None,
+        }
+    }
+}
+
+impl<A> PresentationPatch<A> {
+    pub fn apply(self, value: &mut Presentation<A>) {
+        if let Some(axis) = self.label {
+            value.label = axis;
+        }
+        if let Some(axis) = self.group {
+            value.group = axis;
+        }
+        if let Some(axis) = self.anchor {
+            value.anchor = axis;
+        }
+        if let Some(axis) = self.fixed {
+            value.fixed = axis;
+        }
+        if let Some(axis) = self.size {
+            value.size = axis;
+        }
+        if let Some(axis) = self.board {
+            value.board = axis;
+        }
+        if let Some(axis) = self.view {
+            value.view = axis;
+        }
+        if let Some(axis) = self.collapsed {
+            value.collapsed = axis;
+        }
+    }
+}
+
+impl<A> From<Presentation<A>> for PresentationPatch<A> {
+    fn from(value: Presentation<A>) -> Self {
+        Self {
+            label: Some(value.label),
+            group: Some(value.group),
+            anchor: Some(value.anchor),
+            fixed: Some(value.fixed),
+            size: Some(value.size),
+            board: Some(value.board),
+            view: Some(value.view),
+            collapsed: Some(value.collapsed),
+        }
+    }
+}
+
 #[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd)]
 pub enum PresentationOwner<A = PlanActorKey, N = PlanAnnotationKey> {
     Actor(A),
@@ -417,7 +488,7 @@ impl PresentationOwner {
 #[derive(Clone, Debug, PartialEq)]
 pub struct SetPresentation {
     pub owner: PresentationOwner<AddressRef<PlanActorKey>, AddressRef<PlanAnnotationKey>>,
-    pub presentation: Presentation<PlanActorKey>,
+    pub presentation: PresentationPatch<PlanActorKey>,
 }
 
 pub fn presentation_owner_from_value(
@@ -548,36 +619,46 @@ fn decode_anchor(value: Value) -> Result<Anchor<PlanActorKey>, PayloadRejection>
     }
 }
 
-fn decode_presentation(value: Value) -> Result<Presentation<PlanActorKey>, PayloadRejection> {
+fn decode_presentation(value: Value) -> Result<PresentationPatch<PlanActorKey>, PayloadRejection> {
+    fn nullable<T>(
+        decode: impl FnOnce(Value) -> Result<T, PayloadRejection>,
+    ) -> impl FnOnce(Value) -> Result<Option<T>, PayloadRejection> {
+        |value| match value {
+            Value::Null => Ok(None),
+            value => decode(value).map(Some),
+        }
+    }
     let mut fields = object_fields(value, "presentation")?;
     let anchor = optional(&mut fields, "anchor")
-        .map(decode_anchor)
+        .map(nullable(decode_anchor))
         .transpose()?;
     let board = optional(&mut fields, "board")
-        .map(decode_board_cell)
+        .map(nullable(decode_board_cell))
         .transpose()?;
-    let collapsed = bool_of(take(&mut fields, "collapsed")?, "collapsed")?;
+    let collapsed = optional(&mut fields, "collapsed")
+        .map(|value| bool_of(value, "collapsed"))
+        .transpose()?;
     let fixed = optional(&mut fields, "fixed")
-        .map(decode_layout_point)
+        .map(nullable(decode_layout_point))
         .transpose()?;
     let group = optional(&mut fields, "group")
-        .map(|value| {
+        .map(nullable(|value| {
             let text = text_of(value, "group")?;
             GroupName::from_authored_syntax(text.as_bytes())
                 .map_err(|_| PayloadRejection::NotCanonical { key: "group" })
-        })
+        }))
         .transpose()?;
     let label = optional(&mut fields, "label")
-        .map(|value| text_of(value, "label"))
+        .map(nullable(|value| text_of(value, "label")))
         .transpose()?;
     let size = optional(&mut fields, "size")
-        .map(decode_layout_size)
+        .map(nullable(decode_layout_size))
         .transpose()?;
     let view = optional(&mut fields, "view")
-        .map(decode_view_spec)
+        .map(nullable(decode_view_spec))
         .transpose()?;
     exhausted(fields)?;
-    Ok(Presentation {
+    Ok(PresentationPatch {
         label,
         group,
         anchor,
@@ -698,10 +779,6 @@ mod presentation_tests {
     }
 
     fn presentation_value(entries: Vec<(&str, Value)>) -> Value {
-        let mut entries = entries;
-        if !entries.iter().any(|(key, _)| *key == "collapsed") {
-            entries.push(("collapsed", Value::Bool(false)));
-        }
         axes(entries)
     }
 
@@ -766,22 +843,35 @@ mod presentation_tests {
         .expect("decodes");
 
         let presentation = decoded.presentation;
-        assert_eq!(presentation.label.as_deref(), Some("✓ tokens"));
         assert_eq!(
-            presentation.group.as_ref().map(GroupName::as_str),
+            presentation
+                .label
+                .as_ref()
+                .and_then(|value| value.as_deref()),
+            Some("✓ tokens")
+        );
+        assert_eq!(
+            presentation
+                .group
+                .as_ref()
+                .and_then(|value| value.as_ref())
+                .map(GroupName::as_str),
             Some("telemetry")
         );
         assert_eq!(
-            presentation.fixed,
+            presentation.fixed.flatten(),
             Some(LayoutPoint::new(
                 LayoutCoord::new(-120),
                 LayoutCoord::new(48)
             ))
         );
-        assert_eq!(presentation.size, Some(LayoutSize { w: 320, h: 90 }));
-        assert!(presentation.collapsed, "collapsed is not an Option");
         assert_eq!(
-            presentation.anchor,
+            presentation.size.flatten(),
+            Some(LayoutSize { w: 320, h: 90 })
+        );
+        assert_eq!(presentation.collapsed, Some(true));
+        assert_eq!(
+            presentation.anchor.flatten(),
             Some(Anchor::Relative {
                 target: plan_actor(
                     vec![
@@ -794,17 +884,17 @@ mod presentation_tests {
             })
         );
         assert_eq!(
-            presentation.board,
+            presentation.board.flatten(),
             Some(BoardPlacement::try_new(2, 1, 4, 3).expect("a board cell has no zero span"))
         );
         assert_eq!(
-            presentation.view.expect("there is a view").kind,
+            presentation.view.flatten().expect("there is a view").kind,
             "line-chart"
         );
     }
 
     #[test]
-    fn an_absent_axis_is_unset_and_not_a_rejection() {
+    fn an_absent_axis_is_unchanged_and_not_a_rejection() {
         let decoded = decode_set_presentation(
             &body(
                 actor(&["gate"], "meter"),
@@ -815,7 +905,14 @@ mod presentation_tests {
         )
         .expect("an update that carries only one axis is valid too");
 
-        assert_eq!(decoded.presentation.label.as_deref(), Some("display"));
+        assert_eq!(
+            decoded
+                .presentation
+                .label
+                .as_ref()
+                .and_then(|value| value.as_deref()),
+            Some("display")
+        );
         assert_eq!(decoded.presentation.view, None);
         assert_eq!(decoded.presentation.fixed, None);
     }
@@ -832,21 +929,31 @@ mod presentation_tests {
         )
         .expect("a correct group name decodes");
         assert_eq!(
-            decoded.presentation.group.as_ref().map(GroupName::as_str),
+            decoded
+                .presentation
+                .group
+                .as_ref()
+                .and_then(|value| value.as_ref())
+                .map(GroupName::as_str),
             Some("café")
         );
     }
 
     #[test]
-    fn a_missing_collapsed_is_a_rejection_and_not_a_default() {
-        assert_eq!(
-            decode_set_presentation(
-                &body(actor(&["gate"], "meter"), axes(Vec::new())),
-                AddressContext::Mutation,
-                CEILINGS
-            ),
-            Err(PayloadRejection::MissingKey("collapsed"))
-        );
+    fn a_missing_collapsed_leaves_the_standing_value_unchanged() {
+        let patch = decode_set_presentation(
+            &body(actor(&["gate"], "meter"), axes(Vec::new())),
+            AddressContext::Mutation,
+            CEILINGS,
+        )
+        .unwrap()
+        .presentation;
+        let mut standing = Presentation {
+            collapsed: true,
+            ..Presentation::default()
+        };
+        patch.apply(&mut standing);
+        assert!(standing.collapsed);
     }
 
     #[test]
@@ -876,21 +983,42 @@ mod presentation_tests {
             CEILINGS,
         )
         .expect("decodes");
-        assert_eq!(decoded.presentation, Presentation::default());
+        assert_eq!(decoded.presentation, PresentationPatch::default());
     }
 
     #[test]
-    fn a_null_axis_is_rejected() {
+    fn a_null_axis_clears_but_collapsed_rejects_null() {
+        let decoded = decode_set_presentation(
+            &body(
+                actor(&["gate"], "meter"),
+                presentation_value(
+                    ["label", "group", "anchor", "fixed", "size", "board", "view"]
+                        .into_iter()
+                        .map(|axis| (axis, Value::Null))
+                        .collect(),
+                ),
+            ),
+            AddressContext::Mutation,
+            CEILINGS,
+        )
+        .expect("explicit clears");
+        assert_eq!(decoded.presentation.label, Some(None));
+        assert_eq!(decoded.presentation.group, Some(None));
+        assert_eq!(decoded.presentation.anchor, Some(None));
+        assert_eq!(decoded.presentation.fixed, Some(None));
+        assert_eq!(decoded.presentation.size, Some(None));
+        assert_eq!(decoded.presentation.board, Some(None));
+        assert_eq!(decoded.presentation.view, Some(None));
         assert_eq!(
             decode_set_presentation(
                 &body(
                     actor(&["gate"], "meter"),
-                    presentation_value(vec![("label", Value::Null)])
+                    presentation_value(vec![("collapsed", Value::Null)])
                 ),
                 AddressContext::Mutation,
                 CEILINGS
             ),
-            Err(PayloadRejection::WrongCarrier { key: "label" })
+            Err(PayloadRejection::WrongCarrier { key: "collapsed" })
         );
     }
 
@@ -908,7 +1036,12 @@ mod presentation_tests {
                 CEILINGS,
             )
             .expect("decodes");
-            let kind = decoded.presentation.view.expect("there is a view").kind;
+            let kind = decoded
+                .presentation
+                .view
+                .flatten()
+                .expect("there is a view")
+                .kind;
             assert_eq!(kind, spelling, "the spelling was trimmed");
             seen.insert(kind);
         }
@@ -931,7 +1064,12 @@ mod presentation_tests {
         )
         .expect("decodes");
         assert_eq!(
-            decoded.presentation.view.expect("there is a view").config,
+            decoded
+                .presentation
+                .view
+                .flatten()
+                .expect("there is a view")
+                .config,
             config
         );
     }

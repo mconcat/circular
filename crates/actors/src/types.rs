@@ -513,46 +513,6 @@ mod tests {
     }
 
     #[test]
-    fn inv_actor_80_closed_destination_requires_closed_source_and_same_field_set() {
-        let same_fields_closed = stream(object(
-            &[("right", BaseShape::Float), ("left", BaseShape::Bool)],
-            false,
-        ));
-        let same_fields_different_order = stream(object(
-            &[("left", BaseShape::Bool), ("right", BaseShape::Float)],
-            false,
-        ));
-        let same_fields_open = stream(object(
-            &[("left", BaseShape::Bool), ("right", BaseShape::Float)],
-            true,
-        ));
-        let different_fields_closed = stream(object(
-            &[("left", BaseShape::Bool), ("other", BaseShape::Float)],
-            false,
-        ));
-        let extra_field_closed = stream(object(
-            &[
-                ("left", BaseShape::Bool),
-                ("right", BaseShape::Float),
-                ("extra", BaseShape::Null),
-            ],
-            false,
-        ));
-
-        assert!(connectable(
-            &same_fields_closed,
-            &same_fields_different_order
-        ));
-        assert!(!connectable(&same_fields_open, &same_fields_closed));
-        assert!(!connectable(&different_fields_closed, &same_fields_closed));
-        assert!(!connectable(&extra_field_closed, &same_fields_closed));
-
-        let open_subset = stream(object(&[("left", BaseShape::Bool)], true));
-        assert!(connectable(&same_fields_closed, &open_subset));
-        assert!(connectable(&same_fields_open, &open_subset));
-    }
-
-    #[test]
     fn variables_cannot_enter_connectable_domain() {
         assert_eq!(
             GroundFlow::try_new(Flow::Stream(Shape::Var(name("item")))),

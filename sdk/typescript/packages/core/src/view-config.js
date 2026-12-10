@@ -24,6 +24,9 @@ export const VIEW_CHOICES = Object.freeze({
   spark: Object.freeze(["none", "samples"]),
 });
 
+/** The closed colour names `tones.kinds` pairs a message kind with (`view-config.d.ts` ViewTone). */
+const TONES = Object.freeze(["request", "pass", "block", "change", "human", "signal"]);
+
 /** The single validator for both vocabulary supply points; other view data stays opaque. */
 export function validateViewConfig(config) {
   if (!record(config)) return;
@@ -69,6 +72,18 @@ export function validateViewConfig(config) {
     for (const [role, path] of Object.entries(config.fields)) {
       if (!["title", "status", "value"].includes(role)) invalid(`fields.${role}`, "unknown field role");
       fieldPath(`fields.${role}`, path);
+    }
+  }
+  if (Object.hasOwn(config, "tones") && config.tones !== null) {
+    const tones = config.tones;
+    if (!record(tones)) invalid("tones", "expected { at, kinds } or null");
+    for (const key of Object.keys(tones)) {
+      if (key !== "at" && key !== "kinds") invalid(`tones.${key}`, "unknown tones key");
+    }
+    fieldPath("tones.at", tones.at);
+    if (!record(tones.kinds)) invalid("tones.kinds", "expected a kind-to-tone record");
+    for (const [kind, tone] of Object.entries(tones.kinds)) {
+      if (!TONES.includes(tone)) invalid(`tones.kinds.${kind}`, `expected one of ${TONES.map(name => JSON.stringify(name)).join(", ")}`);
     }
   }
 }

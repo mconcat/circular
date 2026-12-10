@@ -1,5 +1,7 @@
 pub(crate) mod edge_depths;
+pub(crate) mod pipeline_roots;
 pub(crate) mod records;
+pub(crate) mod session_signal;
 use crate::daemon::declaration::malformed;
 use crate::daemon::ledger;
 use crate::daemon::session::{SUBSCRIBE_ACK, SUBSCRIPTION_ENDED, SUBSCRIPTION_FRAME, answer_with};
@@ -10,18 +12,19 @@ use circular_core::{Boundary, Ceilings, Value};
 use circular_protocol::Partition;
 use circular_protocol::declaration_payload::{Accepted, CommandResult, decode_scope_identity};
 use circular_protocol::rejection_code::RejectionReason;
+#[cfg(test)]
+use circular_protocol::subscription_payload::decode_credit;
 use circular_protocol::subscription_payload::{
     FrameOrigin, SubscriptionEndReason, SubscriptionEnded, SubscriptionFrame,
 };
-#[cfg(test)]
-use circular_protocol::subscription_payload::{decode_credit, decode_subscribe};
 use circular_protocol::{
     CreditBalance, DeliveryDiscipline, EnvelopeHeader, INITIAL_PROTOCOL_VERSION, PositiveCredit,
     PositiveFrameCount, SubscriptionAction, SubscriptionEndReason as FsmEndReason, SubscriptionFsm,
     SubscriptionTerminationDomain,
 };
-use circular_transport::{LocalByteStream, OwnerLocalChannelId, write_envelope};
+use circular_transport::{LocalByteStream, OwnerLocalChannelId, SessionIoError, write_envelope};
 use engine::authoring_assembly::ledger as authoring;
+use std::sync::Arc;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct FrameCredits(pub(crate) u32);
@@ -68,6 +71,7 @@ fn credit_flow(anchor: u64) -> FlowFsm {
 }
 
 pub(crate) struct Subscription {
+    diagnostics: crate::daemon::session::Output,
     pub(crate) source: SubscriptionSource,
     flow: FlowFsm,
     correlation: u32,
@@ -81,6 +85,12 @@ impl Subscription {
 }
 
 pub(crate) enum SubscriptionSource {
+    PipelineRoots {
+        feed: pipeline_roots::Feed,
+    },
+    SessionSignal {
+        feed: session_signal::Feed,
+    },
     Records {
         reader: records::Records,
     },
@@ -104,8 +114,7 @@ pub(crate) enum SubscriptionSource {
 
 #[derive(Clone)]
 pub(crate) struct AuthoringPosition {
-    next_index: usize,
-    fold: authoring::AuthoringState,
+    fold: Arc<crate::kernel::edit::Reading>,
 }
 
 impl Drop for Subscription {
@@ -118,6 +127,15 @@ impl Drop for Subscription {
 pub(crate) struct Subscriptions(std::collections::BTreeMap<u32, Subscription>);
 
 impl Subscriptions {
+    pub(crate) fn bind_output(
+        &mut self,
+        correlation: u32,
+        output: &crate::daemon::session::Output,
+    ) {
+        if let Some(subscription) = self.0.get_mut(&correlation) {
+            subscription.diagnostics = output.clone();
+        }
+    }
     pub(crate) fn contains(&self, correlation: u32) -> bool {
         self.0.contains_key(&correlation)
     }
@@ -135,15 +153,19 @@ impl Subscriptions {
         result
     }
 
-    pub(crate) fn each(&mut self, mut use_slot: impl FnMut(&mut Option<Subscription>)) -> Vec<u32> {
+    pub(crate) fn each(
+        &mut self,
+        mut use_slot: impl FnMut(&mut Option<Subscription>) -> Result<(), SessionIoError>,
+    ) -> Result<Vec<u32>, SessionIoError> {
         let correlations: Vec<u32> = self.0.keys().copied().collect();
-        correlations
-            .into_iter()
-            .filter(|correlation| {
-                self.slot(*correlation, &mut use_slot);
-                !self.contains(*correlation)
-            })
-            .collect()
+        let mut ended = Vec::new();
+        for correlation in correlations {
+            self.slot(correlation, &mut use_slot)?;
+            if !self.contains(correlation) {
+                ended.push(correlation);
+            }
+        }
+        Ok(ended)
     }
 
     #[cfg(test)]
@@ -161,34 +183,20 @@ pub(crate) fn answer_subscription(
     stream: &mut impl circular_transport::LocalByteStream<Error = std::io::Error>,
     header: EnvelopeHeader,
     result: CommandResult,
-) {
-    answer_with(stream, header, SUBSCRIBE_ACK, result);
+) -> Result<(), circular_transport::SessionIoError> {
+    answer_with(stream, header, SUBSCRIBE_ACK, result)
 }
 
-#[cfg(test)]
-pub(crate) fn subscribe(
-    payload: &[u8],
-    correlation: u32,
-    server: Option<&ledger::ServerRead>,
-    authoring: &authoring::AuthoringState,
-    retained: &crate::daemon::authoring_store::RetainedCommits,
-    live: &mut Option<Subscription>,
-    lens: Option<&crate::daemon::replay::ReplayLens>,
-) -> CommandResult {
-    match decode_subscribe(payload, Ceilings::for_boundary(Boundary::Wire)) {
-        Ok(open) => subscribe_decoded(open, correlation, server, authoring, retained, live, lens),
-        Err(rejection) => malformed(format!("{rejection:?}")),
-    }
-}
-
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn subscribe_decoded(
     open: circular_protocol::subscription_payload::Subscribe,
     correlation: u32,
     server: Option<&ledger::ServerRead>,
     authoring: &authoring::AuthoringState,
-    retained: &crate::daemon::authoring_store::RetainedCommits,
+    retained: &crate::kernel::edit::History,
     live: &mut Option<Subscription>,
     lens: Option<&crate::daemon::replay::ReplayLens>,
+    project: [u8; 32],
 ) -> CommandResult {
     let Some(target) = crate::daemon::subscription_catalog::resolve(&open.target) else {
         return CommandResult::Rejected(RejectionReason::Unresolved.reject(
@@ -214,22 +222,31 @@ pub(crate) fn subscribe_decoded(
             RejectionReason::Unresolved
                 .reject(
                     Partition::Subscription,
-                    "the stream this replay reads is no longer held".to_owned(),
+                    "the stream used by this replay is no longer available".to_owned(),
                 )
-                .hint("end the replay and start one from a held checkpoint".to_owned()),
+                .hint(
+                    "end the replay and start one from a timeline.at coordinate of the held stream"
+                        .to_owned(),
+                ),
         )),
     };
     match (target, server) {
+        (SubscriptionTarget::PipelineRoots, _) => {
+            return CommandResult::Rejected(RejectionReason::TargetMismatch.reject(
+                Partition::Subscription,
+                "pipeline.roots requires a daemon session",
+            ));
+        }
         (SubscriptionTarget::Records, _) => {
             unreachable!("the state journal target is answered by the session port")
         }
-        (SubscriptionTarget::EdgeDepths, _) => {
+        (SubscriptionTarget::EdgeDepths | SubscriptionTarget::SessionSignal, _) => {
             unreachable!("the members' target is answered by the session port")
         }
         (SubscriptionTarget::AuthoringCommits, _) if open.lens.is_some() => {
             CommandResult::Rejected(RejectionReason::Malformed.reject(
                 Partition::Subscription,
-                format!("{AUTHORING_COMMITS_TARGET} does not read under a replay lens"),
+                format!("{AUTHORING_COMMITS_TARGET} does not support a replay lens"),
             ))
         }
         (SubscriptionTarget::ActorEvents, server) => {
@@ -243,6 +260,7 @@ pub(crate) fn subscribe_decoded(
                 })
                 .map(|lens| lens.position().clone());
             *live = Some(Subscription {
+                diagnostics: Default::default(),
                 source: crate::daemon::subscription::SubscriptionSource::ActorEvents {
                     next: mark,
                     opened,
@@ -259,6 +277,7 @@ pub(crate) fn subscribe_decoded(
                 Err(rejected) => return rejected,
             };
             *live = Some(Subscription {
+                diagnostics: Default::default(),
                 source: crate::daemon::subscription::SubscriptionSource::DisplayFrames {
                     next: mark,
                 },
@@ -269,10 +288,16 @@ pub(crate) fn subscribe_decoded(
             CommandResult::Accepted(Accepted::Nothing)
         }
         (SubscriptionTarget::AuthoringCommits, _) => {
-            let (scope, after) = match authoring_commit_args(open.args) {
+            let (scope, after, after_project) = match authoring_commit_args(open.args) {
                 Ok(args) => args,
                 Err(message) => return malformed(message),
             };
+            if after_project != project {
+                let reason = RejectionReason::ForeignPipeline;
+                return CommandResult::Rejected(
+                    reason.reject(Partition::Subscription, reason.message()),
+                );
+            }
             if after > authoring.cursor() {
                 return CommandResult::Rejected(RejectionReason::Malformed.reject(
                     Partition::Subscription,
@@ -288,24 +313,26 @@ pub(crate) fn subscribe_decoded(
                     format!("{AUTHORING_COMMITS_TARGET} target scope does not exist"),
                 ));
             }
-            let published = authoring.commit_count();
+            let published =
+                usize::try_from(authoring.cursor()).expect("edit cursor fits the retained index");
             let first_retained = if published == 0 {
                 authoring.cursor().saturating_add(1)
             } else {
-                retained
-                    .first_cursor()
-                    .unwrap_or_else(|| authoring.cursor().saturating_add(1))
+                1
             };
             let reset_floor = (after.saturating_add(1) < first_retained).then_some(first_retained);
             let next_index = retained.index_after(after).min(published);
-            let fold = match retained.state_before(next_index) {
+            let fold = match retained.reading_at(next_index as u64) {
                 Ok(fold) => fold,
                 Err(message) => return malformed(message),
             };
             *live = Some(Subscription {
+                diagnostics: Default::default(),
                 source: crate::daemon::subscription::SubscriptionSource::AuthoringCommits {
                     scope,
-                    position: AuthoringPosition { next_index, fold },
+                    position: AuthoringPosition {
+                        fold: Arc::new(fold),
+                    },
                     live_cut: authoring.cursor(),
                     reset_floor,
                 },
@@ -331,9 +358,12 @@ fn feed_mark(
             RejectionReason::Unresolved
                 .reject(
                     Partition::Subscription,
-                    "the stream this replay reads is no longer held".to_owned(),
+                    "the stream used by this replay is no longer available".to_owned(),
                 )
-                .hint("end the replay and start one from a held checkpoint".to_owned()),
+                .hint(
+                    "end the replay and start one from a timeline.at coordinate of the held stream"
+                        .to_owned(),
+                ),
         )),
     }
 }
@@ -349,13 +379,13 @@ pub(crate) fn end_lens_feeds(
     subscriptions: &mut Subscriptions,
     lens: u32,
     moved: LensMove,
-) -> Vec<u32> {
+) -> Result<Vec<u32>, SessionIoError> {
     subscriptions.each(|live| {
         if live.as_ref().and_then(Subscription::lens) != Some(lens) {
-            return;
+            return Ok(());
         }
-        if records::end_for_lens(stream, live, moved) {
-            return;
+        if records::end_for_lens(stream, live, moved)? {
+            return Ok(());
         }
         let Some(Subscription {
             source:
@@ -366,7 +396,7 @@ pub(crate) fn end_lens_feeds(
             ..
         }) = live.as_mut()
         else {
-            return;
+            return Ok(());
         };
         let correlation = *correlation;
         let (fsm, reason, anchor) = match moved {
@@ -394,8 +424,9 @@ pub(crate) fn end_lens_feeds(
                 code: RejectionReason::Unresolved.number_in(Partition::Subscription),
                 anchor: anchor.to_be_bytes().to_vec(),
             },
-        );
+        )?;
         *live = None;
+        Ok(())
     })
 }
 
@@ -405,11 +436,12 @@ fn authoring_commit_args(
     (
         Vec<circular_protocol::declaration_payload::ScopeSegment>,
         u64,
+        [u8; 32],
     ),
     String,
 > {
     let Value::Object(object) = args else {
-        return Err(format!("{AUTHORING_COMMITS_TARGET} args are not an object"));
+        return Err(format!("Pass an object to {AUTHORING_COMMITS_TARGET}"));
     };
     let mut fields = object.into_map();
     let after = match fields.remove("after") {
@@ -422,6 +454,17 @@ fn authoring_commit_args(
         }
         None => return Err(format!("{AUTHORING_COMMITS_TARGET}.after is absent")),
     };
+    let project = match fields.remove("project") {
+        Some(Value::Bytes(bytes)) => <[u8; 32]>::try_from(bytes.as_slice()).map_err(|_| {
+            format!("{AUTHORING_COMMITS_TARGET}.project is not the 32-byte project of a pipeline")
+        })?,
+        Some(_) => {
+            return Err(format!(
+                "{AUTHORING_COMMITS_TARGET}.project is not the 32-byte project of a pipeline"
+            ));
+        }
+        None => return Err(format!("{AUTHORING_COMMITS_TARGET}.project is absent")),
+    };
     let scope = decode_scope_identity(
         fields
             .remove("scope")
@@ -433,29 +476,32 @@ fn authoring_commit_args(
             "{AUTHORING_COMMITS_TARGET} has an unknown argument {unknown:?}"
         ));
     }
-    Ok((scope, after))
+    Ok((scope, after, project))
 }
 
+#[derive(Debug)]
+enum FrameFailure {
+    Closed,
+    Rejected(RejectionReason),
+    Transport(SessionIoError),
+}
 fn write_subscription_frame_at(
     stream: &mut impl LocalByteStream<Error = std::io::Error>,
     correlation: u32,
     frame: &SubscriptionFrame,
     flow: &mut FlowFsm,
     anchor: u64,
-) -> bool {
-    let Ok(encoded) = frame.encode(Ceilings::for_boundary(Boundary::Wire)) else {
-        return false;
-    };
+) -> Result<bool, FrameFailure> {
+    let encoded = frame
+        .encode(Ceilings::for_boundary(Boundary::Wire))
+        .map_err(|_| FrameFailure::Rejected(RejectionReason::QueryResultEncodingFailed))?;
     let mut next_flow = flow.clone();
     match next_flow.observe(anchor) {
         Ok(SubscriptionAction::Emit) => {}
-        Ok(SubscriptionAction::Backpressured) => return false,
-        Err(reason) => {
-            eprintln!("circular-daemon: subscription frame transition rejected: {reason:?}");
-            return false;
-        }
+        Ok(SubscriptionAction::Backpressured) => return Ok(false),
+        Err(_) => return Err(FrameFailure::Closed),
     }
-    if write_envelope(
+    write_envelope(
         stream,
         OwnerLocalChannelId::new(1),
         INITIAL_PROTOCOL_VERSION,
@@ -463,29 +509,84 @@ fn write_subscription_frame_at(
         correlation,
         &encoded,
     )
-    .is_err()
-    {
-        return false;
-    }
+    .map_err(FrameFailure::Transport)?;
     *flow = next_flow;
-    true
+    Ok(true)
+}
+
+fn withdraw_subscription(
+    stream: &mut impl LocalByteStream<Error = std::io::Error>,
+    flow: &mut FlowFsm,
+    correlation: u32,
+    reason: RejectionReason,
+    records: Option<&records::Records>,
+) -> Result<PumpResult, SessionIoError> {
+    if matches!(
+        flow.phase(),
+        circular_protocol::SubscriptionPhase::Closed(_)
+    ) {
+        return Ok(PumpResult::Ended);
+    }
+    let code = reason.number_in(Partition::Subscription);
+    flow.end(FsmEndReason::Withdrawn, code as u16)
+        .expect("an installed subscription has opened and can be withdrawn");
+    write_flow_end(
+        stream,
+        flow,
+        correlation,
+        SubscriptionEndReason::Withdrawn,
+        code,
+        records,
+    )?;
+    Ok(PumpResult::Ended)
+}
+
+fn write_flow_end(
+    stream: &mut impl LocalByteStream<Error = std::io::Error>,
+    flow: &FlowFsm,
+    correlation: u32,
+    reason: SubscriptionEndReason,
+    code: u32,
+    records: Option<&records::Records>,
+) -> Result<(), SessionIoError> {
+    let circular_protocol::SubscriptionPhase::Closed(termination) = flow.phase() else {
+        unreachable!("end closed the flow")
+    };
+    let anchor = match records {
+        Some(reader) => reader.encoded_cursor()?,
+        None => termination.last_anchor().to_be_bytes().to_vec(),
+    };
+    write_subscription_end_at(
+        stream,
+        correlation,
+        &SubscriptionEnded {
+            reason,
+            code,
+            anchor,
+        },
+    )
 }
 
 fn write_subscription_end_at(
     stream: &mut impl LocalByteStream<Error = std::io::Error>,
     correlation: u32,
     ended: &SubscriptionEnded,
-) {
-    if let Ok(encoded) = ended.encode(Ceilings::for_boundary(Boundary::Wire)) {
-        let _ = write_envelope(
-            stream,
-            OwnerLocalChannelId::new(1),
-            INITIAL_PROTOCOL_VERSION,
-            SUBSCRIPTION_ENDED,
-            correlation,
-            &encoded,
-        );
-    }
+) -> Result<(), SessionIoError> {
+    let encoded = ended
+        .encode(Ceilings::for_boundary(Boundary::Wire))
+        .map_err(ending_encoding_error)?;
+    write_envelope(
+        stream,
+        OwnerLocalChannelId::new(1),
+        INITIAL_PROTOCOL_VERSION,
+        SUBSCRIPTION_ENDED,
+        correlation,
+        &encoded,
+    )
+}
+
+fn ending_encoding_error(error: circular_core::CodecError) -> SessionIoError {
+    SessionIoError::Io(std::io::Error::new(std::io::ErrorKind::InvalidData, error))
 }
 
 #[cfg(test)]
@@ -507,7 +608,7 @@ pub(crate) fn grant_credit(
     let Some(subscription) = live.as_mut() else {
         return CommandResult::Rejected(RejectionReason::Unresolved.reject(
             Partition::Subscription,
-            "this correlation names no live subscription".to_owned(),
+            "there is no live subscription for this correlation".to_owned(),
         ));
     };
     let flow = &mut subscription.flow;
@@ -527,6 +628,7 @@ struct PreparedFrames<C> {
     pending: u64,
     scanned_to: Option<C>,
     reset: Option<(u64, u64)>,
+    failure: Option<RejectionReason>,
 }
 
 impl<C> Default for PreparedFrames<C> {
@@ -536,6 +638,7 @@ impl<C> Default for PreparedFrames<C> {
             pending: 0,
             scanned_to: None,
             reset: None,
+            failure: None,
         }
     }
 }
@@ -570,6 +673,24 @@ pub(crate) fn after(surface: circular_store::SurfaceSequence) -> circular_store:
     )
 }
 
+fn feed_read_rejection(error: &circular_store::SqliteJournalError) -> RejectionReason {
+    use circular_store::SqliteJournalError as E;
+    match error {
+        E::UnsupportedJournalFormat { .. }
+        | E::UnsupportedRecordFormat { .. }
+        | E::WrongApplicationId { .. }
+        | E::UnsupportedSchema { .. }
+        | E::SchemaObjects { .. }
+        | E::Integrity { .. }
+        | E::MetadataRows { .. }
+        | E::MetadataSequenceMismatch { .. }
+        | E::SequenceOutOfRange(_)
+        | E::SequenceGap { .. }
+        | E::PayloadChecksum { .. } => RejectionReason::JournalFormatRejected,
+        _ => RejectionReason::SubscriptionFailed,
+    }
+}
+
 fn prepare_credit_feed(
     server: Option<&ledger::ServerRead>,
     next: circular_store::SurfaceSequence,
@@ -581,7 +702,8 @@ fn prepare_credit_feed(
         circular_store::SurfaceSequence,
         usize,
         Option<(Option<&ledger::ReadBound>, &ledger::ReadBound)>,
-    ) -> Result<ledger::LiveFeedPage, String>,
+    ) -> Result<ledger::LiveFeedPage, circular_store::SqliteJournalError>,
+    diagnostics: &crate::daemon::session::Output,
 ) -> PreparedFrames<circular_store::SurfaceSequence> {
     let Some(standing) = server else {
         return PreparedFrames::default();
@@ -599,8 +721,13 @@ fn prepare_credit_feed(
     let page = match feed(standing, next, limit, bound) {
         Ok(page) => page,
         Err(error) => {
-            eprintln!("circular-daemon: subscription feed read failed: {error}");
-            return PreparedFrames::default();
+            diagnostics.send(format!(
+                "circular-daemon: subscription feed read failed: {error}"
+            ));
+            return PreparedFrames {
+                failure: Some(feed_read_rejection(&error)),
+                ..PreparedFrames::default()
+            };
         }
     };
     let pending = page.pending;
@@ -633,7 +760,8 @@ fn prepare_authoring(
     reset_floor: Option<u64>,
     limit: usize,
     authoring: &authoring::AuthoringState,
-    retained: &crate::daemon::authoring_store::RetainedCommits,
+    retained: &crate::kernel::edit::History,
+    diagnostics: &crate::daemon::session::Output,
 ) -> PreparedFrames<AuthoringPosition> {
     if let Some(floor) = reset_floor {
         return PreparedFrames {
@@ -641,95 +769,111 @@ fn prepare_authoring(
             ..PreparedFrames::default()
         };
     }
-    let published = authoring.commit_count();
-    let column = retained.values(position.next_index, published);
-    let read = |value: Result<circular_core::Value, String>| {
-        value.and_then(|value| {
-            authoring::DurableCommit::from_journal_entry(value.clone())
-                .map(|commit| (value, commit))
-                .map_err(|rejection| rejection.to_string())
-        })
-    };
+    let published =
+        usize::try_from(authoring.cursor()).expect("edit cursor fits the retained index");
+    let mut reading = position.fold.as_ref().clone();
+    let mut prepared = PreparedFrames::default();
     let mut count = 0;
-    for value in &column {
-        let Ok((_, commit)) = read(value.clone()) else {
-            break;
+    let mut retired = false;
+    let mut scanned = false;
+    let mut encoding_failure = None;
+    while !retired {
+        let read = retained
+            .next_edit(&mut reading, published as u64)
+            .and_then(|delta| {
+                delta
+                    .map(|delta| {
+                        let commit = reading
+                            .state()?
+                            .last_commit()
+                            .ok_or("accepted edit has no terminal commit")?;
+                        Ok((delta, commit))
+                    })
+                    .transpose()
+            });
+        let (delta, commit) = match read {
+            Ok(Some(read)) => read,
+            Ok(None) => break,
+            Err(reason) => {
+                diagnostics.send(format!(
+                    "circular-daemon: retained authoring commit is unreadable: {reason}"
+                ));
+                return PreparedFrames {
+                    failure: Some(RejectionReason::JournalFormatRejected),
+                    ..PreparedFrames::default()
+                };
+            }
         };
-        if commit.affects_scope(scope) {
+        let affects_scope = commit.affects_scope(scope);
+        if affects_scope {
             count += 1;
-            if commit.retires_scope(scope) {
-                break;
-            }
+            retired = commit.retires_scope(scope);
         }
-    }
-    let mut prepared = PreparedFrames {
-        pending: count,
-        ..Default::default()
-    };
-    let mut index = position.next_index;
-    let mut scanned: Option<authoring::AuthoringState> = None;
-    for value in column {
-        if prepared.frames.len() >= limit {
-            break;
-        }
-        let (value, commit) = match read(value) {
-            Ok(read) => read,
-            Err(reason) => {
-                eprintln!("circular-daemon: retained authoring epoch is unreadable: {reason}");
-                scanned = None;
-                break;
-            }
-        };
-        let base = scanned.take().unwrap_or_else(|| position.fold.clone());
-        let (next, delta) = match authoring::AuthoringState::fold_journal_entry(Some(base), value) {
-            Ok(folded) => folded,
-            Err(reason) => {
-                eprintln!("circular-daemon: retained authoring epoch does not fold: {reason}");
-                break;
-            }
-        };
-        index += 1;
-        if !commit.affects_scope(scope) {
-            scanned = Some(next);
+        if prepared.frames.len() >= limit || encoding_failure.is_some() {
             continue;
         }
-        let payload = match next
-            .delta_rows(&delta, scope)
-            .and_then(|delta| commit.frame_value(delta))
-        {
-            Ok(payload) => payload,
+        if !affects_scope {
+            scanned = true;
+            continue;
+        }
+        let frame = match reading.state().and_then(|state| {
+            state
+                .current_plan()
+                .and_then(|plan| {
+                    commit.frame(
+                        &plan,
+                        &delta,
+                        scope,
+                        0,
+                        if commit.cursor <= live_cut {
+                            FrameOrigin::Retained
+                        } else {
+                            FrameOrigin::Live
+                        },
+                    )
+                })
+                .map_err(|rejection| rejection.to_string())
+        }) {
+            Ok(frame) => frame,
             Err(reason) => {
-                eprintln!("circular-daemon: authoring commit frame did not encode: {reason}");
-                break;
+                encoding_failure = Some(reason);
+                continue;
             }
         };
-        let retires_scope = commit.retires_scope(scope);
         prepared.frames.push(PreparedFrame {
-            frame: SubscriptionFrame::Credit {
-                pending_after: count - prepared.frames.len() as u64 - 1,
-                origin: if commit.cursor <= live_cut {
-                    FrameOrigin::Retained
-                } else {
-                    FrameOrigin::Live
-                },
-                payload,
-            },
+            frame,
             anchor: commit.cursor,
             next_cursor: AuthoringPosition {
-                next_index: index,
-                fold: next.clone(),
+                fold: Arc::new(reading.clone()),
             },
-            retires_scope,
+            retires_scope: retired,
         });
-        scanned = Some(next);
-        if retires_scope {
-            break;
+        scanned = true;
+    }
+    if let Some(reason) = encoding_failure {
+        diagnostics.send(format!(
+            "circular-daemon: authoring commit frame did not encode: {reason}"
+        ));
+        prepared.failure = Some(RejectionReason::QueryResultEncodingFailed);
+    }
+    prepared.pending = count;
+    for (offset, frame) in prepared.frames.iter_mut().enumerate() {
+        if let SubscriptionFrame::Credit { pending_after, .. } = &mut frame.frame {
+            *pending_after = count - offset as u64 - 1;
         }
     }
-    prepared.scanned_to = scanned.map(|fold| AuthoringPosition {
-        next_index: index,
-        fold,
-    });
+    if scanned && prepared.failure.is_none() {
+        prepared.scanned_to = if prepared.frames.len() >= limit || retired {
+            prepared
+                .frames
+                .last()
+                .map(|frame| frame.next_cursor.clone())
+        } else {
+            Some(AuthoringPosition {
+                fold: Arc::new(reading),
+            })
+        };
+    }
     prepared
 }
 
@@ -741,7 +885,10 @@ fn pump_prepared<C>(
     flow: &mut FlowFsm,
     correlation: u32,
     prepared: PreparedFrames<C>,
-) -> PumpResult {
+) -> Result<PumpResult, SessionIoError> {
+    if let Some(reason) = prepared.failure {
+        return withdraw_subscription(stream, flow, correlation, reason, None);
+    }
     let mut remaining = prepared.pending;
     if let Some((floor, anchor)) = prepared.reset {
         let _ = flow.end(
@@ -760,12 +907,19 @@ fn pump_prepared<C>(
                 code: RejectionReason::Unresolved.number_in(Partition::Subscription),
                 anchor: anchor.to_be_bytes().to_vec(),
             },
-        );
-        return PumpResult::Ended;
+        )?;
+        return Ok(PumpResult::Ended);
     }
     for pending in prepared.frames {
-        if !write_subscription_frame_at(stream, correlation, &pending.frame, flow, pending.anchor) {
-            return PumpResult::Open { pending: remaining };
+        match write_subscription_frame_at(stream, correlation, &pending.frame, flow, pending.anchor)
+        {
+            Ok(true) => {}
+            Ok(false) => return Ok(PumpResult::Open { pending: remaining }),
+            Err(FrameFailure::Rejected(reason)) => {
+                return withdraw_subscription(stream, flow, correlation, reason, None);
+            }
+            Err(FrameFailure::Closed) => return Ok(PumpResult::Ended),
+            Err(FrameFailure::Transport(error)) => return Err(error),
         }
         remaining -= 1;
         *cursor = pending.next_cursor;
@@ -786,25 +940,22 @@ fn pump_prepared<C>(
                     code: RejectionReason::Unresolved.number_in(Partition::Subscription),
                     anchor: pending.anchor.to_be_bytes().to_vec(),
                 },
-            );
-            return PumpResult::Ended;
+            )?;
+            return Ok(PumpResult::Ended);
         }
     }
     if let Some(scanned_to) = prepared.scanned_to {
         *cursor = scanned_to;
     }
-    PumpResult::Open { pending: remaining }
+    Ok(PumpResult::Open { pending: remaining })
 }
 
-pub(crate) fn pump_subscription(
+/// These owned feeds have no journal cursor and read no journal. `pipeline.roots`
+/// reads what each root published (its execution and System's own fold projection).
+pub(crate) fn pump_unrecorded(
     stream: &mut impl LocalByteStream<Error = std::io::Error>,
     live: &mut Option<Subscription>,
-    server: Option<&ledger::ServerRead>,
-    authoring: &authoring::AuthoringState,
-    retained: &crate::daemon::authoring_store::RetainedCommits,
-    records: &records::Sources,
-    lens: Option<&crate::daemon::replay::ReplayLens>,
-) -> u64 {
+) -> Result<Option<u64>, SessionIoError> {
     let Some(Subscription {
         source,
         flow,
@@ -812,7 +963,44 @@ pub(crate) fn pump_subscription(
         ..
     }) = live.as_mut()
     else {
-        return 0;
+        return Ok(Some(0));
+    };
+    let result = match source {
+        SubscriptionSource::PipelineRoots { feed } => {
+            pipeline_roots::pump(stream, feed, flow, *correlation)
+        }
+        SubscriptionSource::EdgeDepths { feed } => {
+            edge_depths::pump(stream, feed, flow, *correlation)
+        }
+        SubscriptionSource::SessionSignal { feed } => {
+            session_signal::pump(stream, feed, flow, *correlation)
+        }
+        _ => return Ok(None),
+    }?;
+    Ok(Some(result.finish(live)))
+}
+
+pub(crate) fn pump_subscription(
+    stream: &mut impl LocalByteStream<Error = std::io::Error>,
+    live: &mut Option<Subscription>,
+    server: Option<&ledger::ServerRead>,
+    authoring: &authoring::AuthoringState,
+    retained: &crate::kernel::edit::History,
+    records: &records::Sources,
+    lens: Option<&crate::daemon::replay::ReplayLens>,
+) -> Result<u64, SessionIoError> {
+    if let Some(pending) = pump_unrecorded(stream, live)? {
+        return Ok(pending);
+    }
+    let Some(Subscription {
+        source,
+        flow,
+        correlation,
+        diagnostics,
+        ..
+    }) = live.as_mut()
+    else {
+        return Ok(0);
     };
     let result = match source {
         SubscriptionSource::Records { reader } => {
@@ -826,6 +1014,7 @@ pub(crate) fn pump_subscription(
                 lens,
                 opened.as_ref(),
                 ledger::ServerRead::actor_events_feed_within,
+                diagnostics,
             );
             pump_prepared(stream, next, flow, *correlation, prepared)
         }
@@ -837,11 +1026,14 @@ pub(crate) fn pump_subscription(
                 lens,
                 None,
                 ledger::ServerRead::display_frames_feed_within,
+                diagnostics,
             );
             pump_prepared(stream, next, flow, *correlation, prepared)
         }
-        SubscriptionSource::EdgeDepths { feed } => {
-            edge_depths::pump(stream, feed, flow, *correlation)
+        SubscriptionSource::PipelineRoots { .. }
+        | SubscriptionSource::EdgeDepths { .. }
+        | SubscriptionSource::SessionSignal { .. } => {
+            unreachable!("owned feed already pumped")
         }
         SubscriptionSource::AuthoringCommits {
             scope,
@@ -857,26 +1049,48 @@ pub(crate) fn pump_subscription(
                 flow.credit().0 as usize,
                 authoring,
                 retained,
+                diagnostics,
             );
             pump_prepared(stream, position, flow, *correlation, prepared)
         }
-    };
-    result.finish(live)
+    }?;
+    Ok(result.finish(live))
 }
 
-pub(crate) fn unsubscribe_live(live: &mut Option<Subscription>) -> CommandResult {
+pub(crate) fn unsubscribe_live(
+    stream: &mut impl LocalByteStream<Error = std::io::Error>,
+    live: &mut Option<Subscription>,
+) -> Result<CommandResult, SessionIoError> {
+    let answer = unsubscribe_flow(live);
+    if matches!(answer, CommandResult::Accepted(_))
+        && let Some(subscription) = live.take()
+    {
+        let records = match &subscription.source {
+            SubscriptionSource::Records { reader } => Some(reader),
+            _ => None,
+        };
+        write_flow_end(
+            stream,
+            &subscription.flow,
+            subscription.correlation,
+            SubscriptionEndReason::ByClient,
+            0,
+            records,
+        )?;
+    }
+    Ok(answer)
+}
+
+fn unsubscribe_flow(live: &mut Option<Subscription>) -> CommandResult {
     let Some(subscription) = live.as_mut() else {
         return CommandResult::Rejected(RejectionReason::Unresolved.reject(
             Partition::Subscription,
-            "this correlation names no live subscription".to_owned(),
+            "there is no live subscription for this correlation".to_owned(),
         ));
     };
     let flow = &mut subscription.flow;
     match flow.unsubscribe(0) {
-        Ok(()) => {
-            *live = None;
-            CommandResult::Accepted(Accepted::Nothing)
-        }
+        Ok(()) => CommandResult::Accepted(Accepted::Nothing),
         Err(reason) => CommandResult::Rejected(RejectionReason::Unresolved.reject(
             Partition::Subscription,
             format!("unsubscribe transition rejected: {reason:?}"),

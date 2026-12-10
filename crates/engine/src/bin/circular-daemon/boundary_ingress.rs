@@ -1,133 +1,14 @@
-struct InjectionCustody {
-    ledger: InjectionLedger<PlanExportKey, circular_runtime::ExternalOrigin, (), (), u64>,
-    sequence: u64,
-}
-impl InjectionCustody {
-    fn new() -> Self {
-        Self {
-            ledger: InjectionLedger::new(std::num::NonZeroUsize::new(usize::MAX).unwrap()),
-            sequence: 0,
-        }
-    }
-}
-
-struct MountBinding {
-    emitter: circular_plan::NamedActorId,
-    outlet: circular_plan::PortId,
-    declared: Option<circular_actors::GroundShape>,
-    input: crate::kernel::system::Entrance,
-}
-
-struct MountEntrance {
-    binding: Result<MountBinding, String>,
-    custody: Arc<Mutex<InjectionCustody>>,
-}
-
-#[derive(Clone, Default)]
-pub(crate) struct MountEntrances(Arc<BTreeMap<PlanExportKey, Arc<MountEntrance>>>);
-
-impl MountEntrances {
-    fn activate(
-        previous: &Self,
-        plan: &AuthoredProjection,
-        ports: &engine::ResolvedRevisionPorts,
-        pipeline: &crate::kernel::system::Pipeline,
-    ) -> Self {
-        let custody = |address: &PlanExportKey| {
-            previous.0.get(address).map_or_else(
-                || Arc::new(Mutex::new(InjectionCustody::new())),
-                |old| old.custody.clone(),
-            )
-        };
-        let mut entrances = BTreeMap::new();
-        fold_projection::<()>(plan, |layer| {
-            let scope = layer.scope();
-            for (name, export) in layer.exports() {
-                let address = PlanExportKey {
-                    scope: circular_runtime::product_identity::wire_scope(scope),
-                    local: name.name().as_str().to_owned(),
-                };
-                let binding = if export.request_boundary_ref().is_none() {
-                    Err(format!(
-                        "export `{address}` has no request role bound — there is no injection destination"
-                    ))
-                } else {
-                    match ports.request(scope, name) {
-                        None => Err(format!(
-                            "admitted revision has no resolved request mount: {address}"
-                        )),
-                        Some(RequestExportIngress::BoundarySource { emitter, outlet }) => {
-                            match pipeline.entrance(emitter) {
-                                Ok(Some(input)) => Ok(MountBinding {
-                                    declared: ports.shape(emitter, outlet, false).ok().flatten(),
-                                    input,
-                                    emitter: emitter.clone(),
-                                    outlet: outlet.clone(),
-                                }),
-                                Ok(None) => Err(format!(
-                                    "the request boundary of `{address}` is not standing"
-                                )),
-                                Err(_) => Err("the actor kernel stopped".to_owned()),
-                            }
-                        }
-                    }
-                };
-                entrances.insert(
-                    address.clone(),
-                    Arc::new(MountEntrance {
-                        binding,
-                        custody: custody(&address),
-                    }),
-                );
-            }
-        });
-        for (address, old) in previous.0.iter() {
-            entrances.entry(address.clone()).or_insert_with(|| {
-                Arc::new(MountEntrance {
-                    binding: Err(NOT_IN_EXPORT_SECTION.to_owned()),
-                    custody: old.custody.clone(),
-                })
-            });
-        }
-        Self(Arc::new(entrances))
-    }
-}
 
 const NOT_IN_EXPORT_SECTION: &str = "not present in this plan's export section";
 
 #[derive(Clone)]
 pub(crate) struct ServerIngress {
-    entrances: MountEntrances,
-    pipeline: crate::kernel::system::Pipeline,
+    pub(crate) diagnostics: crate::diagnostics::Diagnostics,
+    published: Arc<arc_swap::ArcSwap<crate::kernel::system::SystemPublication>>,
     journal: Option<engine::ProductDurableArrivalJournal>,
     limits: crate::daemon::runtime_arrival_retention::RuntimeArrivalLimits,
 }
-impl ServerRun {
-    pub(crate) fn ingress(
-        &self,
-        limits: crate::daemon::runtime_arrival_retention::RuntimeArrivalLimits,
-    ) -> ServerIngress {
-        ServerIngress {
-            entrances: self.entrances.clone(),
-            pipeline: self.pipeline.clone(),
-            journal: self.arrival_journal.clone(),
-            limits,
-        }
-    }
-    fn activate_mount_entrances(&mut self) {
-        self.entrances =
-            MountEntrances::activate(&self.entrances, &self.plan, &self.ports, &self.pipeline);
-    }
-}
 impl ServerRead {
-    pub(crate) fn pause(&self, force: bool) -> Option<crate::kernel::system::Acceptance> {
-        let input = self.input.as_ref()?;
-        Some(input.pipeline.pause(
-            RevisionEpochId::new(self.revisions).expect("standing revision"),
-            force,
-        ))
-    }
-
     pub(crate) fn ingress(&self) -> Option<&ServerIngress> {
         self.input.as_ref()
     }
@@ -143,13 +24,17 @@ impl ServerRead {
         if published.same(&self.store) {
             return None;
         }
-        let through = self.store.end();
+        let through = self.store.end().max(published.origin());
+        let applied = match self.publication().applied {
+            crate::kernel::system::Applied::At(revision) => revision.get(),
+            crate::kernel::system::Applied::NotRestored => return None,
+        };
         let compatible = published.end() >= through
             && (through..published.end()).all(|index| {
                 let Ok(Some(revision)) = published.row_revision(index) else {
                     return false;
                 };
-                revision.get() <= self.revisions
+                revision.get() <= applied
             });
         if !compatible {
             return None;
@@ -161,14 +46,30 @@ impl ServerRead {
 }
 pub(crate) enum IngressRefusal {
     UnknownMount(String),
-    NotAccepting,
+    /// The source owner's closed door carries its reason.
+    NotAccepting(crate::kernel::actor::Closure),
     Storage(String),
+    IdentityConflict,
     OutOfDomain(String),
 }
 
 impl IngressRefusal {
     fn storage(reason: impl Into<String>) -> Self {
         Self::Storage(reason.into())
+    }
+
+    fn of_actor(refusal: crate::kernel::actor::Refusal) -> Self {
+        use crate::kernel::actor::{InjectionFailure, Refusal};
+        match refusal {
+            Refusal::NotAccepting(reason) => Self::NotAccepting(reason),
+            Refusal::BackedUp => Self::NotAccepting(crate::kernel::actor::Closure::Pause),
+            Refusal::Rejected(InjectionFailure::Recording(
+                crate::arrival_commit::ArrivalCommitError::IdentityCarriedDifferentFacts { .. },
+            )) => Self::IdentityConflict,
+            Refusal::Rejected(reason) => {
+                Self::storage(format!("boundary injection was not committed: {reason}"))
+            }
+        }
     }
 }
 
@@ -178,26 +79,32 @@ impl std::fmt::Display for IngressRefusal {
             Self::UnknownMount(reason) | Self::Storage(reason) | Self::OutOfDomain(reason) => {
                 formatter.write_str(reason)
             }
-            Self::NotAccepting => formatter.write_str(
-                "this mount's source owner has recorded a pause and is not accepting input",
+            Self::NotAccepting(reason) => formatter.write_str(reason.rejection().message()),
+            Self::IdentityConflict => formatter.write_str(
+                circular_protocol::rejection_code::RejectionReason::IdempotencyConflict.message(),
             ),
         }
     }
 }
 
+enum MountInput {
+    Inject(ProductPayload, circular_runtime::ExternalOrigin),
+    TypeKeys(Value, crate::harness_session::KeyReply),
+}
+
 impl ServerIngress {
-    pub(crate) fn recorder_stop(
-        &self,
-    ) -> Option<circular_protocol::rejection_code::RejectionReason> {
+    pub(crate) fn recorder_stop(&self) -> Option<engine::ArrivalRecorderStop> {
         self.journal
             .as_ref()
             .and_then(engine::ProductDurableArrivalJournal::recorder_stop)
-            .map(|stop| stop.code())
     }
 
-    fn out_of_domain(binding: &MountBinding, payload: &ProductPayload) -> Option<IngressRefusal> {
+    fn out_of_domain(
+        binding: &crate::kernel::system::MountBinding,
+        payload: &Value,
+    ) -> Option<IngressRefusal> {
         let declared = binding.declared.as_ref()?;
-        if circular_actors::value_inhabits(payload.value(), declared) {
+        if circular_actors::value_inhabits(payload, declared) {
             return None;
         }
         Some(IngressRefusal::OutOfDomain(format!(
@@ -223,79 +130,76 @@ impl ServerIngress {
         payload: ProductPayload,
         origin: circular_runtime::ExternalOrigin,
     ) -> Result<(), IngressRefusal> {
-        let name = mount;
+        self.deliver(mount, MountInput::Inject(payload, origin))
+    }
+
+    pub(crate) fn type_keys(
+        &self,
+        mount: &PlanExportKey,
+        payload: Value,
+        reply: crate::harness_session::KeyReply,
+    ) -> Result<(), IngressRefusal> {
+        self.deliver(mount, MountInput::TypeKeys(payload, reply))
+    }
+
+    fn deliver(&self, mount: &PlanExportKey, input: MountInput) -> Result<(), IngressRefusal> {
         let entrance = self
-            .entrances
-            .0
-            .get(name)
+            .published
+            .load()
+            .mounts
+            .get(mount)
+            .cloned()
             .ok_or_else(|| IngressRefusal::UnknownMount(NOT_IN_EXPORT_SECTION.to_owned()))?;
         let binding = entrance
             .binding
             .as_ref()
             .map_err(|reason| IngressRefusal::UnknownMount(reason.clone()))?;
+        let value = match &input {
+            MountInput::Inject(payload, _) => payload.value(),
+            MountInput::TypeKeys(value, _) => value,
+        };
+        let refusal = Self::out_of_domain(binding, value);
+        let (payload, origin) = match input {
+            MountInput::TypeKeys(payload, reply) => {
+                if let Some(refusal) = refusal {
+                    return Err(refusal);
+                }
+                match payload {
+                    Value::Bytes(bytes) => binding.input.address().type_keys(bytes, reply),
+                    _ => reply.answer(Err(
+                        circular_protocol::rejection_code::RejectionReason::InputNotAccepted,
+                    )),
+                }
+                return Ok(());
+            }
+            MountInput::Inject(payload, origin) => (payload, origin),
+        };
+        let custody = &entrance.custody;
         {
-            let mut custody = entrance
-                .custody
+            let mut custody = custody
                 .lock()
-                .map_err(|_| IngressRefusal::storage("injection custody poisoned"))?;
-            match custody.ledger.begin(name.clone(), origin.clone(), ()) {
-                InjectionLookup::Replayed { .. } => return Ok(()),
-                InjectionLookup::Awaiting { .. } => {
+                .map_err(|_| IngressRefusal::storage("the injection custody lock is poisoned"))?;
+            match custody.begin(mount.clone(), origin.clone()) {
+                InjectionLookup::Started => {}
+                InjectionLookup::Awaiting => {
                     return Err(IngressRefusal::storage(
-                        "injection has not completed durable acceptance",
+                        "an injection with this key is still being processed",
                     ));
                 }
-                InjectionLookup::Exhausted => {
-                    return Err(IngressRefusal::storage(
-                        "process-lifetime injection FSM capacity is exhausted",
-                    ));
-                }
-                InjectionLookup::Started { .. } => {}
             }
         }
-        let committed = match Self::out_of_domain(binding, &payload) {
-            Some(refusal) => {
-                let mut custody = entrance
-                    .custody
-                    .lock()
-                    .map_err(|_| IngressRefusal::storage("injection custody poisoned"))?;
-                custody.ledger.reject(name, &origin);
-                return Err(refusal);
-            }
+        let answered = match refusal {
+            Some(refusal) => Err(refusal),
             None => binding
                 .input
-                .inject(binding.outlet.clone(), payload, origin.clone())
-                .map(|_| ()),
+                .inject(binding.port.clone(), payload, origin.clone())
+                .map(|_| ())
+                .map_err(IngressRefusal::of_actor),
         };
-        let mut custody = entrance
-            .custody
-            .lock()
-            .map_err(|_| IngressRefusal::storage("injection custody poisoned"))?;
-        match committed {
-            Ok(()) => {}
-            Err(crate::kernel::actor::Refusal::NotAccepting) => {
-                custody.ledger.reject(name, &origin);
-                return Err(IngressRefusal::NotAccepting);
-            }
-            Err(crate::kernel::actor::Refusal::Rejected(reason)) => {
-                custody.ledger.reject(name, &origin);
-                return Err(IngressRefusal::storage(format!(
-                    "boundary injection was not committed: {reason}"
-                )));
-            }
-        }
-        let next = custody
-            .sequence
-            .checked_add(1)
-            .ok_or_else(|| IngressRefusal::storage("injection acceptance sequence is exhausted"))?;
         custody
-            .ledger
-            .complete(name, &origin, (), next)
-            .map_err(|error| {
-                IngressRefusal::storage(format!("injection FSM completion failed: {error:?}"))
-            })?;
-        custody.sequence = next;
-        drop(custody);
-        Ok(())
+            .lock()
+            .map_err(|_| IngressRefusal::storage("the injection custody lock is poisoned"))?
+            .finish(mount, &origin);
+        answered
     }
 }

@@ -116,6 +116,7 @@ struct Fold {
 }
 
 pub struct OtlpStateStore {
+    pub(crate) diagnostics: crate::diagnostics::Diagnostics,
     directory: PathBuf,
     file: PathBuf,
     fold: Fold,
@@ -140,7 +141,10 @@ pub struct PendingSplit {
 }
 
 impl OtlpStateStore {
-    pub fn create_empty(directory: &Path) -> Result<Self, String> {
+    pub(crate) fn create_empty(
+        directory: &Path,
+        diagnostics: crate::diagnostics::Diagnostics,
+    ) -> Result<Self, String> {
         let mut builder = std::fs::DirBuilder::new();
         #[cfg(unix)]
         {
@@ -149,13 +153,15 @@ impl OtlpStateStore {
         }
         builder.create(directory).map_err(|error| {
             format!(
-                "cannot create fresh OTLP custody {}: {error}",
+                "cannot create OTLP custody directory {}: {error}",
                 directory.display()
             )
         })?;
-        let mut store = Self::open(directory)?;
+        let mut store = Self::open(directory, diagnostics)?;
         if let Some(warning) = store.flush()? {
-            eprintln!("circular-daemon: otlp: {warning}");
+            store
+                .diagnostics
+                .send(format!("circular-daemon: otlp: {warning}"));
         }
         Ok(store)
     }
@@ -165,7 +171,10 @@ impl OtlpStateStore {
     /// The state is the fold of the log. A log that carries more than its
     /// `snapshot` is compacted to one `snapshot` line before the store is
     /// returned, so a reopened custody starts from its fold alone.
-    pub fn open(directory: &Path) -> Result<Self, String> {
+    pub(crate) fn open(
+        directory: &Path,
+        diagnostics: crate::diagnostics::Diagnostics,
+    ) -> Result<Self, String> {
         if !directory.is_dir() {
             return Err(format!(
                 "OTLP custody path is not a directory: {}",
@@ -175,8 +184,7 @@ impl OtlpStateStore {
         let retired = directory.join(RETIRED_FILE_NAME);
         if retired.exists() {
             return Err(format!(
-                "OTLP custody {} holds the retired whole-file state {RETIRED_FILE_NAME}; \
-                 custody is now the append-only log {FILE_NAME} and the old file is not read",
+                "cannot open OTLP custody directory {} while it contains {RETIRED_FILE_NAME}. This build uses the append-only log {FILE_NAME}",
                 directory.display()
             ));
         }
@@ -192,6 +200,7 @@ impl OtlpStateStore {
             }
         };
         let mut store = Self {
+            diagnostics,
             directory: directory.to_path_buf(),
             file,
             fold: Fold::default(),
@@ -206,15 +215,16 @@ impl OtlpStateStore {
             store.log_len = u64::try_from(bytes.len() - torn)
                 .map_err(|_| "OTLP custody log length does not fit u64".to_owned())?;
             if torn > 0 {
-                eprintln!(
-                    "circular-daemon: otlp: custody log {} ended in {torn} byte(s) of a record whose write \
-                     never completed; nothing was acknowledged on it and it is dropped",
+                store.diagnostics.send(format!(
+                    "circular-daemon: otlp: custody log {} ends with an incomplete record ({torn} bytes). The record was never acknowledged and is being discarded",
                     store.file.display()
-                );
+                ));
             }
             if records > 1 || torn > 0 {
                 if let Some(warning) = store.compact()? {
-                    eprintln!("circular-daemon: otlp: {warning}");
+                    store
+                        .diagnostics
+                        .send(format!("circular-daemon: otlp: {warning}"));
                 }
             } else {
                 store.log = Some(open_log(&store.file)?);
@@ -262,7 +272,7 @@ impl OtlpStateStore {
         scrubbed_fields: u64,
     ) -> Result<Option<String>, String> {
         if !splits.is_empty() && !self.can_enqueue(splits.len()) {
-            return Err("OTLP durable queue has no capacity for the complete batch".to_owned());
+            return Err("the OTLP durable queue does not have room for the whole batch".to_owned());
         }
         let record = if splits.is_empty() {
             AcceptedRecord {
@@ -416,7 +426,7 @@ impl OtlpStateStore {
         if let Err(error) = written {
             if let Err(cut) = log.set_len(self.log_len) {
                 self.broken = Some(format!(
-                    "{error}; the OTLP custody log could not be cut back to its last complete record: {cut}"
+                    "{error}. Could not truncate the OTLP custody log to the last complete record: {cut}"
                 ));
             }
             return Err(error);
@@ -454,16 +464,16 @@ impl OtlpStateStore {
             options.mode(0o600);
             let mut temporary_file = options.open(&temporary).map_err(|error| {
                 format!(
-                    "cannot create OTLP custody temporary {}: {error}",
+                    "cannot create temporary OTLP custody file {}: {error}",
                     temporary.display()
                 )
             })?;
             temporary_file
                 .write_all(&bytes)
-                .map_err(|error| format!("cannot write OTLP custody temporary: {error}"))?;
+                .map_err(|error| format!("cannot write temporary OTLP custody file: {error}"))?;
             temporary_file
                 .sync_data()
-                .map_err(|error| format!("cannot sync OTLP custody temporary: {error}"))?;
+                .map_err(|error| format!("cannot sync temporary OTLP custody file: {error}"))?;
             std::fs::rename(&temporary, &self.file)
                 .map_err(|error| format!("cannot publish OTLP custody log: {error}"))?;
             Ok(())
@@ -545,7 +555,7 @@ impl Fold {
                     .checked_add(1)
                     .ok_or_else(|| "OTLP queue sequence overflow".to_owned())?;
             }
-            _ => return Err("OTLP accepted record carries the wrong sequence".to_owned()),
+            _ => return Err("OTLP accepted record has an unexpected sequence number".to_owned()),
         }
         self.counters.accepted_batches =
             checked_add(self.counters.accepted_batches, 1, "accepted_batches")?;
@@ -561,7 +571,7 @@ impl Fold {
 
     fn apply_rejected(&mut self, record: &RejectedRecord) -> Result<(), String> {
         if record.sequence != self.next_sequence {
-            return Err("OTLP rejected record carries the wrong sequence".to_owned());
+            return Err("OTLP rejected record has an unexpected sequence number".to_owned());
         }
         self.next_sequence = record
             .sequence
@@ -1103,9 +1113,9 @@ mod tests {
         let legacy = root.join("old-catch").join(RETIRED_FILE_NAME);
         let legacy_bytes = b"retired custody: never read or rewritten";
         std::fs::write(&legacy, legacy_bytes).unwrap();
-        assert!(OtlpStateStore::create_empty(&root.join("old-catch")).is_err());
+        assert!(OtlpStateStore::create_empty(&root.join("old-catch"), Default::default()).is_err());
         let actor = root.join("new-actor");
-        let mut store = OtlpStateStore::create_empty(&actor).unwrap();
+        let mut store = OtlpStateStore::create_empty(&actor, Default::default()).unwrap();
         assert_eq!(store.queue_len(), 0);
         assert_eq!(store.counters(), OtlpEdgeCounters::default());
         store
@@ -1118,8 +1128,8 @@ mod tests {
             )
             .unwrap();
         drop(store);
-        assert!(OtlpStateStore::create_empty(&actor).is_err());
-        let resumed = OtlpStateStore::open(&actor).unwrap();
+        assert!(OtlpStateStore::create_empty(&actor, Default::default()).is_err());
+        let resumed = OtlpStateStore::open(&actor, Default::default()).unwrap();
         assert_eq!(resumed.queue_len(), 1);
         assert_eq!(
             resumed.front().unwrap().id,
@@ -1134,7 +1144,7 @@ mod tests {
     fn each_change_appends_one_record_and_never_rewrites_what_is_written() {
         let directory = fresh("append-only");
         let custody = directory.join("custody");
-        let mut store = OtlpStateStore::create_empty(&custody).unwrap();
+        let mut store = OtlpStateStore::create_empty(&custody, Default::default()).unwrap();
         let mut before = std::fs::read(custody.join(FILE_NAME)).unwrap();
         assert_eq!(
             log_lines(&custody).len(),
@@ -1171,7 +1181,7 @@ mod tests {
             lines[6],
             r#"{"forwarded":{"id":"otlp-logs-00000000000000000000-0001-of-0001"}}"#
         );
-        let reopened = OtlpStateStore::open(&custody).unwrap();
+        let reopened = OtlpStateStore::open(&custody, Default::default()).unwrap();
         assert_eq!(reopened.queue_len(), 4);
         assert_eq!(
             reopened.front().unwrap().id,
@@ -1199,7 +1209,7 @@ mod tests {
     #[test]
     fn settled_records_are_compacted_at_the_queue_capacity_and_the_fold_survives() {
         let directory = fresh("compaction");
-        let mut store = OtlpStateStore::open(&directory).unwrap();
+        let mut store = OtlpStateStore::open(&directory, Default::default()).unwrap();
         let body = r#"{"resourceLogs":[]}"#;
         for _ in 0..2 {
             store
@@ -1227,7 +1237,7 @@ mod tests {
         let lines = log_lines(&directory);
         assert_eq!(lines.len(), 1, "64 settled records compact the log");
         assert!(lines[0].starts_with(r#"{"snapshot":"#));
-        let reopened = OtlpStateStore::open(&directory).unwrap();
+        let reopened = OtlpStateStore::open(&directory, Default::default()).unwrap();
         assert_eq!(reopened.queue_len(), 2);
         assert_eq!(
             reopened.front().unwrap().id,
@@ -1249,7 +1259,7 @@ mod tests {
     #[test]
     fn a_torn_final_record_is_dropped_on_reopen_and_the_log_stays_appendable() {
         let directory = fresh("torn-tail");
-        let mut store = OtlpStateStore::open(&directory).unwrap();
+        let mut store = OtlpStateStore::open(&directory, Default::default()).unwrap();
         store
             .enqueue(OtlpSignal::Logs, vec![split(r#"{"a":1}"#)], 7, 7, 0)
             .unwrap();
@@ -1261,7 +1271,7 @@ mod tests {
         log.write_all(br#"{"accepted":{"signal":"logs","sequ"#)
             .unwrap();
         drop(log);
-        let mut reopened = OtlpStateStore::open(&directory).unwrap();
+        let mut reopened = OtlpStateStore::open(&directory, Default::default()).unwrap();
         assert_eq!(reopened.queue_len(), 1);
         assert_eq!(reopened.counters().accepted_batches, 1);
         assert_eq!(log_lines(&directory).len(), 1);
@@ -1269,7 +1279,7 @@ mod tests {
             .enqueue(OtlpSignal::Logs, vec![split(r#"{"b":2}"#)], 7, 7, 0)
             .unwrap();
         drop(reopened);
-        let again = OtlpStateStore::open(&directory).unwrap();
+        let again = OtlpStateStore::open(&directory, Default::default()).unwrap();
         assert_eq!(again.queue_len(), 2);
         assert_eq!(again.counters().accepted_batches, 2);
         std::fs::remove_dir_all(directory).unwrap();
@@ -1287,7 +1297,7 @@ mod tests {
             ),
         ] {
             let directory = fresh(&format!("refuse-{label}"));
-            let mut store = OtlpStateStore::open(&directory).unwrap();
+            let mut store = OtlpStateStore::open(&directory, Default::default()).unwrap();
             store
                 .enqueue(OtlpSignal::Logs, vec![split(r#"{"a":1}"#)], 7, 7, 0)
                 .unwrap();
@@ -1299,7 +1309,7 @@ mod tests {
             log.write_all(line.as_bytes()).unwrap();
             drop(log);
             let before = std::fs::read(directory.join(FILE_NAME)).unwrap();
-            let refused = OtlpStateStore::open(&directory).err();
+            let refused = OtlpStateStore::open(&directory, Default::default()).err();
             assert!(refused.is_some(), "{label} was folded");
             assert_eq!(std::fs::read(directory.join(FILE_NAME)).unwrap(), before);
             std::fs::remove_dir_all(directory).unwrap();
@@ -1309,14 +1319,14 @@ mod tests {
     #[test]
     fn drop_tombstone_and_counters_are_durable_without_raw_payload() {
         let directory = fresh("drop-round-trip");
-        let mut store = OtlpStateStore::open(&directory).expect("open state");
+        let mut store = OtlpStateStore::open(&directory, Default::default()).expect("open state");
         store
             .record_rejection(Some(OtlpSignal::Metrics), DropReason::InvalidJson, 1, true)
             .expect("record terminal drop");
         let encoded = std::fs::read_to_string(directory.join(FILE_NAME)).expect("read state");
         assert!(encoded.contains("invalid_json"));
         assert!(!encoded.contains("private-payload-sentinel"));
-        let reopened = OtlpStateStore::open(&directory).expect("reopen state");
+        let reopened = OtlpStateStore::open(&directory, Default::default()).expect("reopen state");
         assert_eq!(reopened.counters().rejected_requests, 1);
         assert_eq!(reopened.counters().dropped_batches, 1);
         assert_eq!(reopened.counters().dropped_items, 1);
@@ -1353,11 +1363,11 @@ mod tests {
         assert_eq!(DropReason::parse("future_reason"), None);
 
         let directory = fresh("timeout-drop-round-trip");
-        let mut store = OtlpStateStore::open(&directory).expect("open state");
+        let mut store = OtlpStateStore::open(&directory, Default::default()).expect("open state");
         store
             .record_rejection(Some(OtlpSignal::Logs), DropReason::Timeout, 1, false)
             .expect("record retryable timeout");
-        let reopened = OtlpStateStore::open(&directory).expect("reopen state");
+        let reopened = OtlpStateStore::open(&directory, Default::default()).expect("reopen state");
         assert_eq!(reopened.latest_drop_reason(), Some(DropReason::Timeout));
         assert_eq!(reopened.counters().rejected_requests, 1);
         assert_eq!(reopened.counters().dropped_batches, 0);

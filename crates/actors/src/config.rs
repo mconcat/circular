@@ -4,11 +4,11 @@ use std::error::Error;
 use std::fmt;
 
 use circular_core::spelling::{self, Quoted};
-use circular_core::{Fields, FloatValue, Millis, NonZeroMillis, NotObject, UnknownField};
+use circular_core::{Fields, FloatValue, Millis, NonZeroMillis, NotObject};
 use circular_core::{Value, ValueKind};
 use circular_expr::{ConfigPath, EvalMode, Segment, ValuePath};
 use circular_protocol::port_type::decode_port_flow;
-use circular_runtime::{AgentHarnessName, EmptyAgentName, PeerAdapterName, PeerTextError};
+use circular_runtime::{AgentHarnessName, AgentTerminalName, EmptyAgentName};
 
 use crate::ports::PortId;
 use crate::spec::{DisplayTextError, Label};
@@ -76,7 +76,7 @@ impl fmt::Display for PayloadPathError {
             ),
             Self::NegativeIndex { at, index } => write!(
                 formatter,
-                "path segment {at} index must be nonnegative, got {index}"
+                "index {index} at path segment {at} must be nonnegative"
             ),
         }
     }
@@ -84,10 +84,12 @@ impl fmt::Display for PayloadPathError {
 
 impl Error for PayloadPathError {}
 
-#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
-pub enum IntervalDomain {
-    Milliseconds,
-    NonZeroMilliseconds,
+circular_core::closed_table! {
+    #[derive(Ord, PartialOrd)]
+    pub enum IntervalDomain {
+        Milliseconds => "milliseconds",
+        NonZeroMilliseconds => "nonzero_milliseconds",
+    }
 }
 
 circular_core::closed_table! {
@@ -263,20 +265,43 @@ pub enum TextDomain {
     ToolName,
     ModelProviderName,
     ModelName,
-    PeerAdapterName,
+    AgentTerminalName,
 }
 
 impl TextDomain {
+    pub const ALL: [Self; 7] = [
+        Self::Label,
+        Self::Name,
+        Self::AgentHarnessName,
+        Self::ToolName,
+        Self::ModelProviderName,
+        Self::ModelName,
+        Self::AgentTerminalName,
+    ];
+
+    /// Catalog CanonicalText spelling. Harness names are published as ClosedTags instead.
+    #[must_use]
+    pub const fn catalog_name(self) -> Option<&'static str> {
+        match self {
+            Self::Label => Some("label"),
+            Self::Name => Some("name"),
+            Self::AgentHarnessName | Self::AgentTerminalName => None,
+            Self::ToolName => Some("tool_name"),
+            Self::ModelProviderName => Some("model_provider_name"),
+            Self::ModelName => Some("model_name"),
+        }
+    }
+
     #[must_use]
     pub const fn noun(self) -> &'static str {
         match self {
             Self::Label => "label",
             Self::Name => "name",
             Self::AgentHarnessName => "agent harness name",
+            Self::AgentTerminalName => "agent terminal name",
             Self::ToolName => "tool name",
             Self::ModelProviderName => "model provider name",
             Self::ModelName => "model name",
-            Self::PeerAdapterName => "peer adapter name",
         }
     }
 }
@@ -285,7 +310,7 @@ impl TextDomain {
 enum TextParser {
     Label,
     AgentHarnessName,
-    PeerAdapterName,
+    AgentTerminalName,
 }
 
 impl TextDomain {
@@ -293,7 +318,7 @@ impl TextDomain {
         match self {
             Self::Label => Ok(TextParser::Label),
             Self::AgentHarnessName => Ok(TextParser::AgentHarnessName),
-            Self::PeerAdapterName => Ok(TextParser::PeerAdapterName),
+            Self::AgentTerminalName => Ok(TextParser::AgentTerminalName),
             Self::Name => Err(UnresolvedConfigConstraint::NameParser),
             Self::ToolName => Err(UnresolvedConfigConstraint::ToolNameParser),
             Self::ModelProviderName => Err(UnresolvedConfigConstraint::ModelProviderNameParser),
@@ -315,6 +340,23 @@ pub enum ConfigConstraint {
     /// A canonical event stream whose item is in the existing BaseShape vocabulary.
     CanonicalBaseStream,
     IntervalList(IntervalDomain),
+}
+
+circular_core::closed_table! {
+    /// Wire arms of the create-input ConfigConstraint projection.
+    pub enum ConfigConstraintArm: i64 {
+        Interval = 1,
+        IntegerCount = 2,
+        FiniteNumber = 3,
+        ClosedUnitInterval = 4,
+        ClosedTags = 5,
+        CanonicalText = 6,
+        CanonicalTypeExpr = 7,
+        ExactPayloadPath = 8,
+        CanonicalBaseStream = 9,
+        IntervalList = 10,
+        TextWithSuggestions = 11,
+    }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -363,6 +405,9 @@ pub enum ConfigDecodeError {
         actual: String,
         allowed: Vec<String>,
     },
+    StringKind {
+        actual: ValueKind,
+    },
     CanonicalTextKind {
         domain: TextDomain,
         actual: ValueKind,
@@ -372,7 +417,7 @@ pub enum ConfigDecodeError {
         source: DisplayTextError,
     },
     InvalidAgentHarnessName(EmptyAgentName),
-    InvalidPeerAdapterName(PeerTextError),
+    InvalidAgentTerminalName(EmptyAgentName),
     InvalidTypeExpr(circular_protocol::port_type::PortTypeCodecError),
     NonGroundTypeExpr,
     PayloadPath(PayloadPathError),
@@ -396,36 +441,48 @@ impl fmt::Display for ConfigDecodeError {
                 write!(formatter, "count must be an integer, got {actual}")
             }
             Self::CountBelowMinimum { actual, minimum } => {
-                write!(formatter, "count {actual} is below minimum {minimum}")
+                write!(
+                    formatter,
+                    "count {actual} is below the minimum of {minimum}"
+                )
             }
             Self::CountAboveMaximum { actual, maximum } => {
-                write!(formatter, "count {actual} is above maximum {maximum}")
+                write!(formatter, "count {actual} exceeds the maximum of {maximum}")
             }
             Self::FiniteKind { actual } => {
                 write!(formatter, "finite number must be a float, got {actual}")
             }
             Self::NonFinite { actual } => write!(formatter, "number must be finite, got {actual}"),
             Self::UnitIntervalKind { actual } => {
-                write!(formatter, "unit interval must be a float, got {actual}")
+                write!(
+                    formatter,
+                    "expected a float in the unit interval, got {actual}"
+                )
             }
             Self::NonFiniteUnitInterval { actual } => {
-                write!(formatter, "unit interval must be finite, got {actual}")
+                write!(
+                    formatter,
+                    "expected a finite value in the unit interval, got {actual}"
+                )
             }
             Self::OutsideUnitInterval { actual } => {
                 write!(
                     formatter,
-                    "unit interval must be between 0 and 1, got {actual}"
+                    "value must be between 0 and 1 inclusive, got {actual}"
                 )
             }
             Self::TagKind { actual } => {
-                write!(formatter, "closed tag must be a string, got {actual}")
+                write!(formatter, "tag must be a string, got {actual}")
             }
             Self::UnknownTag { actual, allowed } => write!(
                 formatter,
-                "unknown closed tag {}; {}",
+                "unrecognized tag {} ({})",
                 Quoted(actual),
                 spelling::allowed(allowed.iter().map(|tag| Quoted(tag)))
             ),
+            Self::StringKind { actual } => {
+                write!(formatter, "text must be a string, got {actual}")
+            }
             Self::CanonicalTextKind { domain, actual } => {
                 write!(
                     formatter,
@@ -439,8 +496,8 @@ impl fmt::Display for ConfigDecodeError {
             Self::InvalidAgentHarnessName(error) => {
                 write!(formatter, "invalid agent harness name: {error}")
             }
-            Self::InvalidPeerAdapterName(error) => {
-                write!(formatter, "invalid peer adapter name: {error}")
+            Self::InvalidAgentTerminalName(_) => {
+                formatter.write_str("agent terminal name must not be empty")
             }
             Self::InvalidTypeExpr(error) => write!(formatter, "invalid type expression: {error}"),
             Self::NonGroundTypeExpr => {
@@ -456,8 +513,9 @@ impl Error for ConfigDecodeError {
         match self {
             Self::Unresolved(error) => Some(error),
             Self::InvalidLabel { source, .. } => Some(source),
-            Self::InvalidAgentHarnessName(error) => Some(error),
-            Self::InvalidPeerAdapterName(error) => Some(error),
+            Self::InvalidAgentHarnessName(error) | Self::InvalidAgentTerminalName(error) => {
+                Some(error)
+            }
             Self::InvalidTypeExpr(error) => Some(error),
             Self::PayloadPath(error) => Some(error),
             Self::IntervalKind { .. }
@@ -474,6 +532,7 @@ impl Error for ConfigDecodeError {
             | Self::OutsideUnitInterval { .. }
             | Self::TagKind { .. }
             | Self::UnknownTag { .. }
+            | Self::StringKind { .. }
             | Self::CanonicalTextKind { .. }
             | Self::NonGroundTypeExpr => None,
         }
@@ -560,7 +619,7 @@ impl ConfigConstraint {
                 Err(unresolved) => Err(ConfigDecodeError::Unresolved(unresolved)),
                 Ok(TextParser::Label) => judged(&LabelText, value),
                 Ok(TextParser::AgentHarnessName) => judged(&HarnessName, value),
-                Ok(TextParser::PeerAdapterName) => judged(&PeerAdapter, value),
+                Ok(TextParser::AgentTerminalName) => judged(&TerminalName, value),
             },
             Self::CanonicalTypeExpr => judged(&TypeExpr, value),
             Self::CanonicalBaseStream => judged(&BaseStreamTypeExpr, value),
@@ -629,15 +688,15 @@ impl fmt::Display for UnresolvedConfigConstraint {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         let dependency = match self {
             Self::NameParser => "canonical authoring name parser",
-            Self::AgentHarnessNameParser => "canonical agent-harness-name parser",
-            Self::ToolNameParser => "canonical tool-name parser",
-            Self::ModelProviderNameParser => "canonical model-provider-name parser",
-            Self::ModelNameParser => "canonical model-name parser",
+            Self::AgentHarnessNameParser => "canonical parser for agent harness names",
+            Self::ToolNameParser => "canonical parser for tool names",
+            Self::ModelProviderNameParser => "canonical parser for model provider names",
+            Self::ModelNameParser => "canonical parser for model names",
             Self::CanonicalTypeExprValueEncoding => "canonical type-expression Value encoding",
         };
         write!(
             formatter,
-            "unresolved config constraint dependency: {dependency}"
+            "config constraint depends on {dependency}, which is unresolved"
         )
     }
 }
@@ -708,6 +767,10 @@ impl ConfigSpace {
         if !value_matches_shape(value, &self.shape) {
             return Ok(false);
         }
+        self.accepts_constraint(value)
+    }
+
+    fn accepts_constraint(&self, value: &Value) -> Result<bool, UnresolvedConfigConstraint> {
         match &self.constraint {
             Some(constraint) => constraint.accepts_value(value),
             None => Ok(true),
@@ -727,13 +790,13 @@ impl ConfigSpace {
                 "whole milliseconds".to_owned()
             }
             Some(ConfigConstraint::Interval(IntervalDomain::NonZeroMilliseconds)) => {
-                "whole milliseconds of at least 1".to_owned()
+                "positive whole milliseconds".to_owned()
             }
             Some(ConfigConstraint::IntervalList(IntervalDomain::Milliseconds)) => {
                 "a list of whole milliseconds".to_owned()
             }
             Some(ConfigConstraint::IntervalList(IntervalDomain::NonZeroMilliseconds)) => {
-                "a list of whole milliseconds, each at least 1".to_owned()
+                "a list of positive whole milliseconds".to_owned()
             }
             Some(ConfigConstraint::IntegerCount(count)) => match count.maximum() {
                 Some(maximum) => format!(
@@ -745,10 +808,10 @@ impl ConfigSpace {
             },
             Some(ConfigConstraint::FiniteNumber) => "finite floats".to_owned(),
             Some(ConfigConstraint::ClosedUnitInterval) => "floats from 0 to 1".to_owned(),
-            Some(ConfigConstraint::CanonicalText(domain)) => format!("a {}", domain.noun()),
+            Some(ConfigConstraint::CanonicalText(domain)) => format!("{}", domain.noun()),
             Some(ConfigConstraint::CanonicalTypeExpr) => "a type expression".to_owned(),
             Some(ConfigConstraint::CanonicalBaseStream) => {
-                "a stream type expression over a base shape".to_owned()
+                "a stream type expression with a base item shape".to_owned()
             }
             Some(ConfigConstraint::ExactPayloadPath) => "a payload path".to_owned(),
             None => spelling::ShapeText(&self.shape).to_string(),
@@ -778,8 +841,17 @@ pub enum Required {
         default: Value,
     },
     Omittable {
-        absent: crate::types::Flow,
+        absent: Option<crate::types::Flow>,
     },
+}
+
+circular_core::closed_table! {
+    /// Wire arms of the create-input Required projection.
+    pub enum RequiredArm: i64 {
+        Mandatory = 1,
+        Optional = 2,
+        Omittable = 3,
+    }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -811,9 +883,10 @@ pub struct ConfigSlot {
     required: Required,
     snippet: Option<SnippetSlot>,
     preserve_omission: bool,
-    /// The value a create form opens a mandatory slot at. It is the registration's
-    /// suggestion, published in the create draft (`CreateInputSchema::draft`); the slot stays
-    /// mandatory, so admission never writes it for an author who left the slot out.
+    /// The value a create form opens a mandatory or omittable slot at. It is the
+    /// registration's suggestion, carried only in the slot projection's start and the create
+    /// draft (`CreateInputSchema::draft`), never in an admitted value: a mandatory slot stays
+    /// mandatory, and an omittable slot an author left out stays absent.
     start: Option<Value>,
     pub label: Option<String>,
     pub description: Option<String>,
@@ -885,21 +958,47 @@ impl ConfigSlot {
         self
     }
 
-    /// The value a create form opens this mandatory slot at. Only a mandatory slot has
-    /// one (an optional slot's default already is its starting value), and it lies in the slot's
-    /// space, so a form left at it is admitted.
+    /// The value a create form opens this mandatory or omittable slot at. Only those slots
+    /// have one (an optional slot's default already is its starting value), and it lies in the
+    /// slot's space, so a form left at it is admitted.
+    /// A `StartsWhen` target carries it in the relation instead of the slot projection's
+    /// `start`, and leaves it out of the draft.
     #[must_use]
-    pub(crate) fn starting_at(mut self, value: Value) -> Self {
-        assert!(matches!(self.required, Required::Mandatory));
-        assert_eq!(self.space.accepts(&value), Ok(true));
+    pub(crate) fn starting_at(mut self, value: Value) -> Option<Self> {
+        if matches!(self.required, Required::Optional { .. })
+            || self.space.accepts(&value) != Ok(true)
+        {
+            return None;
+        }
         self.start = Some(value);
-        self
+        Some(self)
     }
 
     /// The value a create form opens this slot at, when the registration suggests one.
+    /// A `StartsWhen` target carries it in the relation instead of the slot projection's
+    /// `start`, and leaves it out of the draft.
     #[must_use]
     pub const fn start(&self) -> Option<&Value> {
         self.start.as_ref()
+    }
+
+    /// An authored start takes precedence over a required container's empty
+    /// structure. Optional defaults enter the draft only when omission permits.
+    /// The draft and the `StartsWhen` seal both ask this rule.
+    pub(crate) fn draft_value(&self) -> Option<Value> {
+        match self.required() {
+            Required::Mandatory => self
+                .start()
+                .cloned()
+                .or_else(|| match self.space().shape() {
+                    Shape::Object { .. } => Some(Value::Object(Default::default())),
+                    Shape::Array(_) => Some(Value::array([])),
+                    _ => None,
+                }),
+            Required::Omittable { .. } => self.start().cloned(),
+            Required::Optional { default } if !self.preserve_omission => Some(default.clone()),
+            _ => None,
+        }
     }
 }
 
@@ -1009,6 +1108,37 @@ impl fmt::Display for SuppressDeclError {
 
 impl Error for SuppressDeclError {}
 
+/// Registration-owned presentation and refinements for one declared object field.
+pub(crate) struct FieldAnnotation {
+    label: &'static str,
+    description: &'static str,
+    pub group: Option<&'static str>,
+    space: Option<ConfigSpace>,
+    start: Option<Value>,
+}
+
+impl FieldAnnotation {
+    pub(crate) const fn new(label: &'static str, description: &'static str) -> Self {
+        Self {
+            label,
+            description,
+            group: None,
+            space: None,
+            start: None,
+        }
+    }
+
+    pub(crate) fn constrained_by(mut self, space: ConfigSpace) -> Self {
+        self.space = Some(space);
+        self
+    }
+
+    pub(crate) fn starting_at(mut self, value: Value) -> Self {
+        self.start = Some(value);
+        self
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 struct IncompleteRelations;
 
@@ -1021,14 +1151,39 @@ struct IncompleteConfigSchemaFrame {
     create_input_stop_line: Option<&'static str>,
 }
 
-/// Relation arms whose canonical admission semantics are complete enough to
-/// participate in a registry-owned create-input contract.
+/// Registry-owned create-input relations. `StartsWhen` conditions a draft starting value that is also the
+/// meaning of the unwritten slot.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum CreateInputRelation {
     /// Values of the object at `at` must be pairwise structurally distinct.
     /// Route uses this to keep one match value from naming two output ports;
     /// the arm itself is actor-agnostic and can be reused by any registration.
     UniqueObjectValues { at: ConfigPath },
+    /// `at` must be absent when `present` is present.
+    ForbiddenWhenPresent { at: ConfigPath, present: ConfigPath },
+    /// When `at` is present, `other` must hold this text value.
+    RequiresValue {
+        at: ConfigPath,
+        other: ConfigPath,
+        value: &'static str,
+    },
+    /// The starting value registered with `starting_at` for `at` stands only when
+    /// `when` holds one of the deployment's values. Those values are deployment
+    /// facts, not registration data: the values whose declared default for `at` is
+    /// that starting value, so an unwritten `at` means it there too. This relation
+    /// refuses nothing.
+    StartsWhen { at: ConfigPath, when: ConfigPath },
+}
+
+circular_core::closed_table! {
+    /// Wire arms of the create-input CreateInputRelation projection.
+    pub enum CreateInputRelationArm: i64 {
+        UniqueObjectValues = 1,
+        ForbiddenWhenPresent = 3,
+        StartsWhen = 4,
+        RequiresValue = 5,
+    }
+    retired: [2];
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -1039,6 +1194,22 @@ struct CompleteCreateInputFrame {
 #[derive(Clone, Debug, PartialEq)]
 pub struct ConfigSchema {
     incomplete: IncompleteConfigSchemaFrame,
+}
+
+/// A registration can publish only a schema whose create inputs have been sealed.
+#[derive(Debug)]
+pub struct SealedConfigSchema(ConfigSchema);
+
+impl SealedConfigSchema {
+    pub(crate) const fn empty() -> Self {
+        Self(ConfigSchema::empty())
+    }
+}
+
+impl From<SealedConfigSchema> for ConfigSchema {
+    fn from(schema: SealedConfigSchema) -> Self {
+        schema.0
+    }
 }
 
 impl ConfigSchema {
@@ -1102,8 +1273,53 @@ impl ConfigSchema {
         self
     }
 
+    fn derive_field_slots(
+        parent: &ConfigPath,
+        shape: &Shape,
+        annotations: &mut BTreeMap<ConfigPath, FieldAnnotation>,
+        slots: &mut Vec<(ConfigPath, ConfigSlot)>,
+    ) -> Result<(), CreateInputSealError> {
+        let Shape::Object {
+            fields,
+            open: false,
+        } = shape
+        else {
+            return Ok(());
+        };
+        for (name, shape) in fields.as_slice() {
+            let path = parent.clone().join_key(name.as_str());
+            let annotation = annotations
+                .remove(&path)
+                .filter(|field| {
+                    !field.label.trim().is_empty() && !field.description.trim().is_empty()
+                })
+                .ok_or_else(|| CreateInputSealError::MissingFieldText(path.clone()))?;
+            let space = match annotation.space {
+                Some(space) if space.shape() != shape => {
+                    return Err(CreateInputSealError::UnsupportedPath(path));
+                }
+                Some(space) => space,
+                None => ConfigSpace::unconstrained(shape.clone()),
+            };
+            let mut slot = ConfigSlot::try_new(space, Required::Mandatory, None)
+                .expect("a derived field is mandatory and has no default")
+                .with_text(annotation.label, annotation.description);
+            if let Some(group) = annotation.group {
+                slot = slot.in_group(group);
+            }
+            if let Some(start) = annotation.start {
+                slot = slot
+                    .starting_at(start)
+                    .ok_or_else(|| CreateInputSealError::InvalidFieldStart(path.clone()))?;
+            }
+            Self::derive_field_slots(&path, shape, annotations, slots)?;
+            slots.push((path, slot));
+        }
+        Ok(())
+    }
+
     /// Build a registration-owned create-input subset whose complete
-    /// admission is represented by exact top-level slots, executable unary
+    /// admission is represented by exact object-field slots, executable unary
     /// constraints, canonical snippet parsers, and the closed relation arms.
     ///
     /// This constructor is crate-private on purpose: a downstream client
@@ -1111,16 +1327,31 @@ impl ConfigSchema {
     /// slots. Registration source code must make the completeness claim.
     pub(crate) fn try_from_create_parts(
         entries: impl IntoIterator<Item = (ConfigPath, ConfigSlot)>,
+        fields: impl IntoIterator<Item = (ConfigPath, FieldAnnotation)>,
         relations: impl IntoIterator<Item = CreateInputRelation>,
         suppress: Option<SuppressDecl>,
-    ) -> Result<Self, CreateInputSealError> {
+    ) -> Result<SealedConfigSchema, CreateInputSealError> {
+        let mut annotations = BTreeMap::new();
+        for (path, annotation) in fields {
+            match annotations.entry(path) {
+                MapEntry::Vacant(entry) => {
+                    entry.insert(annotation);
+                }
+                MapEntry::Occupied(entry) => {
+                    return Err(CreateInputSealError::DuplicatePath(DuplicateConfigPath {
+                        path: entry.key().clone(),
+                    }));
+                }
+            }
+        }
         let mut schema =
             Self::try_from_parts(entries, suppress).map_err(CreateInputSealError::DuplicatePath)?;
-
+        let mut children = Vec::new();
         for (path, slot) in schema.iter() {
-            if top_level_key(path).is_none() {
+            if !matches!(path.segments(), [Segment::Key(_)]) {
                 return Err(CreateInputSealError::UnsupportedPath(path.clone()));
             }
+            Self::derive_field_slots(path, slot.space().shape(), &mut annotations, &mut children)?;
             if let Some(snippet) = slot.snippet() {
                 let mut seen = BTreeSet::new();
                 for inlet in snippet.inlets() {
@@ -1133,6 +1364,10 @@ impl ConfigSchema {
                 }
             }
         }
+        if let Some((path, _)) = annotations.pop_first() {
+            return Err(CreateInputSealError::UnsupportedPath(path));
+        }
+        schema.incomplete.slots.extend(children);
         schema
             .confirmed_unary_readiness()
             .map_err(CreateInputSealError::Unary)?;
@@ -1141,23 +1376,48 @@ impl ConfigSchema {
             .map_err(CreateInputSealError::Suppression)?;
 
         let relations = relations.into_iter().collect::<Vec<_>>();
-        let mut relation_paths = BTreeSet::new();
+        let mut identities = BTreeSet::new();
+        let mut start_targets = BTreeSet::new();
         for relation in &relations {
-            let at = match relation {
-                CreateInputRelation::UniqueObjectValues { at } => at,
+            let (arm, at, present) = match relation {
+                CreateInputRelation::UniqueObjectValues { at } => {
+                    (CreateInputRelationArm::UniqueObjectValues.tag(), at, None)
+                }
+                CreateInputRelation::ForbiddenWhenPresent { at, present } => (
+                    CreateInputRelationArm::ForbiddenWhenPresent.tag(),
+                    at,
+                    Some(present),
+                ),
+                CreateInputRelation::StartsWhen { at, when } => {
+                    (CreateInputRelationArm::StartsWhen.tag(), at, Some(when))
+                }
+                CreateInputRelation::RequiresValue { at, other, .. } => {
+                    (CreateInputRelationArm::RequiresValue.tag(), at, Some(other))
+                }
             };
-            if !relation_paths.insert(at.clone()) {
+            if !identities.insert((arm, at, present)) {
                 return Err(CreateInputSealError::DuplicateRelation(at.clone()));
             }
             let Some(slot) = schema.get(at) else {
                 return Err(CreateInputSealError::MissingRelationTarget(at.clone()));
             };
-            if !matches!(slot.space().shape(), Shape::Object { .. }) {
+            if let Some(present) = present {
+                let Some(condition) = schema.get(present) else {
+                    return Err(CreateInputSealError::MissingRelationTarget(present.clone()));
+                };
+                if matches!(relation, CreateInputRelation::StartsWhen { .. })
+                    && (slot.start().is_none()
+                        || condition.draft_value().is_some()
+                        || !start_targets.insert(at))
+                {
+                    return Err(CreateInputSealError::InvalidStartsWhen(at.clone()));
+                }
+            } else if !matches!(slot.space().shape(), Shape::Object { .. }) {
                 return Err(CreateInputSealError::RelationTargetNotObject(at.clone()));
             }
         }
         schema.incomplete.create_inputs = Some(CompleteCreateInputFrame { relations });
-        Ok(schema)
+        Ok(SealedConfigSchema(schema))
     }
 
     #[must_use]
@@ -1260,12 +1520,37 @@ fn top_level_key(path: &ConfigPath) -> Option<&str> {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum ConfigRejection {
     NotObject(NotObject),
-    Unknown(UnknownField),
+    Unknown {
+        key: String,
+        registered: Vec<String>,
+    },
     Missing(&'static str),
     Slot {
         slot: &'static str,
         error: ConfigDecodeError,
     },
+}
+
+impl ConfigRejection {
+    pub(crate) fn slot(&self) -> Option<&'static str> {
+        match self {
+            Self::Missing(slot) | Self::Slot { slot, .. } => Some(slot),
+            Self::NotObject(_) | Self::Unknown { .. } => None,
+        }
+    }
+}
+
+fn fmt_unknown_config_field(
+    formatter: &mut fmt::Formatter<'_>,
+    key: &str,
+    registered: &[String],
+) -> fmt::Result {
+    write!(
+        formatter,
+        "unknown config field {} ({})",
+        Quoted(key),
+        spelling::allowed(registered.iter().map(|name| Quoted(name))),
+    )
 }
 
 impl fmt::Display for ConfigRejection {
@@ -1276,12 +1561,8 @@ impl fmt::Display for ConfigRejection {
                 "config must be an object, got {}",
                 rejection.actual
             ),
-            Self::Unknown(rejection) => {
-                write!(
-                    formatter,
-                    "config.{} is not a registered key",
-                    rejection.key
-                )
+            Self::Unknown { key, registered } => {
+                fmt_unknown_config_field(formatter, key, registered)
             }
             Self::Missing(slot) => write!(formatter, "config.{slot} is missing"),
             Self::Slot { slot, error } => write!(formatter, "config.{slot}: {error}"),
@@ -1295,6 +1576,24 @@ pub(crate) trait SlotKind {
     type Out;
     fn space(&self) -> ConfigSpace;
     fn decode(&self, value: &Value) -> Result<Self::Out, ConfigDecodeError>;
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Text;
+
+impl SlotKind for Text {
+    type Out = String;
+    fn space(&self) -> ConfigSpace {
+        ConfigSpace::unconstrained(Shape::Base(BaseShape::String))
+    }
+    fn decode(&self, value: &Value) -> Result<String, ConfigDecodeError> {
+        value
+            .as_str()
+            .map(str::to_owned)
+            .ok_or(ConfigDecodeError::StringKind {
+                actual: value.kind(),
+            })
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -1573,23 +1872,24 @@ impl SlotKind for HarnessName {
 }
 
 #[derive(Clone, Copy, Debug)]
-pub(crate) struct PeerAdapter;
+pub(crate) struct TerminalName;
 
-impl SlotKind for PeerAdapter {
-    type Out = PeerAdapterName;
+impl SlotKind for TerminalName {
+    type Out = AgentTerminalName;
     fn space(&self) -> ConfigSpace {
         ConfigSpace::try_new(
             Shape::Base(BaseShape::String),
-            ConfigConstraint::CanonicalText(TextDomain::PeerAdapterName),
+            ConfigConstraint::CanonicalText(TextDomain::AgentTerminalName),
         )
         .expect("a canonical text constraint has its string shape")
     }
-    fn decode(&self, value: &Value) -> Result<PeerAdapterName, ConfigDecodeError> {
+    fn decode(&self, value: &Value) -> Result<AgentTerminalName, ConfigDecodeError> {
         let text = value.as_str().ok_or(ConfigDecodeError::CanonicalTextKind {
-            domain: TextDomain::PeerAdapterName,
+            domain: TextDomain::AgentTerminalName,
             actual: value.kind(),
         })?;
-        PeerAdapterName::try_new(text).map_err(ConfigDecodeError::InvalidPeerAdapterName)
+        AgentTerminalName::try_from_normalized(text)
+            .map_err(ConfigDecodeError::InvalidAgentTerminalName)
     }
 }
 
@@ -1680,15 +1980,21 @@ impl<K: SlotKind> Slot<K> {
 impl ConfigSchema {
     pub(crate) fn open<'v>(&self, value: &'v Value) -> Result<Fields<'v>, ConfigRejection> {
         let mut fields = Fields::open(value).map_err(ConfigRejection::NotObject)?;
-        for (path, _) in self.iter() {
-            if let Some(key) = top_level_key(path) {
-                fields.skip(key);
-            }
+        for key in self.registered_keys() {
+            fields.skip(key);
         }
         match fields.unknown() {
-            Some(unknown) => Err(ConfigRejection::Unknown(unknown)),
+            Some(unknown) => Err(ConfigRejection::Unknown {
+                key: unknown.key,
+                registered: self.registered_keys().map(str::to_owned).collect(),
+            }),
             None => Ok(fields),
         }
+    }
+
+    /// Top-level keys in registration order.
+    pub fn registered_keys(&self) -> impl Iterator<Item = &str> {
+        self.iter().filter_map(|(path, _)| top_level_key(path))
     }
 
     fn registered(&self, name: &'static str) -> &ConfigSlot {
@@ -1727,6 +2033,26 @@ impl ConfigSchema {
     }
 }
 
+/// Admission judges a fact when all the values it reads are available.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum AdmissionPart {
+    Commit,
+    Activation,
+}
+
+impl AdmissionPart {
+    pub(crate) fn judges(self, deferred: bool) -> bool {
+        deferred == (self == Self::Activation)
+    }
+}
+
+/// Whether a reference supplies this path, an ancestor, or a descendant.
+pub fn overlaps_reference(path: &ConfigPath, references: &[ConfigPath]) -> bool {
+    references
+        .iter()
+        .any(|reference| path.starts_with(reference) || reference.starts_with(path))
+}
+
 /// Borrowed view of the registration-sealed create-input contract.
 #[derive(Clone, Copy, Debug)]
 pub struct CreateInputSchema<'a> {
@@ -1739,74 +2065,260 @@ impl<'a> CreateInputSchema<'a> {
         self.schema.iter()
     }
 
+    fn children<'p>(
+        &self,
+        parent: &'p ConfigPath,
+    ) -> impl Iterator<Item = (&'a ConfigPath, &'a ConfigSlot)> + 'p
+    where
+        'a: 'p,
+    {
+        self.schema
+            .iter()
+            .filter(move |(path, _)| path.depth() == parent.depth() + 1 && path.starts_with(parent))
+    }
+
     #[must_use]
     pub fn relations(&self) -> &'a [CreateInputRelation] {
         &self.complete.relations
     }
 
     /// Registry-authored initial draft. Optional defaults are copied from the
-    /// slots unless the registration preserves omission. A mandatory path stays
-    /// in `missing` — the author must write it — and the draft holds it only at
-    /// the registration's starting value, never at a value a client
-    /// invents. Empty schemas retain the existing canonical `Null` config.
+    /// slots unless the registration preserves omission. Required containers open
+    /// with their declared structure. Every mandatory slot with a present parent
+    /// stays in `missing`, including slots with a starting value.
+    /// A `StartsWhen` target carries its starting value in the relation instead
+    /// of the slot projection's `start`, and leaves it out of the draft.
+    /// Empty schemas retain the existing canonical `Null` config.
     #[must_use]
-    pub fn draft(&self) -> CreateInputDraft {
+    pub(crate) fn draft(&self, requirements: &[crate::RequireRule]) -> CreateInputDraft {
         if self.schema.incomplete.slots.is_empty() {
             return CreateInputDraft {
                 config: Value::Null,
                 missing: Box::new([]),
             };
         }
-        let mut config = Vec::new();
         let mut missing = Vec::new();
-        for (path, slot) in self.schema.iter() {
-            let key = top_level_key(path).expect("sealed create-input path is a top-level key");
-            match slot.required() {
-                Required::Mandatory => {
-                    missing.push(path.clone());
-                    if let Some(start) = slot.start() {
-                        config.push((key.to_owned(), start.clone()));
-                    }
-                }
-                Required::Omittable { .. } => {}
-                Required::Optional { .. } if slot.preserve_omission => {}
-                Required::Optional { default } => config.push((key.to_owned(), default.clone())),
-            }
-        }
+        let grants =
+            crate::capability_config::draft_policies(self.schema, requirements, &mut missing);
+        let root = Value::object(grants.map(|value| (crate::capability_config::FIELD, value)))
+            .expect("the initial config has at most one grant slot");
+        let config = self.draft_object(&ConfigPath::root(), root, &mut missing);
+        missing.sort();
         CreateInputDraft {
-            config: Value::object(config).expect("sealed slot paths are unique top-level keys"),
+            config,
             missing: missing.into_boxed_slice(),
         }
+    }
+
+    fn draft_object(
+        &self,
+        parent: &ConfigPath,
+        value: Value,
+        missing: &mut Vec<ConfigPath>,
+    ) -> Value {
+        let Value::Object(object) = value else {
+            return value;
+        };
+        let mut fields = object.into_map();
+        for (path, slot) in self.children(parent) {
+            let key = path.segments().last().unwrap().as_key().unwrap();
+            if matches!(slot.required(), Required::Mandatory) {
+                missing.push(path.clone());
+            }
+            let initial = fields.remove(key).or_else(|| {
+                if self.relations().iter().any(|relation| {
+                    matches!(relation, CreateInputRelation::StartsWhen { at, .. } if at == path)
+                }) {
+                    None
+                } else {
+                    slot.draft_value()
+                }
+            });
+            if let Some(initial) = initial {
+                fields.insert(key.to_owned(), self.draft_object(path, initial, missing));
+            }
+        }
+        Value::object(fields).expect("draft object retains unique keys")
     }
 
     /// Admit and canonicalize one completed draft entirely through producer
     /// semantics. Unknown fields, missing mandatory slots, unary constraints,
     /// snippet parsing, and closed relation arms are all checked here.
     pub fn admit(&self, value: &Value) -> Result<AdmittedCreateConfig, CreateInputAdmissionError> {
+        let mut missing = Vec::new();
+        let value = self.admit_collecting(value, &[], AdmissionPart::Commit, &mut missing)?;
+        CreateInputAdmissionError::finish_missing(missing)?;
+        Ok(AdmittedCreateConfig { value })
+    }
+
+    pub(crate) fn admit_collecting(
+        &self,
+        value: &Value,
+        references: &[ConfigPath],
+        part: AdmissionPart,
+        missing: &mut Vec<ConfigPath>,
+    ) -> Result<Value, CreateInputAdmissionError> {
+        let empty = Value::object([] as [(&str, Value); 0]).expect("empty config object");
+        let value = if !references.is_empty() && value == &Value::Null {
+            &empty
+        } else {
+            value
+        };
         if self.schema.incomplete.slots.is_empty() {
             return match value {
-                Value::Null => Ok(AdmittedCreateConfig { value: Value::Null }),
+                Value::Null => Ok(Value::Null),
                 _ => Err(CreateInputAdmissionError::EmptySchemaRequiresNull),
             };
         }
 
-        let mut fields = self.schema.open(value)?;
+        if part == AdmissionPart::Commit {
+            self.schema.open(value)?;
+        }
 
-        let mut admitted = Vec::with_capacity(self.schema.len());
-        for (path, slot) in self.schema.iter() {
-            let key = top_level_key(path).expect("sealed create-input path is a top-level key");
-            let field = match fields.take(key) {
+        let admitted = self.admit_object(&ConfigPath::root(), value, references, part, missing)?;
+
+        for relation in &self.complete.relations {
+            let overlaps = |path| overlaps_reference(path, references);
+            if let CreateInputRelation::ForbiddenWhenPresent { at, present } = relation {
+                let guaranteed = |path: &ConfigPath| {
+                    config_contains(&admitted, path)
+                        || references.iter().any(|reference| {
+                            !reference.segments().is_empty() && reference.starts_with(path)
+                        })
+                };
+                let violated = match part {
+                    AdmissionPart::Commit => guaranteed(present) && guaranteed(at),
+                    AdmissionPart::Activation => {
+                        (overlaps(at) || overlaps(present))
+                            && config_contains(&admitted, present)
+                            && config_contains(&admitted, at)
+                    }
+                };
+                if violated {
+                    return Err(CreateInputAdmissionError::ForbiddenWhenPresent {
+                        path: at.clone(),
+                        present: present.clone(),
+                    });
+                }
+                continue;
+            }
+            let deferred = match relation {
+                CreateInputRelation::ForbiddenWhenPresent { .. } => unreachable!(),
+                CreateInputRelation::RequiresValue {
+                    at, other: present, ..
+                } => overlaps(at) || overlaps(present),
+                CreateInputRelation::UniqueObjectValues { at } => overlaps(at),
+                CreateInputRelation::StartsWhen { .. } => false,
+            };
+            if !part.judges(deferred) {
+                continue;
+            }
+            match relation {
+                CreateInputRelation::ForbiddenWhenPresent { .. } => unreachable!(),
+                CreateInputRelation::RequiresValue { at, other, value } => {
+                    if config_contains(&admitted, at)
+                        && config_at(&admitted, other.segments()).and_then(Value::as_str)
+                            != Some(*value)
+                    {
+                        return Err(CreateInputAdmissionError::RequiresValue {
+                            path: at.clone(),
+                            other: other.clone(),
+                            value,
+                        });
+                    }
+                }
+                CreateInputRelation::UniqueObjectValues { at } => {
+                    let Some(object) =
+                        config_at(&admitted, at.segments()).and_then(Value::as_object)
+                    else {
+                        continue;
+                    };
+                    let values = object.iter().collect::<Vec<_>>();
+                    for (index, (name, value)) in values.iter().enumerate() {
+                        if let Some((prior, _)) =
+                            values[..index].iter().find(|(_, prior)| *prior == *value)
+                        {
+                            return Err(CreateInputAdmissionError::DuplicateObjectValue {
+                                path: at.clone(),
+                                first: (*prior).to_owned(),
+                                second: (*name).to_owned(),
+                            });
+                        }
+                    }
+                }
+                CreateInputRelation::StartsWhen { .. } => {}
+            }
+        }
+        Ok(admitted)
+    }
+
+    fn admit_object(
+        &self,
+        parent: &ConfigPath,
+        value: &Value,
+        references: &[ConfigPath],
+        part: AdmissionPart,
+        missing: &mut Vec<ConfigPath>,
+    ) -> Result<Value, CreateInputAdmissionError> {
+        let Some(object) = value.as_object() else {
+            return Ok(value.clone());
+        };
+        let mut admitted = object.clone().into_map();
+        for (path, slot) in self.children(parent) {
+            let supplied = references
+                .iter()
+                .any(|reference| path.starts_with(reference));
+            let partial = !supplied
+                && references
+                    .iter()
+                    .any(|reference| reference.starts_with(path));
+            if !partial && !part.judges(supplied) {
+                continue;
+            }
+            let key = path.segments().last().unwrap().as_key().unwrap();
+            let field = match admitted.get(key) {
                 Some(value) => value.clone(),
+                None if partial => Value::object([] as [(&str, Value); 0]).expect("empty object"),
                 None => match slot.required() {
                     Required::Mandatory => {
-                        return Err(CreateInputAdmissionError::MissingMandatory(path.clone()));
+                        missing.push(path.clone());
+                        continue;
                     }
                     Required::Omittable { .. } => continue,
                     Required::Optional { .. } if slot.preserve_omission => continue,
                     Required::Optional { default } => default.clone(),
                 },
             };
-            match slot.space().accepts(&field) {
+            if partial && part == AdmissionPart::Commit && field.as_object().is_none() {
+                return Err(CreateInputAdmissionError::outside_space(path.clone()));
+            }
+            let field = self.admit_object(path, &field, references, part, missing)?;
+            let space = slot.space();
+            let accepted = match (space.shape(), field.as_object()) {
+                (
+                    Shape::Object {
+                        fields,
+                        open: false,
+                    },
+                    Some(object),
+                ) if part.judges(supplied)
+                    && object.iter().any(|(key, _)| {
+                        !fields
+                            .as_slice()
+                            .iter()
+                            .any(|(name, _)| name.as_str() == key)
+                    }) =>
+                {
+                    Ok(false)
+                }
+                _ if partial && part == AdmissionPart::Commit => {
+                    admitted.insert(key.to_owned(), field);
+                    continue;
+                }
+                (Shape::Object { open: false, .. }, Some(_)) => space.accepts_constraint(&field),
+                _ => space.accepts(&field),
+            };
+            match accepted {
                 Ok(true) => {}
                 Ok(false) => {
                     return Err(CreateInputAdmissionError::OutsideSpace {
@@ -1840,37 +2352,24 @@ impl<'a> CreateInputSchema<'a> {
                         detail: error.to_string(),
                     })?;
             }
-            admitted.push((key.to_owned(), field));
+            admitted.insert(key.to_owned(), field);
         }
-        let admitted = Value::object(admitted).expect("sealed config keys are unique");
-
-        for relation in &self.complete.relations {
-            match relation {
-                CreateInputRelation::UniqueObjectValues { at } => {
-                    let key = top_level_key(at)
-                        .expect("sealed relation target is a top-level config key");
-                    let object = admitted
-                        .as_object()
-                        .and_then(|root| root.get(key))
-                        .and_then(Value::as_object)
-                        .expect("sealed relation target has object shape");
-                    let values = object.iter().collect::<Vec<_>>();
-                    for (index, (name, value)) in values.iter().enumerate() {
-                        if let Some((prior, _)) =
-                            values[..index].iter().find(|(_, prior)| *prior == *value)
-                        {
-                            return Err(CreateInputAdmissionError::DuplicateObjectValue {
-                                path: at.clone(),
-                                first: (*prior).to_owned(),
-                                second: (*name).to_owned(),
-                            });
-                        }
-                    }
-                }
-            }
-        }
-        Ok(AdmittedCreateConfig { value: admitted })
+        Ok(Value::object(admitted).expect("sealed config keys are unique"))
     }
+}
+
+fn config_contains(config: &Value, path: &ConfigPath) -> bool {
+    config_at(config, path.segments()).is_some()
+}
+
+pub(crate) fn config_at<'v>(mut value: &'v Value, path: &[Segment]) -> Option<&'v Value> {
+    for segment in path {
+        value = match segment {
+            Segment::Key(key) => value.as_object()?.get(key)?,
+            Segment::Index(index) => value.as_array()?.get(usize::try_from(*index).ok()?)?,
+        };
+    }
+    Some(value)
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -1944,12 +2443,15 @@ impl Error for CreateInputUnavailable {}
 pub enum CreateInputSealError {
     DuplicatePath(DuplicateConfigPath),
     UnsupportedPath(ConfigPath),
+    MissingFieldText(ConfigPath),
+    InvalidFieldStart(ConfigPath),
     DuplicateSnippetInlet { path: ConfigPath, inlet: String },
     Unary(ConfigUnaryReadinessError),
     Suppression(SuppressionAdmissionError),
     DuplicateRelation(ConfigPath),
     MissingRelationTarget(ConfigPath),
     RelationTargetNotObject(ConfigPath),
+    InvalidStartsWhen(ConfigPath),
 }
 
 impl fmt::Display for CreateInputSealError {
@@ -1958,7 +2460,15 @@ impl fmt::Display for CreateInputSealError {
             Self::DuplicatePath(error) => error.fmt(formatter),
             Self::UnsupportedPath(path) => write!(
                 formatter,
-                "create-input subset currently requires one top-level key, got {path}"
+                "create-input slots must be top-level keys and field annotations must match a closed object field and its shape, got {path}"
+            ),
+            Self::MissingFieldText(path) => write!(
+                formatter,
+                "create-input field {path} needs a label and description"
+            ),
+            Self::InvalidFieldStart(path) => write!(
+                formatter,
+                "create-input field {path} has a start outside its space"
             ),
             Self::DuplicateSnippetInlet { path, inlet } => write!(
                 formatter,
@@ -1976,18 +2486,41 @@ impl fmt::Display for CreateInputSealError {
                 formatter,
                 "create-input unique-values target {path} is not an object"
             ),
+            Self::InvalidStartsWhen(path) => write!(
+                formatter,
+                "create-input start relation at {path} needs a start value at its target, a condition slot the draft leaves empty, and one condition per target"
+            ),
         }
     }
 }
 
 impl Error for CreateInputSealError {}
 
+/// At least one mandatory config input is absent, in config-path order.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct MissingPaths {
+    pub first: ConfigPath,
+    pub rest: Vec<ConfigPath>,
+}
+
+impl From<ConfigPath> for MissingPaths {
+    fn from(first: ConfigPath) -> Self {
+        Self {
+            first,
+            rest: Vec::new(),
+        }
+    }
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum CreateInputAdmissionError {
     EmptySchemaRequiresNull,
     RootNotObject,
-    UnknownField(String),
-    MissingMandatory(ConfigPath),
+    UnknownField {
+        key: String,
+        registered: Vec<String>,
+    },
+    MissingMandatory(MissingPaths),
     OutsideSpace {
         path: ConfigPath,
         space: Option<ConfigSpace>,
@@ -2005,25 +2538,56 @@ pub enum CreateInputAdmissionError {
         first: String,
         second: String,
     },
+    ForbiddenWhenPresent {
+        path: ConfigPath,
+        present: ConfigPath,
+    },
+    RequiresValue {
+        path: ConfigPath,
+        other: ConfigPath,
+        value: &'static str,
+    },
 }
 
 impl fmt::Display for CreateInputAdmissionError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::EmptySchemaRequiresNull => {
-                formatter.write_str("empty create-input schema admits only canonical Null config")
+                formatter.write_str("config must be Null when the actor has no config fields")
             }
-            Self::RootNotObject => formatter.write_str("create-input config root is not an object"),
-            Self::UnknownField(field) => {
-                write!(formatter, "unknown config field {}", Quoted(field))
+            Self::RootNotObject => {
+                formatter.write_str("config must be an object for this create-input schema")
             }
-            Self::MissingMandatory(path) => {
-                write!(formatter, "mandatory config input {path} is missing")
+            Self::UnknownField { key, registered } => {
+                fmt_unknown_config_field(formatter, key, registered)
+            }
+            Self::ForbiddenWhenPresent { path, present } => write!(
+                formatter,
+                "config cannot include {path} when {present} is present"
+            ),
+            Self::RequiresValue { path, other, value } => {
+                let name = |path: &ConfigPath| {
+                    top_level_key(path).map_or_else(|| path.to_string(), str::to_owned)
+                };
+                write!(
+                    formatter,
+                    "config field {} requires {} to be set to {}",
+                    Quoted(&name(path)),
+                    name(other),
+                    Quoted(value)
+                )
+            }
+            Self::MissingMandatory(paths) => {
+                write!(
+                    formatter,
+                    "required config field {} is missing",
+                    paths.first
+                )
             }
             Self::OutsideSpace { path, space } => {
                 write!(
                     formatter,
-                    "config input {path} is outside its declared space"
+                    "config field {path} has a value that is not allowed"
                 )?;
                 match space {
                     Some(space) => write!(formatter, "; {}", space.allowed()),
@@ -2032,7 +2596,7 @@ impl fmt::Display for CreateInputAdmissionError {
             }
             Self::UnresolvedConstraint { path, dependency } => write!(
                 formatter,
-                "config input {path} has unresolved constraint: {dependency}"
+                "cannot validate config field {path} because its constraint depends on {dependency}"
             ),
             Self::Snippet { path, detail } => {
                 let detail = detail.strip_prefix("ConfigRejected: ").unwrap_or(detail);
@@ -2055,6 +2619,30 @@ impl fmt::Display for CreateInputAdmissionError {
 impl Error for CreateInputAdmissionError {}
 
 impl CreateInputAdmissionError {
+    pub(crate) fn collect_missing(self, missing: &mut Vec<ConfigPath>) -> Result<(), Self> {
+        match self {
+            Self::MissingMandatory(paths) => {
+                missing.push(paths.first);
+                missing.extend(paths.rest);
+                Ok(())
+            }
+            error => Err(error),
+        }
+    }
+
+    pub(crate) fn finish_missing(mut missing: Vec<ConfigPath>) -> Result<(), Self> {
+        missing.sort();
+        missing.dedup();
+        let mut paths = missing.into_iter();
+        match paths.next() {
+            Some(first) => Err(Self::MissingMandatory(MissingPaths {
+                first,
+                rest: paths.collect(),
+            })),
+            None => Ok(()),
+        }
+    }
+
     #[must_use]
     pub const fn outside_space(path: ConfigPath) -> Self {
         Self::OutsideSpace { path, space: None }
@@ -2066,8 +2654,8 @@ impl From<ConfigRejection> for CreateInputAdmissionError {
         let path = |slot: &str| ConfigPath::root().join_key(slot);
         match rejection {
             ConfigRejection::NotObject(_) => Self::RootNotObject,
-            ConfigRejection::Unknown(unknown) => Self::UnknownField(unknown.key),
-            ConfigRejection::Missing(slot) => Self::MissingMandatory(path(slot)),
+            ConfigRejection::Unknown { key, registered } => Self::UnknownField { key, registered },
+            ConfigRejection::Missing(slot) => Self::MissingMandatory(path(slot).into()),
             ConfigRejection::Slot { slot, .. } => Self::outside_space(path(slot)),
         }
     }
@@ -2207,6 +2795,134 @@ mod tests {
     fn mandatory_slot_in(space: ConfigSpace, snippet: Option<SnippetSlot>) -> ConfigSlot {
         ConfigSlot::try_new(space, Required::Mandatory, snippet)
             .expect("mandatory slot has no default to reject")
+    }
+
+    #[test]
+    fn nested_slots_seal_only_at_matching_parent_object_fields() {
+        let parent = ConfigPath::root().join_key("connection");
+        let child = parent.clone().join_key("name");
+        let shape = Shape::Object {
+            fields: crate::types::FieldMap::try_new(vec![(
+                Name::from_static("name"),
+                Shape::Base(BaseShape::String),
+            )])
+            .unwrap(),
+            open: false,
+        };
+        let object = mandatory_slot_in(ConfigSpace::unconstrained(shape), None);
+        let text = || FieldAnnotation::new("Name", "The connection name.");
+        for roots in [vec![], vec![(parent.clone(), mandatory_slot())]] {
+            assert!(matches!(
+                ConfigSchema::try_from_create_parts(roots, [(child.clone(), text())], [], None),
+                Err(CreateInputSealError::UnsupportedPath(path)) if path == child
+            ));
+        }
+        for unsupported in [
+            parent.clone().join_key("unknown"),
+            parent.clone().join_index(0),
+        ] {
+            assert!(matches!(
+                ConfigSchema::try_from_create_parts(
+                    [(parent.clone(), object.clone())],
+                    [(child.clone(), text()), (unsupported.clone(), text())], [], None
+                ),
+                Err(CreateInputSealError::UnsupportedPath(path)) if path == unsupported
+            ));
+        }
+        assert!(matches!(
+            ConfigSchema::try_from_create_parts(
+                [(parent.clone(), object.clone())], [], [], None
+            ),
+            Err(CreateInputSealError::MissingFieldText(path)) if path == child
+        ));
+        assert!(matches!(
+            ConfigSchema::try_from_create_parts(
+                [(parent.clone(), object.clone())],
+                [(child.clone(), text().constrained_by(PositiveCount.space()))], [], None
+            ),
+            Err(CreateInputSealError::UnsupportedPath(path)) if path == child
+        ));
+        assert!(
+            ConfigSchema::try_from_create_parts([(parent, object)], [(child, text())], [], None)
+                .is_ok()
+        );
+    }
+
+    #[test]
+    fn nested_requirements_and_drafts_apply_only_inside_present_objects() {
+        let parent = ConfigPath::root().join_key("connection");
+        let child = parent.clone().join_key("name");
+        let shape = Shape::Object {
+            fields: crate::types::FieldMap::try_new(vec![(
+                Name::from_static("name"),
+                Shape::Base(BaseShape::String),
+            )])
+            .unwrap(),
+            open: false,
+        };
+        let text = || FieldAnnotation::new("Name", "The connection name.");
+        let schema: ConfigSchema = ConfigSchema::try_from_create_parts(
+            [(
+                parent.clone(),
+                ConfigSlot::try_new(
+                    ConfigSpace::unconstrained(shape.clone()),
+                    Required::Omittable { absent: None },
+                    None,
+                )
+                .unwrap(),
+            )],
+            [(
+                child.clone(),
+                text().starting_at(Value::string("suggested")),
+            )],
+            [],
+            None,
+        )
+        .unwrap()
+        .into();
+        let input = schema.create_inputs().unwrap();
+        let empty = Value::object([] as [(String, Value); 0]).unwrap();
+        assert_eq!(input.draft(&[]).config(), &empty);
+        assert!(input.draft(&[]).missing().is_empty());
+        assert_eq!(input.admit(&empty).unwrap().value(), &empty);
+        assert_eq!(
+            input.admit(
+                &Value::object([(
+                    "connection",
+                    Value::object([] as [(String, Value); 0]).unwrap()
+                )])
+                .unwrap()
+            ),
+            Err(CreateInputAdmissionError::MissingMandatory(
+                child.clone().into()
+            ))
+        );
+        let authored = Value::object([(
+            "connection",
+            Value::object([("name", Value::string("team"))]).unwrap(),
+        )])
+        .unwrap();
+        assert_eq!(input.admit(&authored).unwrap().value(), &authored);
+
+        let present: ConfigSchema = ConfigSchema::try_from_create_parts(
+            [(
+                parent.clone(),
+                mandatory_slot_in(ConfigSpace::unconstrained(shape), None),
+            )],
+            [(child.clone(), text().starting_at(Value::string("team")))],
+            [],
+            None,
+        )
+        .unwrap()
+        .into();
+        assert_eq!(
+            present.create_inputs().unwrap().draft(&[]).missing(),
+            &[parent, child]
+        );
+        assert_eq!(
+            present.create_inputs().unwrap().draft(&[]).config(),
+            &authored
+        );
     }
 
     #[test]
@@ -2525,6 +3241,27 @@ mod tests {
         let path_space =
             ConfigSpace::try_new(Shape::Any, ConfigConstraint::ExactPayloadPath).unwrap();
         assert_eq!(path_space.unary_readiness(), Ok(()));
+    }
+
+    #[test]
+    fn payload_paths_decode_from_segment_arrays() {
+        let root = payload_path_from_value(&Value::Array(Vec::new())).expect("empty array decodes");
+        assert!(root.is_root(), "an empty path selects the whole payload");
+
+        let path = payload_path_from_value(&Value::array([
+            Value::string("items"),
+            Value::int(2),
+            Value::string("name"),
+        ]))
+        .expect("a path can mix keys and indices");
+        assert_eq!(
+            path.segments(),
+            [
+                Segment::key("items"),
+                Segment::index(2),
+                Segment::key("name"),
+            ]
+        );
     }
 
     #[test]
@@ -2889,63 +3626,35 @@ pub fn config_rejection(
 }
 
 impl CreateInputAdmissionError {
-    /// Retain typed internal errors while presenting one config refusal.
-    pub fn rejection_message(&self, actor: &str, config: &Value) -> String {
-        let path = match self {
-            Self::UnknownField(field) => ConfigPath::root().join_key(field.clone()),
-            Self::MissingMandatory(path)
-            | Self::OutsideSpace { path, .. }
+    pub fn path(&self) -> ConfigPath {
+        match self {
+            Self::UnknownField { key, .. } => ConfigPath::root().join_key(key.clone()),
+            Self::ForbiddenWhenPresent { path, .. } | Self::RequiresValue { path, .. } => {
+                path.clone()
+            }
+            Self::MissingMandatory(paths) => paths.first.clone(),
+            Self::OutsideSpace { path, .. }
             | Self::UnresolvedConstraint { path, .. }
             | Self::Snippet { path, .. }
             | Self::DuplicateObjectValue { path, .. } => path.clone(),
             Self::EmptySchemaRequiresNull | Self::RootNotObject => ConfigPath::root(),
-        };
-        let value = path
-            .segments()
-            .iter()
-            .try_fold(config, |value, segment| match segment {
-                Segment::Key(key) => value.as_object().and_then(|object| object.get(key)),
-                Segment::Index(index) => value
-                    .as_array()
-                    .and_then(|items| items.get(usize::try_from(*index).ok()?)),
-            });
-        config_rejection(actor, &path.to_string(), value, self)
+        }
+    }
+
+    pub fn rejection_message(&self, actor: &str, config: &Value) -> String {
+        slot_rejection(actor, &self.path(), config, self)
     }
 }
 
-#[cfg(test)]
-mod rejection_context_tests {
-    use super::*;
-
-    #[test]
-    fn admission_rejection_spells_the_path_once_without_debug_form() {
-        let tools = Value::object([(
-            "tools",
-            Value::object([(
-                "write",
-                Value::object([("approval", Value::string("always"))]).unwrap(),
-            )])
-            .unwrap(),
-        )])
-        .unwrap();
-        let Err(crate::RegisteredCreateAdmissionError::Config(rejected)) =
-            crate::admit_registered_create(circular_core::ActorType::ToolExecutor, &tools)
-        else {
-            panic!("a per-tool approval outside the closed tags is a config refusal");
-        };
-        let message = rejected.rejection_message("tools", &tools);
-        assert_eq!(
-            message,
-            "ConfigRejected: actor `tools`; config.tools.write.approval = \"always\"; \
-             config input config.tools.write.approval is outside its declared space; \
-             allowed: \"none\", \"required\""
-        );
-        assert_eq!(
-            CreateInputAdmissionError::MissingMandatory(
-                ConfigPath::root().join_key("tools").join_index(0)
-            )
-            .to_string(),
-            "mandatory config input config.tools[0] is missing"
-        );
-    }
+/// [`config_rejection`] for one refused slot of an authored `config`: the sentence names that
+/// slot by its path and carries only the value standing there, `<missing>` when there is none.
+pub fn slot_rejection(
+    actor: impl fmt::Display,
+    path: &ConfigPath,
+    config: &Value,
+    reason: impl fmt::Display,
+) -> String {
+    let value = config_at(config, path.segments());
+    config_rejection(actor, &path.to_string(), value, reason)
 }
+

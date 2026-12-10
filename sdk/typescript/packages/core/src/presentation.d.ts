@@ -6,11 +6,11 @@ declare const viewKindBrand: unique symbol;
 
 /** Identifies an actor that may participate in authored relative layout constraints. */
 export interface LayoutActorReference {
-  /** Prevents arbitrary application objects from masquerading as authored actors. */
+  /** Distinguishes authored actor references from arbitrary application objects. */
   readonly [layoutActorReferenceBrand]: true;
 }
 
-/** Marks an immutable static view value; `@circular/exports` `SurfaceMark` is the one that exists. */
+/** Marks an immutable static view value. The current implementation is `SurfaceMark` from `@circular/exports`. */
 export interface StaticViewSelection {
   /** Separates static view values from arbitrary host objects. */
   readonly [staticViewSelectionBrand]: true;
@@ -33,8 +33,8 @@ export interface ActorFlags {
 }
 
 /**
- * Describes an authored `fixed` position in layout units, the unit the canvas shows.
- * Each component is an integer, and the wire carries that same integer.
+ * A `fixed` position in the layout units shown on the canvas. Each coordinate is transmitted as the
+ * same integer.
  */
 export interface AuthoredPoint {
   /** Holds the horizontal coordinate, positive to the right. */
@@ -44,8 +44,8 @@ export interface AuthoredPoint {
 }
 
 /**
- * Describes an authored actor size in layout units, the unit of `AuthoredPoint`.
- * Each component is a non-negative integer, and the wire carries that same integer.
+ * An actor's size in the layout units used by `AuthoredPoint`. Each dimension is a non-negative
+ * integer transmitted without conversion.
  */
 export interface AuthoredSize {
   /** Holds the non-negative authored width. */
@@ -81,7 +81,7 @@ export type AuthoredAnchor =
       readonly target: LayoutActorReference;
       /** Names the rank relationship. */
       readonly relation: RelativeRelation;
-      /** Refused: gap is not part of the canonical layout hints. */
+      /** The canonical layout hints do not accept a gap. */
       readonly gap?: number;
     }
   | {
@@ -93,55 +93,61 @@ export type AuthoredAnchor =
       readonly relation: AlignmentRelation;
     };
 
-/** Describes one complete authored actor presentation replacement. */
+/** Describes the authored presentation axes to change; null clears an optional axis. */
 export interface Presentation {
   /** Holds the optional display label. */
-  readonly label?: string;
+  readonly label?: string | null;
   /** Holds the optional canonical group name. */
-  readonly group?: string;
+  readonly group?: string | null;
   /** Holds the optional relative anchor. */
-  readonly anchor?: AuthoredAnchor;
+  readonly anchor?: AuthoredAnchor | null;
   /** Holds the optional authored absolute point. */
-  readonly fixed?: AuthoredPoint;
+  readonly fixed?: AuthoredPoint | null;
   /** Holds the optional explicit authored size. */
-  readonly size?: AuthoredSize;
+  readonly size?: AuthoredSize | null;
   /** Holds the optional board placement and extent. */
-  readonly board?: BoardPlacement;
+  readonly board?: BoardPlacement | null;
   /** Holds the optional authored view selection. */
   readonly view?: { readonly kind: string; readonly config: ViewConfigValue } | null;
-  /** Holds the complete collapse intent. */
-  readonly collapsed: boolean;
+  /** Whether the actor should be collapsed. */
+  readonly collapsed?: boolean;
 }
 
 /** Provides immutable fluent presentation and flag operations. */
 export interface ActorAuthoringSurface {
+  /** Changes the supplied presentation axes; null clears an optional axis. */
+  setPresentation(presentation: Presentation): void;
   /** Sets the actor's authored display label. */
   label(text: string): this;
   /**
-   * Sets an authored absolute position in layout units, the unit the canvas shows.
-   * A component that is not an integer is refused with CIRCULAR_LAYOUT_COORD_UNREPRESENTABLE.
+   * Sets an absolute position in the layout units shown on the canvas. A non-integer coordinate
+   * raises CIRCULAR_LAYOUT_COORD_UNREPRESENTABLE.
    */
   at(x: number, y: number): this;
   /**
-   * Sets an explicit authored actor size in layout units, the unit `at` uses.
-   * A component that is not a non-negative integer is refused with CIRCULAR_LAYOUT_COORD_UNREPRESENTABLE.
+   * Sets the actor's size in the same layout units as `at`. A negative or non-integer dimension
+   * raises CIRCULAR_LAYOUT_COORD_UNREPRESENTABLE.
    */
   size(width: number, height: number): this;
-  /** Places the actor in a grid board without selecting an export surface. */
+  /**
+   * Places the actor on a grid board without selecting an export surface. A negative or non-integer
+   * component raises CIRCULAR_BOARD_PLACEMENT_UNREPRESENTABLE.
+   */
   board(col: number, row: number, width: number, height: number): this;
   /** Assigns the actor to one canonical presentation group. */
   group(name: string): this;
-  /** Carries shared vocabulary and view-owned data; a null key removes its type default. */
+  /** Accepts shared configuration keys and view-specific data. Set a key to null to omit it from this
+   * actor’s view, even if the type supplies a default. */
   view(kind: string, config?: ViewConfigValue): this;
-  /** Sets the complete authored collapse intent. */
+  /** Sets whether the actor should be collapsed. */
   collapsed(value: boolean): this;
-  /** Places this actor before a same-scope actor in rank order; gap is refused. */
+  /** Places this actor before another actor in the same scope's rank order. Supplying a gap is rejected. */
   before(target: LayoutActorReference, gap?: number): this;
-  /** Places this actor after a same-scope actor in rank order; gap is refused. */
+  /** Places this actor after another actor in the same scope's rank order. Supplying a gap is rejected. */
   after(target: LayoutActorReference, gap?: number): this;
-  /** Emits the wire Horizontal alignment with a same-scope actor. */
+  /** Emits a Horizontal alignment constraint with another actor in the same scope. */
   alignHorizontal(target: LayoutActorReference): this;
-  /** Emits the wire Vertical alignment with a same-scope actor. */
+  /** Emits a Vertical alignment constraint with another actor in the same scope. */
   alignVertical(target: LayoutActorReference): this;
   /** Replaces all three closed live actor flags. */
   setFlags(flags: ActorFlags): this;
@@ -149,28 +155,28 @@ export interface ActorAuthoringSurface {
 
 /** Describes shared options for row and column layout groups. */
 export interface LinearFlowOptions {
-  /** Sets the non-negative logical gap between adjacent actors. */
+  /** Setting a gap on a row or column throws `CIRCULAR_UNSUPPORTED_LAYOUT_GAP`. */
   readonly gap?: number;
 }
 
 /** Describes shared options for a grid layout group. */
 export interface GridFlowOptions {
-  /** Sets both row and column gaps when a specific axis is omitted. */
+  /** Setting a grid gap throws `CIRCULAR_UNSUPPORTED_LAYOUT_GAP`. */
   readonly gap?: number;
-  /** Sets the non-negative logical gap between rows. */
+  /** Setting a row gap throws `CIRCULAR_UNSUPPORTED_LAYOUT_GAP`. */
   readonly row_gap?: number;
-  /** Sets the non-negative logical gap between columns. */
+  /** Setting a column gap throws `CIRCULAR_UNSUPPORTED_LAYOUT_GAP`. */
   readonly col_gap?: number;
 }
 
 /** Provides authored group-level relative layout constraints. */
 export interface FlowLayout {
-  /** Constrains a non-empty actor list from left to right and returns the same list. */
+  /** Places each actor after the previous one in relative order and returns the original list. */
   row<const Actors extends readonly [LayoutActorReference, ...LayoutActorReference[]]>(
     actors: Actors,
     options?: LinearFlowOptions,
   ): Actors;
-  /** Constrains a non-empty actor list from top to bottom and returns the same list. */
+  /** Places each actor after the previous one in relative order and returns the original list. */
   column<const Actors extends readonly [LayoutActorReference, ...LayoutActorReference[]]>(
     actors: Actors,
     options?: LinearFlowOptions,

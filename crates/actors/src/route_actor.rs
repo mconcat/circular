@@ -168,7 +168,7 @@ mod tests {
             actor.on_config_change(&folded(ActorType::Tap, empty_config())),
             ConfigChangeOutcome::ReplaceIncarnation
         );
-        assert_eq!(actor.checkpoint(), None);
+        assert_eq!(actor.try_checkpoint().unwrap(), None);
     }
 
     #[test]

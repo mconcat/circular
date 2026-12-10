@@ -42,8 +42,7 @@ impl<'surface, S: StoreSchema> LiveFrame<'surface, S> {
                 | ObservationFact::Diagnostic(_)
                 | ObservationFact::Accounting(_)
                 | ObservationFact::ReplaySessionTransition(_)
-                | ObservationFact::Restart(_)
-                | ObservationFact::Checkpoint(_) => None,
+                | ObservationFact::Restart(_) => None,
             },
             Record::Boundary(boundary) => match (boundary.header().key(), boundary.fact()) {
                 (

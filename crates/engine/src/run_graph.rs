@@ -31,7 +31,7 @@ impl std::fmt::Display for GraphError {
                 formatter,
                 "minted a template absent from this graph: {container:?}"
             ),
-            Self::CellDerivation(error) => write!(formatter, "cell derivation: {error:?}"),
+            Self::CellDerivation(error) => write!(formatter, "cell derivation: {error}"),
         }
     }
 }
@@ -232,7 +232,7 @@ pub(crate) fn container_inlet_edge(crossing: &KeyedCrossing, container: &NamedAc
 pub(crate) const fn ordinal_of(edge: &EdgeId) -> u16 {
     match edge {
         EdgeId::Declared { ordinal, .. } => *ordinal,
-        EdgeId::Outcome { .. } => 0,
+        EdgeId::Outcome { .. } | EdgeId::ConfigReference { .. } => 0,
     }
 }
 
@@ -408,24 +408,65 @@ pub(crate) fn flatten(plan: &AuthoredProjection) -> Result<RunGraph, GraphError>
             flat.outbound.extend(child.flat.outbound.iter().cloned());
         }
 
-        for edge in edges.values() {
-            let id = edge.id();
-            let preprocess = CompiledPreprocess::compile(&id, edge.attrs().preprocess())?;
-            let from = resolve(&containers, edge.from(), Side::Outlet);
-            let to = resolve(&containers, edge.to(), Side::Inlet);
-            if actors.get(edge.to().actor()).is_some_and(|declaration| {
-                *declaration.domain().actor_type() == circular_plan::ActorType::Replicator
-            }) && let Resolved::Concrete(sources) = &from
+        let references = actors.iter().flat_map(|(actor, declaration)| {
+            declaration.config_refs().iter().map(move |reference| {
+                (
+                    EdgeId::config_reference(actor, reference),
+                    Endpoint::new(
+                        reference.from.0.clone(),
+                        PortId::try_new(reference.from.1.clone())
+                            .expect("admitted reference outlet"),
+                    ),
+                    Endpoint::new(
+                        actor.clone(),
+                        PortId::try_derived("_config".into()).expect("reserved config inlet"),
+                    ),
+                    EdgeAttrs::new_rational(
+                        circular_protocol::declaration_payload::DeclaredDelay::ZERO,
+                        circular_plan::WirePolicy::DEFAULT_EDGE,
+                    ),
+                )
+            })
+        });
+        for (id, authored_source, authored_target, attrs) in edges
+            .values()
+            .map(|edge| {
+                (
+                    edge.id(),
+                    edge.from().clone(),
+                    edge.to().clone(),
+                    edge.attrs(),
+                )
+            })
+            .chain(references)
+        {
+            let reference = matches!(id, EdgeId::ConfigReference { .. });
+            let preprocess = CompiledPreprocess::compile(&id, attrs.preprocess())?;
+            let from = resolve(&containers, &authored_source, Side::Outlet);
+            let to = if reference {
+                Resolved::Concrete(vec![BoundaryLeaf::at(authored_target.clone())])
+            } else {
+                resolve(&containers, &authored_target, Side::Inlet)
+            };
+            if !reference
+                && actors
+                    .get(authored_target.actor())
+                    .is_some_and(|declaration| {
+                        *declaration.domain().actor_type() == circular_plan::ActorType::Replicator
+                    })
+                && let Resolved::Concrete(sources) = &from
             {
                 for source in sources {
-                    let to =
-                        Endpoint::new(edge.to().actor().clone(), PortId::try_new("event").unwrap());
+                    let to = Endpoint::new(
+                        authored_target.actor().clone(),
+                        PortId::try_new("event").unwrap(),
+                    );
                     flat.edges.push(RunEdge {
                         id: realized_edge(&id, &source.endpoint, &to),
                         authored: id.clone(),
                         from: source.endpoint.clone(),
                         to,
-                        attrs: edge.attrs(),
+                        attrs: attrs.clone(),
                         preprocess: preprocess.clone(),
                         hop: CompiledPreprocess::default(),
                     });
@@ -440,7 +481,7 @@ pub(crate) fn flatten(plan: &AuthoredProjection) -> Result<RunGraph, GraphError>
                                 authored: id.clone(),
                                 from: source.endpoint.clone(),
                                 to: target.endpoint.clone(),
-                                attrs: edge.attrs(),
+                                attrs: attrs.clone(),
                                 preprocess: preprocess.clone(),
                                 hop: target.hop.clone(),
                             });
@@ -455,10 +496,10 @@ pub(crate) fn flatten(plan: &AuthoredProjection) -> Result<RunGraph, GraphError>
                             flat.inbound.push(BoundaryCrossing {
                                 edge: realized_edge(&id, &outer.endpoint, &target.endpoint),
                                 authored: id.clone(),
-                                container: edge.to().actor().clone(),
+                                container: authored_target.actor().clone(),
                                 inner: target.endpoint.clone(),
                                 outer: outer.endpoint.clone(),
-                                attrs: edge.attrs(),
+                                attrs: attrs.clone(),
                                 preprocess: preprocess.clone(),
                                 hop: target.hop.clone(),
                             });
@@ -471,12 +512,12 @@ pub(crate) fn flatten(plan: &AuthoredProjection) -> Result<RunGraph, GraphError>
                     for source in inner {
                         for outer in &to {
                             flat.outbound.push(BoundaryCrossing {
-                                edge: realized_edge(&id, edge.from(), &outer.endpoint),
+                                edge: realized_edge(&id, &authored_source, &outer.endpoint),
                                 authored: id.clone(),
-                                container: edge.from().actor().clone(),
+                                container: authored_source.actor().clone(),
                                 inner: source.endpoint.clone(),
                                 outer: outer.endpoint.clone(),
-                                attrs: edge.attrs(),
+                                attrs: attrs.clone(),
                                 preprocess: preprocess.clone(),
                                 hop: outer.hop.clone(),
                             });
@@ -486,12 +527,12 @@ pub(crate) fn flatten(plan: &AuthoredProjection) -> Result<RunGraph, GraphError>
                 (from, to) => {
                     let (endpoint, side, receiver) = match (from, to) {
                         (Resolved::Template(receiver), _) => (
-                            edge.from().clone(),
+                            authored_source.clone(),
                             Side::Outlet,
                             receiver.into_iter().next().map(|leaf| leaf.endpoint),
                         ),
                         (_, Resolved::Template(receiver)) => (
-                            edge.to().clone(),
+                            authored_target.clone(),
                             Side::Inlet,
                             receiver.into_iter().next().map(|leaf| leaf.endpoint),
                         ),
@@ -583,7 +624,17 @@ pub(crate) fn flatten(plan: &AuthoredProjection) -> Result<RunGraph, GraphError>
 }
 
 fn realized_edge(authored: &EdgeId, from: &Endpoint, to: &Endpoint) -> EdgeId {
-    EdgeId::declared(from.clone(), to.clone(), ordinal_of(authored))
+    match authored {
+        EdgeId::ConfigReference {
+            slot, installed, ..
+        } => EdgeId::ConfigReference {
+            from: from.clone(),
+            target: to.actor().clone(),
+            slot: slot.clone(),
+            installed: *installed,
+        },
+        _ => EdgeId::declared(from.clone(), to.clone(), ordinal_of(authored)),
+    }
 }
 
 fn bind_keyed(
@@ -663,7 +714,23 @@ pub(crate) fn derive_cell(
             admitted
                 .cell_actor(actor, key)
                 .map_err(GraphError::CellDerivation)?,
-            declaration.clone(),
+            declaration.clone().with_config_refs(
+                declaration
+                    .config_refs()
+                    .iter()
+                    .map(|reference| {
+                        Ok(circular_protocol::declaration_payload::ConfigReference {
+                            slot: reference.slot.clone(),
+                            from: (
+                                admitted
+                                    .cell_actor(&reference.from.0, key)
+                                    .map_err(GraphError::CellDerivation)?,
+                                reference.from.1.clone(),
+                            ),
+                        })
+                    })
+                    .collect::<Result<Vec<_>, GraphError>>()?,
+            ),
         );
     }
 
@@ -671,11 +738,8 @@ pub(crate) fn derive_cell(
     for edge in &template.edges {
         let from = cell_endpoint(admitted, edge.from(), key)?;
         let to = cell_endpoint(admitted, edge.to(), key)?;
-        let EdgeId::Declared { ordinal, .. } = edge.id() else {
-            continue;
-        };
         edges.push(RunEdge {
-            id: EdgeId::declared(from.clone(), to.clone(), *ordinal),
+            id: realized_edge(edge.id(), &from, &to),
             authored: edge.authored.clone(),
             from,
             to,

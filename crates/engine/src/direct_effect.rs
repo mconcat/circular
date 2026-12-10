@@ -7,17 +7,15 @@
 //! still use the dispatcher without a persistent run.
 
 use circular_runtime::{
-    AgentHarnessName, ApprovalGate, Effect, EffectCtor, EffectFailure, EffectOutcome, FsReadGrant,
-    FsWriteGrant, HttpFetchGrant, HttpHeaderValue, HttpHosts, HttpMethod, HttpResponse,
-    Interpreter, InterpreterFault, LiveInterpreter, NormalizedPath, NotificationChannel,
-    NotificationReceipt, NotificationSpec, OutcomePayload, PeerEffect, ProcessResult,
-    ProcessTargets, SubmitError, UserNotifyGrant, WorkspaceProcessGrant,
+    AgentHarnessName, Effect, EffectCtor, EffectFailure, EffectOutcome, FsReadGrant, FsWriteGrant,
+    HttpHeaderValue, HttpMethod, HttpResponse, Interpreter, InterpreterFault, LiveInterpreter,
+    NormalizedPath, NotificationChannel, NotificationReceipt, NotificationSpec, OutcomePayload,
+    PeerEffect, ProcessResult, SubmitError, UserNotifyGrant,
 };
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::error::Error;
 use std::fmt;
 use std::io::{Read, Write};
-use std::path::Path;
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -48,10 +46,6 @@ impl<I: Clone + Ord> SyncSettlement<I> {
             .push_back((EffectOutcome::new(correlation, result), detail));
     }
 
-    pub(crate) fn next_outcome(&mut self) -> Option<EffectOutcome<I>> {
-        self.next_settled().map(|(outcome, _)| outcome)
-    }
-
     pub(crate) fn next_settled(&mut self) -> Option<(EffectOutcome<I>, Option<String>)> {
         self.settled.pop_front()
     }
@@ -76,7 +70,7 @@ pub(crate) fn caught_boundary(
 
 pub(crate) const EFFECT_WORKER_PANIC: &str = "effect worker panicked";
 
-pub(crate) const EFFECT_WORKER_LOST: &str = "effect worker vanished without settling";
+pub(crate) const EFFECT_WORKER_LOST: &str = "effect worker ended without returning a result";
 
 pub(crate) fn worker_panic_detail(payload: &(dyn std::any::Any + Send)) -> String {
     let message = payload
@@ -136,6 +130,85 @@ where
         None => std::thread::Builder::new(),
     };
     let handle = builder.spawn(move || {
+        let (result, failure_progress, detail) = caught_worker(boundary).unwrap_or_else(|detail| {
+            (
+                Err(EffectFailure::InterpreterFault(InterpreterFault::Other)),
+                Vec::new(),
+                Some(detail),
+            )
+        });
+        flag.store(true, std::sync::atomic::Ordering::SeqCst);
+        let _ = sender.send((
+            EffectOutcome::new(key, result).with_failure_progress(failure_progress),
+            detail,
+        ));
+        wake.notify();
+    })?;
+    Ok(EffectWorker {
+        handle,
+        correlation,
+        settled,
+    })
+}
+
+pub(crate) fn spawn_effect_worker_checked<I>(
+    name: Option<&str>,
+    correlation: I,
+    sender: std::sync::mpsc::Sender<(EffectOutcome<I>, Option<String>)>,
+    deferred: Arc<Mutex<std::collections::VecDeque<(I, SubmitError<I>)>>>,
+    wake: OutcomeWake,
+    defer_if: impl FnOnce() -> Result<Option<SubmitError<I>>, InterpreterFault> + Send + 'static,
+    boundary: impl FnOnce() -> (
+        Result<OutcomePayload, EffectFailure>,
+        Vec<circular_runtime::AgentProgressRecord>,
+        Option<String>,
+    ) + Send
+    + 'static,
+) -> std::io::Result<EffectWorker<I>>
+where
+    I: Clone + Send + 'static,
+{
+    let settled = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let flag = settled.clone();
+    let key = correlation.clone();
+    let builder = match name {
+        Some(name) => std::thread::Builder::new().name(name.to_owned()),
+        None => std::thread::Builder::new(),
+    };
+    let handle = builder.spawn(move || {
+        match caught_worker(defer_if) {
+            Ok(Ok(Some(wait))) => {
+                flag.store(true, std::sync::atomic::Ordering::SeqCst);
+                deferred
+                    .lock()
+                    .expect("deferred waits")
+                    .push_back((key, wait));
+                wake.notify();
+                return;
+            }
+            Ok(Ok(None)) => {}
+            Ok(Err(fault)) => {
+                flag.store(true, std::sync::atomic::Ordering::SeqCst);
+                let _ = sender.send((
+                    EffectOutcome::new(key, Err(EffectFailure::InterpreterFault(fault))),
+                    None,
+                ));
+                wake.notify();
+                return;
+            }
+            Err(detail) => {
+                flag.store(true, std::sync::atomic::Ordering::SeqCst);
+                let _ = sender.send((
+                    EffectOutcome::new(
+                        key,
+                        Err(EffectFailure::InterpreterFault(InterpreterFault::Other)),
+                    ),
+                    Some(detail),
+                ));
+                wake.notify();
+                return;
+            }
+        }
         let (result, failure_progress, detail) = caught_worker(boundary).unwrap_or_else(|detail| {
             (
                 Err(EffectFailure::InterpreterFault(InterpreterFault::Other)),
@@ -234,8 +307,11 @@ impl<I: Clone + Ord + Send + 'static> EffectCompletions<I> {
         &mut self,
         name: Option<&str>,
         correlation: I,
-        boundary: impl FnOnce() -> (Result<OutcomePayload, EffectFailure>, Option<String>)
-        + Send
+        boundary: impl FnOnce() -> (
+            Result<OutcomePayload, EffectFailure>,
+            Vec<circular_runtime::AgentProgressRecord>,
+            Option<String>,
+        ) + Send
         + 'static,
     ) {
         let failed = correlation.clone();
@@ -244,10 +320,7 @@ impl<I: Clone + Ord + Send + 'static> EffectCompletions<I> {
             correlation,
             self.sender.clone(),
             self.wake.clone(),
-            move || {
-                let (result, detail) = boundary();
-                (result, Vec::new(), detail)
-            },
+            boundary,
         ) {
             Ok(worker) => self.workers.push(worker),
             Err(_) => self.settlement.record(
@@ -262,14 +335,21 @@ impl<I: Clone + Ord + Send + 'static> EffectCompletions<I> {
 
 #[derive(Clone)]
 pub enum NotificationEndpoint {
+    /// Slack Incoming Webhook URL resolved from a secret file.
     SlackIncomingWebhook {
-        vault: Arc<crate::SecretVault>,
+        secrets: crate::webhook_ingress::SecretSource,
         resource: Box<str>,
+        timeout: Duration,
+    },
+    /// Direct Slack Incoming Webhook URL declared in `notify` config.
+    SlackIncomingWebhookUrl {
+        url: circular_runtime::HttpUrl,
         timeout: Duration,
     },
     NotifierProgram {
         program: Box<str>,
         deadline: Duration,
+        root: Option<(std::path::PathBuf, std::path::PathBuf)>,
     },
 }
 
@@ -283,10 +363,20 @@ impl std::fmt::Debug for NotificationEndpoint {
                 .field("resource", resource)
                 .field("timeout", timeout)
                 .finish(),
-            Self::NotifierProgram { program, deadline } => f
+            Self::SlackIncomingWebhookUrl { url, timeout } => f
+                .debug_struct("SlackIncomingWebhookUrl")
+                .field("host", &url.host())
+                .field("timeout", timeout)
+                .finish(),
+            Self::NotifierProgram {
+                program,
+                deadline,
+                root,
+            } => f
                 .debug_struct("NotifierProgram")
                 .field("program", program)
                 .field("deadline", deadline)
+                .field("root", root)
                 .finish(),
         }
     }
@@ -326,30 +416,14 @@ pub(crate) fn inherit_child_environment(command: &mut Command, inherited: &[&str
     }
 }
 
-fn permits_http_transport(url: &circular_runtime::HttpUrl) -> bool {
-    if url.as_str().starts_with("https://") {
-        return true;
-    }
-    let authority = url.host();
-    let host = if let Some(rest) = authority.strip_prefix('[') {
-        rest.split(']').next().unwrap_or("")
-    } else {
-        authority.split(':').next().unwrap_or("")
-    };
-    host.eq_ignore_ascii_case("localhost")
-        || host
-            .parse::<std::net::IpAddr>()
-            .is_ok_and(|ip| ip.is_loopback())
-}
-
 impl NotificationEndpoint {
     fn deliver(
         &self,
         spec: &NotificationSpec,
         cancellation: &SubprocessCancellation,
-    ) -> Result<(), EffectFailure> {
+        failure_progress: &mut Vec<circular_runtime::AgentProgressRecord>,
+    ) -> Result<Vec<circular_runtime::EgressDenial>, EffectFailure> {
         let run = |command: &mut Command, deadline| {
-            explicit_child_environment(command);
             command
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
@@ -390,48 +464,116 @@ impl NotificationEndpoint {
                 InterpreterFault::Interrupted,
             ));
         }
+        let post_slack = |endpoint: &str, timeout: Duration| {
+            let denied = || EffectFailure::ParameterDenied {
+                capability: circular_runtime::Capability::UserNotify,
+            };
+            let payload = slack_payload(spec);
+            let agent = ureq::AgentBuilder::new()
+                .try_proxy_from_env(false)
+                .redirects(0)
+                .timeout(timeout)
+                .build();
+            let status = match agent
+                .post(endpoint)
+                .timeout(timeout)
+                .set("content-type", "application/json; charset=utf-8")
+                .send_string(&payload)
+            {
+                Ok(response) => response.status(),
+                Err(ureq::Error::Status(status, _)) => status,
+                Err(ureq::Error::Transport(error)) => return Err(http_transport_failure(&error)),
+            };
+            match status {
+                200..=299 => Ok(Vec::new()),
+                429 | 503 => Err(EffectFailure::RemoteDeferred),
+                400..=499 => Err(denied()),
+                _ => Err(EffectFailure::TransportTerminal),
+            }
+        };
         match self {
             Self::SlackIncomingWebhook {
-                vault,
+                secrets,
                 resource,
                 timeout,
             } => {
                 let denied = || EffectFailure::ParameterDenied {
                     capability: circular_runtime::Capability::UserNotify,
                 };
+                let vault = secrets.read_secret(resource).ok_or_else(denied)?;
                 let material =
-                    engine_secrets::engine_integration::vault_action_material(vault, resource)
+                    engine_secrets::engine_integration::vault_action_material(&vault, resource)
                         .ok_or_else(denied)?;
                 let endpoint = std::str::from_utf8(material).map_err(|_| denied())?;
                 let url = circular_runtime::HttpUrl::try_new(endpoint).map_err(|_| denied())?;
-                if !permits_http_transport(&url) {
+                if !url.permits_transport() {
                     return Err(denied());
                 }
-                let payload = slack_payload(spec);
-                let agent = ureq::AgentBuilder::new()
-                    .try_proxy_from_env(false)
-                    .redirects(0)
-                    .timeout(*timeout)
-                    .build();
-                agent
-                    .post(endpoint)
-                    .timeout(*timeout)
-                    .set("content-type", "application/json; charset=utf-8")
-                    .send_string(&payload)
-                    .map_err(|error| match error {
-                        ureq::Error::Status(429 | 503, _) => EffectFailure::RemoteDeferred,
-                        ureq::Error::Status(400..=499, _) => denied(),
-                        ureq::Error::Status(..) => EffectFailure::TransportTerminal,
-                        ureq::Error::Transport(transport) => http_transport_failure(&transport),
-                    })?;
-                Ok(())
+                post_slack(endpoint, *timeout)
             }
-            Self::NotifierProgram { program, deadline } => run(
-                Command::new(program.as_ref())
-                    .arg(spec.title())
-                    .arg(spec.body()),
-                *deadline,
-            ),
+            Self::SlackIncomingWebhookUrl { url, timeout } => {
+                if !url.permits_transport() {
+                    return Err(EffectFailure::ParameterDenied {
+                        capability: circular_runtime::Capability::UserNotify,
+                    });
+                }
+                post_slack(url.as_str(), *timeout)
+            }
+            Self::NotifierProgram {
+                program,
+                deadline,
+                root,
+            } => {
+                use crate::harness_boundary::*;
+                let (workspace, state) = root.as_ref().ok_or(EffectFailure::InterpreterFault(
+                    circular_runtime::InterpreterFault::InvalidInput,
+                ))?;
+                let capability = circular_runtime::Capability::UserNotify;
+                let mut prepared = None;
+                let mut command = bounded_command(
+                    std::path::Path::new(program.as_ref()),
+                    [spec.title(), spec.body()],
+                    || {
+                        let temp = node_temp(workspace, state)?;
+                        let home = std::env::var_os("HOME")
+                            .map(std::path::PathBuf::from)
+                            .ok_or_else(|| no_home(capability).0)?;
+                        let boundary = TurnBoundary::draw(
+                            &BoundaryDeclaration::EMPTY,
+                            crate::harness_adapter::host_secrets(),
+                            &temp,
+                            state,
+                            &home,
+                        )?;
+                        let window = EgressWindow::open(&[]).map_err(|error| {
+                            EffectFailure::InterpreterFault(error.kind().into())
+                        })?;
+                        let profile = boundary.profile(window.port());
+                        prepared = Some((temp, window));
+                        Ok(profile)
+                    },
+                    capability,
+                )
+                .map_err(|(failure, _)| failure)?;
+                let (temp, mut window) = prepared.expect("bounded command drew its profile");
+                explicit_child_environment(&mut command);
+                command.current_dir(&temp).env("TMPDIR", &temp);
+                for name in WINDOW_ENVIRONMENT {
+                    command.env(name, format!("http://127.0.0.1:{}", window.port()));
+                }
+                let result = run(&mut command, *deadline);
+                let denied = window.close();
+                if result.is_err() {
+                    failure_progress.extend(denied.iter().map(|denial| {
+                        crate::harness_event::boundary_denied(
+                            crate::harness_event::HarnessBoundaryKind::Egress,
+                            &denial.at,
+                            denial.count,
+                        )
+                    }));
+                }
+                result.map(|()| denied)
+            }
         }
     }
 }
@@ -458,10 +600,21 @@ impl OutcomeWake {
     }
 }
 
-type NotificationSettled = (Result<OutcomePayload, EffectFailure>, Option<String>, bool);
+type NotificationSettled = (
+    Result<OutcomePayload, EffectFailure>,
+    Option<String>,
+    bool,
+    Vec<circular_runtime::AgentProgressRecord>,
+);
 
 type NotificationDelivery = Arc<
-    dyn Fn(&Effect, &SubprocessCancellation) -> Result<OutcomePayload, EffectFailure> + Send + Sync,
+    dyn Fn(
+            &Effect,
+            &SubprocessCancellation,
+            &mut Vec<circular_runtime::AgentProgressRecord>,
+        ) -> Result<OutcomePayload, EffectFailure>
+        + Send
+        + Sync,
 >;
 
 pub struct NotificationInterpreter<I> {
@@ -476,22 +629,22 @@ pub struct NotificationInterpreter<I> {
 
 pub(crate) const NOTIFICATION_WORKER_RETIRED: &str = "notification delivery worker is retired";
 
-pub(crate) const NOTIFICATION_WORKER_RESTOOD: &str = "a successor delivery worker stands";
+pub(crate) const NOTIFICATION_WORKER_RESTOOD: &str = "a replacement delivery worker has started";
 
 impl<I: Clone + Ord> NotificationInterpreter<I> {
     #[must_use]
-    pub fn new(
-        grant: &UserNotifyGrant,
-        endpoints: BTreeMap<NotificationChannel, NotificationEndpoint>,
-    ) -> Self {
-        let allowed = grant.parameters().clone();
-        Self::with_delivery(move |effect, cancellation| {
-            perform_notification(&allowed, &endpoints, effect, cancellation)
+    pub fn new(endpoints: BTreeMap<NotificationChannel, NotificationEndpoint>) -> Self {
+        Self::with_delivery(move |effect, cancellation, progress| {
+            perform_notification(&endpoints, effect, cancellation, progress)
         })
     }
 
     fn with_delivery(
-        deliver: impl Fn(&Effect, &SubprocessCancellation) -> Result<OutcomePayload, EffectFailure>
+        deliver: impl Fn(
+            &Effect,
+            &SubprocessCancellation,
+            &mut Vec<circular_runtime::AgentProgressRecord>,
+        ) -> Result<OutcomePayload, EffectFailure>
         + Send
         + Sync
         + 'static,
@@ -541,11 +694,15 @@ fn stand_notification_worker(
     let completed_wake = wake.clone();
     std::thread::spawn(move || {
         for effect in requests {
+            let mut progress = Vec::new();
             let (result, detail) =
-                caught_boundary(|| (deliver(&effect, &worker_cancellation), None));
+                caught_boundary(|| (deliver(&effect, &worker_cancellation, &mut progress), None));
             let retiring = detail.is_some();
             let detail = detail.map(|detail| format!("{detail} ({NOTIFICATION_WORKER_RETIRED})"));
-            if completed.send((result, detail, retiring)).is_err() {
+            if completed
+                .send((result, detail, retiring, progress))
+                .is_err()
+            {
                 break;
             }
             completed_wake.notify();
@@ -558,25 +715,20 @@ fn stand_notification_worker(
 }
 
 fn perform_notification(
-    allowed: &circular_runtime::NotificationChannels,
     endpoints: &BTreeMap<NotificationChannel, NotificationEndpoint>,
     effect: &Effect,
     cancellation: &SubprocessCancellation,
+    failure_progress: &mut Vec<circular_runtime::AgentProgressRecord>,
 ) -> Result<OutcomePayload, EffectFailure> {
     let Effect::Notify { spec, .. } = effect else {
         return Err(EffectFailure::EndpointGone);
     };
-    if !allowed.allows(spec.channel()) {
-        return Err(EffectFailure::ParameterDenied {
-            capability: circular_runtime::Capability::UserNotify,
-        });
-    }
     let Some(endpoint) = endpoints.get(spec.channel()) else {
         return Err(EffectFailure::EndpointGone);
     };
-    endpoint.deliver(spec, cancellation)?;
+    let egress_denied = endpoint.deliver(spec, cancellation, failure_progress)?;
     Ok(OutcomePayload::NotificationDelivered(
-        NotificationReceipt::delivered(spec.channel().clone()),
+        NotificationReceipt::delivered(spec.channel().clone(), egress_denied),
     ))
 }
 
@@ -603,21 +755,18 @@ impl<I: Clone + Ord> Interpreter<I> for NotificationInterpreter<I> {
         Ok(())
     }
 
-    fn next_outcome(&mut self) -> Option<EffectOutcome<I>> {
-        self.next_outcome_with_detail().map(|(outcome, _)| outcome)
-    }
-
     fn next_outcome_with_detail(&mut self) -> Option<(EffectOutcome<I>, Option<String>)> {
         if let Some(settled) = self.settlement.next_settled() {
             return Some(settled);
         }
-        let (result, detail, retired) = match self.results.try_recv() {
+        let (result, detail, retired, progress) = match self.results.try_recv() {
             Ok(settled) => settled,
             Err(std::sync::mpsc::TryRecvError::Empty) => return None,
             Err(std::sync::mpsc::TryRecvError::Disconnected) => (
                 Err(EffectFailure::InterpreterFault(InterpreterFault::Other)),
                 Some(NOTIFICATION_WORKER_RETIRED.to_owned()),
                 false,
+                Vec::new(),
             ),
         };
         let detail = if retired {
@@ -632,7 +781,12 @@ impl<I: Clone + Ord> Interpreter<I> for NotificationInterpreter<I> {
         if retired {
             self.restand_delivery_worker();
         }
-        settled.map(|correlation| (EffectOutcome::new(correlation, result), detail))
+        settled.map(|correlation| {
+            (
+                EffectOutcome::new(correlation, result).with_failure_progress(progress),
+                detail,
+            )
+        })
     }
 
     fn pending_process_outcomes(&self) -> usize {
@@ -665,10 +819,9 @@ fn slack_payload(spec: &NotificationSpec) -> String {
 }
 
 pub struct HttpFetchInterpreter<I> {
-    hosts: HttpHosts,
     max_body_bytes: usize,
     timeout: Duration,
-    vault: Option<Arc<crate::SecretVault>>,
+    secrets: crate::webhook_ingress::SecretSource,
     completions: EffectCompletions<I>,
     cancelled: Arc<std::sync::atomic::AtomicBool>,
 }
@@ -676,16 +829,27 @@ pub struct HttpFetchInterpreter<I> {
 impl<I: Clone + Ord> HttpFetchInterpreter<I> {
     #[must_use]
     pub fn new(
-        grant: &HttpFetchGrant,
         max_body_bytes: usize,
         timeout: Duration,
         vault: Option<Arc<crate::SecretVault>>,
     ) -> Self {
+        let secrets = match vault {
+            Some(vault) => crate::webhook_ingress::SecretSource::Preloaded(vault),
+            None => crate::webhook_ingress::SecretSource::None,
+        };
+        Self::with_secret_source(max_body_bytes, timeout, secrets)
+    }
+
+    #[must_use]
+    pub fn with_secret_source(
+        max_body_bytes: usize,
+        timeout: Duration,
+        secrets: crate::webhook_ingress::SecretSource,
+    ) -> Self {
         Self {
-            hosts: grant.parameters().clone(),
             max_body_bytes,
             timeout,
-            vault,
+            secrets,
             completions: EffectCompletions::new(),
             cancelled: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         }
@@ -702,10 +866,9 @@ fn http_transport_failure(transport: &ureq::Transport) -> EffectFailure {
 }
 
 struct HttpFetchBoundary {
-    hosts: HttpHosts,
     max_body_bytes: usize,
     timeout: Duration,
-    vault: Option<Arc<crate::SecretVault>>,
+    secrets: crate::webhook_ingress::SecretSource,
 }
 
 impl HttpFetchBoundary {
@@ -713,11 +876,12 @@ impl HttpFetchBoundary {
         let Effect::Http { spec, .. } = effect else {
             return Err(EffectFailure::EndpointGone);
         };
-        if !self.hosts.allows(spec.url().host()) || !permits_http_transport(spec.url()) {
-            return Err(EffectFailure::ParameterDenied {
+        let live_vault = self
+            .secrets
+            .load_vault()
+            .map_err(|_| EffectFailure::ParameterDenied {
                 capability: circular_runtime::Capability::HttpFetch,
-            });
-        }
+            })?;
 
         let agent = ureq::AgentBuilder::new()
             .try_proxy_from_env(false)
@@ -733,18 +897,14 @@ impl HttpFetchBoundary {
             let value = match header.value() {
                 HttpHeaderValue::Plain(value) => value.as_ref(),
                 HttpHeaderValue::Secret(name) => {
-                    let Some(vault) = self.vault.as_ref() else {
-                        return Err(EffectFailure::ParameterDenied {
+                    let material = live_vault
+                        .as_ref()
+                        .and_then(|vault| {
+                            engine_secrets::engine_integration::vault_action_material(vault, name)
+                        })
+                        .ok_or(EffectFailure::ParameterDenied {
                             capability: circular_runtime::Capability::HttpFetch,
-                        });
-                    };
-                    let Some(material) =
-                        engine_secrets::engine_integration::vault_action_material(vault, name)
-                    else {
-                        return Err(EffectFailure::ParameterDenied {
-                            capability: circular_runtime::Capability::HttpFetch,
-                        });
-                    };
+                        })?;
                     let value = std::str::from_utf8(material).map_err(|_| {
                         EffectFailure::ParameterDenied {
                             capability: circular_runtime::Capability::HttpFetch,
@@ -775,7 +935,7 @@ impl HttpFetchBoundary {
             .and_then(|value| value.trim().parse::<u64>().ok());
         let (body, truncated) = read_bounded_http(response.into_reader(), self.max_body_bytes)
             .map_err(|_| EffectFailure::TransportTerminal)?;
-        reject_secret_http_output(self.vault.as_deref(), &body)?;
+        reject_secret_http_output(live_vault.as_deref(), &body)?;
         Ok(OutcomePayload::HttpResponse(HttpResponse::new(
             status,
             body,
@@ -802,10 +962,9 @@ impl<I: Clone + Ord + Send + 'static> Interpreter<I> for HttpFetchInterpreter<I>
             return Ok(());
         }
         let boundary = HttpFetchBoundary {
-            hosts: self.hosts.clone(),
             max_body_bytes: self.max_body_bytes,
             timeout: self.timeout,
-            vault: self.vault.clone(),
+            secrets: self.secrets.clone(),
         };
         let effect = effect.clone();
         let cancelled = self.cancelled.clone();
@@ -818,7 +977,7 @@ impl<I: Clone + Ord + Send + 'static> Interpreter<I> for HttpFetchInterpreter<I>
                 } else {
                     boundary.perform(&effect)
                 };
-                (result, None)
+                (result, Vec::new(), None)
             });
         Ok(())
     }
@@ -828,10 +987,6 @@ impl<I: Clone + Ord + Send + 'static> Interpreter<I> for HttpFetchInterpreter<I>
             .settlement
             .record(correlation, Err(EffectFailure::EndpointGone));
         Ok(())
-    }
-
-    fn next_outcome(&mut self) -> Option<EffectOutcome<I>> {
-        self.next_outcome_with_detail().map(|(outcome, _)| outcome)
     }
 
     fn next_outcome_with_detail(&mut self) -> Option<(EffectOutcome<I>, Option<String>)> {
@@ -889,8 +1044,11 @@ pub struct AllowlistedProcessInterpreter<I> {
     completions: EffectCompletions<I>,
     pending: BTreeSet<I>,
     lease_reader: Option<ProcessLeaseReader<I>>,
-    targets: ProcessTargets,
+    worker: Option<crate::kernel::worker::InvocationFor<I>>,
     workspace: NormalizedPath,
+    state: std::path::PathBuf,
+    write_grant: FsWriteGrant,
+    egress: Vec<circular_runtime::EgressEntry>,
     max_output_bytes: usize,
     deadline: Duration,
     cancellation: Arc<SubprocessCancellation>,
@@ -899,8 +1057,10 @@ pub struct AllowlistedProcessInterpreter<I> {
 impl<I: Clone + Ord> AllowlistedProcessInterpreter<I> {
     #[must_use]
     pub fn new(
-        grant: &WorkspaceProcessGrant,
         workspace: NormalizedPath,
+        state: std::path::PathBuf,
+        write_grant: FsWriteGrant,
+        egress: Vec<circular_runtime::EgressEntry>,
         max_output_bytes: usize,
         deadline: Duration,
     ) -> Self {
@@ -908,8 +1068,11 @@ impl<I: Clone + Ord> AllowlistedProcessInterpreter<I> {
             completions: EffectCompletions::new(),
             pending: BTreeSet::new(),
             lease_reader: None,
-            targets: grant.parameters().targets().clone(),
+            worker: None,
             workspace,
+            state,
+            write_grant,
+            egress,
             max_output_bytes,
             deadline,
             cancellation: Arc::new(SubprocessCancellation::default()),
@@ -918,12 +1081,15 @@ impl<I: Clone + Ord> AllowlistedProcessInterpreter<I> {
 }
 
 fn perform_process(
-    targets: &ProcessTargets,
     workspace: &NormalizedPath,
+    state: &std::path::Path,
+    write_grant: &FsWriteGrant,
+    egress: &[circular_runtime::EgressEntry],
     max_output_bytes: usize,
     deadline: Duration,
     effect: &Effect,
     cancellation: &SubprocessCancellation,
+    failure_progress: &mut Vec<circular_runtime::AgentProgressRecord>,
 ) -> Result<OutcomePayload, EffectFailure> {
     if cancellation.is_cancelled() {
         return Err(EffectFailure::InterpreterFault(
@@ -933,17 +1099,10 @@ fn perform_process(
     let Effect::Spawn { spec, .. } = effect else {
         return Err(EffectFailure::EndpointGone);
     };
-    if !targets.allows(spec.program()) || !Path::new(spec.program().as_str()).is_absolute() {
-        return Err(EffectFailure::ParameterDenied {
-            capability: circular_runtime::Capability::ProcessSpawn,
-        });
-    }
-    let mut command = Command::new(spec.program().as_str());
-    command
-        .args(spec.arguments())
-        .current_dir(workspace.as_path())
-        .env_clear();
+    let (mut command, mut window) =
+        process_command(workspace, state, write_grant, egress, spec, |_, _| Ok(None))?;
     let mut attempted = false;
+
     let driven = drive_cancellable_subprocess(
         &mut command,
         Some(spec.stdin()),
@@ -952,12 +1111,86 @@ fn perform_process(
         false,
         cancellation,
         &mut attempted,
-    )?;
+    );
+    let denied = window
+        .as_mut()
+        .map(crate::harness_boundary::EgressWindow::close)
+        .unwrap_or_default();
+    let driven = match driven {
+        Ok(driven) => driven,
+        Err(failure) => {
+            failure_progress.extend(denied.iter().map(|denial| {
+                crate::harness_event::boundary_denied(
+                    crate::harness_event::HarnessBoundaryKind::Egress,
+                    &denial.at,
+                    denial.count,
+                )
+            }));
+            return Err(failure);
+        }
+    };
     Ok(OutcomePayload::ProcessResult(ProcessResult::direct(
         driven.status.code().unwrap_or(-1),
         driven.stdout,
         driven.stderr,
+        denied,
+        driven.stdout_truncated || driven.stderr_truncated,
     )))
+}
+
+pub(crate) fn process_command(
+    workspace: &NormalizedPath,
+    state: &std::path::Path,
+    write_grant: &FsWriteGrant,
+    egress: &[circular_runtime::EgressEntry],
+    spec: &circular_runtime::ProcessSpec,
+    prepare: impl FnOnce(
+        &crate::harness_boundary::TurnBoundary,
+        &mut String,
+    ) -> Result<Option<std::path::PathBuf>, EffectFailure>,
+) -> Result<
+    (
+        std::process::Command,
+        Option<crate::harness_boundary::EgressWindow>,
+    ),
+    EffectFailure,
+> {
+    let capability = circular_runtime::Capability::ProcessSpawn;
+    let mut window = None;
+    let mut folder = None;
+    let mut command = crate::harness_boundary::bounded_command(
+        std::path::Path::new(spec.program().as_str()),
+        spec.arguments(),
+        || {
+            let home = std::env::var_os("HOME")
+                .map(std::path::PathBuf::from)
+                .ok_or_else(|| crate::harness_boundary::no_home(capability).0)?;
+            let boundary = crate::harness_boundary::TurnBoundary::for_spawn(
+                workspace.as_path(),
+                write_grant,
+                state,
+                &home,
+            )?;
+            let opened = crate::harness_boundary::EgressWindow::open(egress)
+                .map_err(|error| EffectFailure::InterpreterFault(error.kind().into()))?;
+            let mut profile = boundary.profile(opened.port());
+            folder = prepare(&boundary, &mut profile)?;
+            window = Some(opened);
+            Ok(profile)
+        },
+        capability,
+    )
+    .map_err(|(failure, _)| failure)?;
+    command
+        .current_dir(folder.as_deref().unwrap_or(workspace.as_path()))
+        .env_clear();
+    if let Some(window) = &window {
+        let proxy = format!("http://127.0.0.1:{}", window.port());
+        for name in crate::harness_boundary::WINDOW_ENVIRONMENT {
+            command.env(name, &proxy);
+        }
+    }
+    Ok((command, window))
 }
 
 impl<I: Clone + Ord + Send + 'static> Interpreter<I> for AllowlistedProcessInterpreter<I> {
@@ -979,23 +1212,45 @@ impl<I: Clone + Ord + Send + 'static> Interpreter<I> for AllowlistedProcessInter
                 )),
             );
         } else {
-            let targets = self.targets.clone();
             let workspace = self.workspace.clone();
+            let state = self.state.clone();
+            let write_grant = self.write_grant.clone();
+            let egress = self.egress.clone();
             let effect = effect.clone();
+            let worker = self
+                .worker
+                .as_ref()
+                .map(|make| make(&correlation, self.cancellation.stopped.subscribe()));
             let output = self.max_output_bytes;
             let deadline = self.deadline;
             let cancellation = self.cancellation.clone();
             self.completions.spawn_claimed(None, correlation, move || {
+                let mut failure_progress = Vec::new();
+                if let Some(worker) = worker {
+                    let result = worker.serve(
+                        &effect,
+                        &workspace,
+                        &state,
+                        &write_grant,
+                        &egress,
+                        &cancellation,
+                        lease,
+                    );
+                    return (result, failure_progress, None);
+                }
                 let _lease = lease;
                 let result = perform_process(
-                    &targets,
                     &workspace,
+                    &state,
+                    &write_grant,
+                    &egress,
                     output,
                     deadline,
                     &effect,
                     &cancellation,
+                    &mut failure_progress,
                 );
-                (result, None)
+                (result, failure_progress, None)
             });
         }
         Ok(())
@@ -1007,10 +1262,6 @@ impl<I: Clone + Ord + Send + 'static> Interpreter<I> for AllowlistedProcessInter
             .settlement
             .record(correlation, Err(EffectFailure::EndpointGone));
         Ok(())
-    }
-
-    fn next_outcome(&mut self) -> Option<EffectOutcome<I>> {
-        self.next_outcome_with_detail().map(|(outcome, _)| outcome)
     }
 
     fn next_outcome_with_detail(&mut self) -> Option<(EffectOutcome<I>, Option<String>)> {
@@ -1047,6 +1298,7 @@ impl<I> Drop for AllowlistedProcessInterpreter<I> {
 pub(crate) struct DrivenSubprocess {
     pub(crate) status: std::process::ExitStatus,
     pub(crate) stdout: Vec<u8>,
+    pub(crate) stdout_truncated: bool,
     pub(crate) stderr: Vec<u8>,
     pub(crate) stderr_truncated: bool,
 }
@@ -1060,6 +1312,7 @@ pub(crate) struct DrivenSubprocess {
 /// unregistered post-spawn window between those cases.
 #[derive(Default)]
 pub(crate) struct SubprocessCancellation {
+    stopped: tokio::sync::watch::Sender<()>,
     state: Arc<Mutex<SubprocessCancellationState>>,
     settled: Arc<std::sync::Condvar>,
 }
@@ -1079,13 +1332,13 @@ impl SubprocessCancellation {
             .cancelled
     }
 
-    pub(crate) fn termination_requested(&self, process_group: u32) -> bool {
+    fn terminated_by(&self, process_group: u32) -> Option<TerminatedBy> {
         self.state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .process_groups
             .get(&process_group)
-            .is_some_and(|group| group.until.is_some())
+            .and_then(|group| group.requested.map(|requested| requested.by))
     }
 
     pub(crate) fn live_process_groups(&self) -> usize {
@@ -1096,17 +1349,27 @@ impl SubprocessCancellation {
             .len()
     }
 
-    fn spawn<'cancel>(
+    pub(crate) fn spawn<'cancel>(
         &'cancel self,
         command: &mut Command,
         attempted: &mut bool,
+    ) -> Result<Option<(std::process::Child, ProcessGroupRegistration<'cancel>)>, EffectFailure>
+    {
+        self.spawn_unless(command, attempted, || false)
+    }
+
+    pub(crate) fn spawn_unless<'cancel>(
+        &'cancel self,
+        command: &mut Command,
+        attempted: &mut bool,
+        cancelled: impl FnOnce() -> bool,
     ) -> Result<Option<(std::process::Child, ProcessGroupRegistration<'cancel>)>, EffectFailure>
     {
         let mut state = self
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if state.cancelled {
+        if state.cancelled || cancelled() {
             return Ok(None);
         }
         *attempted = true;
@@ -1142,13 +1405,11 @@ impl SubprocessCancellation {
         self.stop(true);
     }
 
-    fn deadline(&self, process_group: u32, at: Instant) -> SubprocessDeadline<'_> {
+    fn deadline(&self, process_group: u32, at: Instant) -> std::io::Result<SubprocessDeadline<'_>> {
         let done = Arc::new(AtomicBool::new(false));
-        let fired = Arc::new(AtomicBool::new(false));
         let state = Arc::clone(&self.state);
         let settled = Arc::clone(&self.settled);
         let worker_done = Arc::clone(&done);
-        let worker_fired = Arc::clone(&fired);
         let worker = std::thread::Builder::new()
             .name("subprocess-deadline".to_owned())
             .spawn(move || {
@@ -1169,11 +1430,10 @@ impl SubprocessCancellation {
                             .0;
                         continue;
                     }
-                    worker_fired.store(true, Ordering::SeqCst);
                     let Some(Ok(until)) = guard
                         .process_groups
                         .get_mut(&process_group)
-                        .map(|group| group.request(process_group))
+                        .map(|group| group.request(process_group, TerminatedBy::Deadline))
                     else {
                         return;
                     };
@@ -1189,17 +1449,15 @@ impl SubprocessCancellation {
                     }
                     return;
                 }
-            })
-            .ok();
-        SubprocessDeadline {
+            })?;
+        Ok(SubprocessDeadline {
             cancellation: self,
             done,
-            fired,
-            worker,
-        }
+            worker: Some(worker),
+        })
     }
 
-    fn terminate(&self, process_group: u32) -> std::io::Result<()> {
+    fn terminate(&self, process_group: u32, by: TerminatedBy) -> std::io::Result<()> {
         let until = {
             let mut state = self
                 .state
@@ -1209,7 +1467,7 @@ impl SubprocessCancellation {
                 .process_groups
                 .get_mut(&process_group)
                 .expect("worker retains its process-group registration until reap");
-            group.request(process_group)?
+            group.request(process_group, by)?
         };
         std::thread::sleep(until.saturating_duration_since(Instant::now()));
         let mut state = self
@@ -1230,22 +1488,39 @@ impl SubprocessCancellation {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         state.cancelled = true;
         state.terminal |= terminal;
-        let mut requested = false;
+        self.stopped.send_replace(());
+        let mut newly = false;
         for (process_group, group) in &mut state.process_groups {
-            requested |= group.until.is_none();
-            let _ = group.request(*process_group);
+            newly |= group.requested.is_none();
+            let _ = group.request(*process_group, TerminatedBy::Stop);
         }
-        if requested {
+        if newly {
             let shared = Arc::clone(&self.state);
-            std::thread::spawn(move || {
-                std::thread::sleep(SUBPROCESS_TERMINATION_GRACE);
-                let mut state = shared
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if std::thread::Builder::new()
+                .name("subprocess-stop".to_owned())
+                .spawn(move || {
+                    std::thread::sleep(SUBPROCESS_TERMINATION_GRACE);
+                    let mut state = shared
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    let now = Instant::now();
+                    for (id, group) in &mut state.process_groups {
+                        if group.requested.is_some_and(|request| request.until <= now) {
+                            let _ = group.escalate(*id);
+                        }
+                    }
+                })
+                .is_err()
+            {
                 for (id, group) in &mut state.process_groups {
-                    let _ = group.escalate(*id);
+                    if group
+                        .requested
+                        .is_some_and(|request| matches!(request.by, TerminatedBy::Stop))
+                    {
+                        let _ = group.escalate(*id);
+                    }
                 }
-            });
+            }
         }
     }
 }
@@ -1253,14 +1528,7 @@ impl SubprocessCancellation {
 struct SubprocessDeadline<'cancel> {
     cancellation: &'cancel SubprocessCancellation,
     done: Arc<AtomicBool>,
-    fired: Arc<AtomicBool>,
     worker: Option<std::thread::JoinHandle<()>>,
-}
-
-impl SubprocessDeadline<'_> {
-    fn flag(&self) -> Arc<AtomicBool> {
-        Arc::clone(&self.fired)
-    }
 }
 
 impl Drop for SubprocessDeadline<'_> {
@@ -1280,20 +1548,37 @@ impl Drop for SubprocessDeadline<'_> {
     }
 }
 
-const SUBPROCESS_TERMINATION_GRACE: Duration = Duration::from_millis(100);
+pub(crate) const SUBPROCESS_TERMINATION_GRACE: Duration = Duration::from_millis(100);
 
+#[derive(Clone, Copy)]
+enum TerminatedBy {
+    Stop,
+    Deadline,
+}
+
+#[derive(Clone, Copy)]
+struct TerminationRequest {
+    by: TerminatedBy,
+    until: Instant,
+}
+
+/// PTY close shares this termination grace, requesting HUP by closing its master.
 #[derive(Default)]
 struct ProcessGroupTermination {
-    until: Option<Instant>,
+    requested: Option<TerminationRequest>,
     term: Option<std::io::Result<()>>,
     kill: Option<std::io::Result<()>>,
 }
 
 impl ProcessGroupTermination {
-    fn request(&mut self, id: u32) -> std::io::Result<Instant> {
-        let until = *self
-            .until
-            .get_or_insert_with(|| Instant::now() + SUBPROCESS_TERMINATION_GRACE);
+    fn request(&mut self, id: u32, by: TerminatedBy) -> std::io::Result<Instant> {
+        let until = self
+            .requested
+            .get_or_insert_with(|| TerminationRequest {
+                by,
+                until: Instant::now() + SUBPROCESS_TERMINATION_GRACE,
+            })
+            .until;
         signal_process_group_once(&mut self.term, || signal_process_group(id, false))?;
         Ok(until)
     }
@@ -1316,9 +1601,22 @@ fn signal_process_group_once(
     }
 }
 
-struct ProcessGroupRegistration<'cancel> {
+pub(crate) struct ProcessGroupRegistration<'cancel> {
     cancellation: &'cancel SubprocessCancellation,
     process_group: u32,
+}
+
+impl ProcessGroupRegistration<'_> {
+    pub(crate) fn terminate(&self) -> std::io::Result<()> {
+        self.cancellation
+            .terminate(self.process_group, TerminatedBy::Stop)
+    }
+
+    pub(crate) fn interrupted(&self) -> bool {
+        self.cancellation
+            .terminated_by(self.process_group)
+            .is_some()
+    }
 }
 
 impl Drop for ProcessGroupRegistration<'_> {
@@ -1334,7 +1632,7 @@ impl Drop for ProcessGroupRegistration<'_> {
 }
 
 #[cfg(unix)]
-fn signal_process_group(process_group: u32, force: bool) -> std::io::Result<()> {
+pub(crate) fn signal_process_group(process_group: u32, force: bool) -> std::io::Result<()> {
     use nix::errno::Errno;
     use nix::sys::signal::{Signal, killpg};
     use nix::unistd::Pid;
@@ -1355,7 +1653,7 @@ fn signal_process_group(process_group: u32, force: bool) -> std::io::Result<()> 
 }
 
 #[cfg(not(unix))]
-fn signal_process_group(_process_group: u32, _force: bool) -> std::io::Result<()> {
+pub(crate) fn signal_process_group(_process_group: u32, _force: bool) -> std::io::Result<()> {
     Err(std::io::Error::new(
         std::io::ErrorKind::Unsupported,
         "process-group termination is unavailable",
@@ -1371,11 +1669,6 @@ pub(crate) fn drive_cancellable_subprocess(
     cancellation: &SubprocessCancellation,
     attempted: &mut bool,
 ) -> Result<DrivenSubprocess, EffectFailure> {
-    #[cfg(unix)]
-    {
-        use std::os::unix::process::CommandExt as _;
-        command.process_group(0);
-    }
     drive_subprocess_inner(
         command,
         stdin,
@@ -1396,32 +1689,24 @@ fn drive_subprocess_inner(
     cancellation: &SubprocessCancellation,
     attempted: &mut bool,
 ) -> Result<DrivenSubprocess, EffectFailure> {
-    command
-        .stdin(if stdin.is_some() {
-            Stdio::piped()
-        } else {
-            Stdio::null()
-        })
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
     let started = Instant::now();
-    let Some((mut child, _registration)) = cancellation.spawn(command, attempted)? else {
+    let Some(SpawnedInGroup {
+        mut child,
+        registration: _registration,
+        stdout,
+        stderr,
+    }) = spawn_in_group(command, stdin.is_some(), cancellation, attempted)?
+    else {
         return Err(EffectFailure::InterpreterFault(
             InterpreterFault::Interrupted,
         ));
     };
-    let stdout = child.stdout.take().ok_or(EffectFailure::InterpreterFault(
-        InterpreterFault::BrokenPipe,
-    ))?;
-    let stderr = child.stderr.take().ok_or(EffectFailure::InterpreterFault(
-        InterpreterFault::BrokenPipe,
-    ))?;
     let stdout = std::thread::spawn(move || read_bounded(stdout, output_limit));
     let stderr = std::thread::spawn(move || {
         if capture_stderr_tail {
             read_bounded_tail(stderr, output_limit)
         } else {
-            read_bounded(stderr, output_limit).map(|captured| (captured, false))
+            read_bounded(stderr, output_limit)
         }
     });
     if let Some(bytes) = stdin {
@@ -1436,7 +1721,7 @@ fn drive_subprocess_inner(
     }
     drop(child.stdin.take());
     let status = wait_for_subprocess(&mut child, started, deadline, cancellation)?;
-    let stdout = stdout
+    let (stdout, stdout_truncated) = stdout
         .join()
         .map_err(|_| EffectFailure::InterpreterFault(InterpreterFault::Other))?
         .map_err(subprocess_io_failure)?;
@@ -1447,8 +1732,140 @@ fn drive_subprocess_inner(
     Ok(DrivenSubprocess {
         status,
         stdout,
+        stdout_truncated,
         stderr,
         stderr_truncated,
+    })
+}
+
+/// A child spawned in a fresh process group registered with its cancellation, with both
+/// output pipes taken. `None` means the cancellation won before the spawn.
+struct SpawnedInGroup<'cancel> {
+    child: std::process::Child,
+    registration: ProcessGroupRegistration<'cancel>,
+    stdout: std::process::ChildStdout,
+    stderr: std::process::ChildStderr,
+}
+
+/// The spawn both drivers share: fresh process group, piped output, and stdin piped only
+/// when the caller writes it.
+fn spawn_in_group<'cancel>(
+    command: &mut Command,
+    stdin: bool,
+    cancellation: &'cancel SubprocessCancellation,
+    attempted: &mut bool,
+) -> Result<Option<SpawnedInGroup<'cancel>>, EffectFailure> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt as _;
+        command.process_group(0);
+    }
+    command
+        .stdin(if stdin { Stdio::piped() } else { Stdio::null() })
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let Some((mut child, registration)) = cancellation.spawn(command, attempted)? else {
+        return Ok(None);
+    };
+    let broken = EffectFailure::InterpreterFault(InterpreterFault::BrokenPipe);
+    let stdout = child.stdout.take().ok_or(broken.clone())?;
+    let stderr = child.stderr.take().ok_or(broken)?;
+    Ok(Some(SpawnedInGroup {
+        child,
+        registration,
+        stdout,
+        stderr,
+    }))
+}
+
+/// How a child driven to one deadline ended.
+pub(crate) enum DeadlineRun {
+    /// Both streams reached EOF and the child exited before the deadline.
+    Exited(std::process::ExitStatus),
+    /// The streams or the child did not finish before the deadline; the group was ended.
+    DeadlineExceeded,
+    /// The cancellation won before the spawn or ended the child.
+    Interrupted,
+}
+
+/// Drive one child, with null stdin, until `deadline`: one thread reads both pipes with
+/// [`crate::wake::wait_readable_until`], and the wait uses the same deadline through
+/// [`SubprocessCancellation::deadline`]. At the deadline our pipe ends close, so no reader
+/// stays blocked on a descendant's pipe. `output` receives stdout (0) or stderr (1) in chunks.
+pub(crate) fn drive_until(
+    command: &mut Command,
+    deadline: Instant,
+    cancellation: &SubprocessCancellation,
+    mut output: impl FnMut(usize, &[u8]),
+) -> Result<DeadlineRun, EffectFailure> {
+    use std::os::fd::AsFd as _;
+    let mut attempted = false;
+    let Some(SpawnedInGroup {
+        mut child,
+        registration: _registration,
+        stdout,
+        stderr,
+    }) = spawn_in_group(command, false, cancellation, &mut attempted)?
+    else {
+        return Ok(DeadlineRun::Interrupted);
+    };
+    let pipe = |fd: std::os::fd::OwnedFd| Some(std::fs::File::from(fd));
+    let mut streams = [pipe(stdout.into()), pipe(stderr.into())];
+    let mut chunk = [0_u8; 8 * 1024];
+    while streams.iter().any(Option::is_some) && Instant::now() < deadline {
+        let open = streams
+            .iter()
+            .enumerate()
+            .filter_map(|(index, pipe)| pipe.as_ref().map(|pipe| (index, pipe.as_fd())))
+            .collect::<Vec<_>>();
+        let woke = crate::wake::wait_readable_until(
+            &open.iter().map(|(_, fd)| *fd).collect::<Vec<_>>(),
+            Some(deadline),
+        )
+        .map_err(subprocess_io_failure)?;
+        let ready = open
+            .iter()
+            .enumerate()
+            .filter(|(at, _)| woke.at(*at))
+            .map(|(_, (index, _))| *index)
+            .collect::<Vec<_>>();
+        for index in ready {
+            let pipe = &mut streams[index];
+            let read = match pipe.as_mut().map(|pipe| pipe.read(&mut chunk)) {
+                Some(Ok(read)) => read,
+                Some(Err(error)) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+                Some(Err(error)) => return Err(subprocess_io_failure(error)),
+                None => continue,
+            };
+            if read == 0 {
+                *pipe = None;
+                continue;
+            }
+            output(index, &chunk[..read]);
+        }
+    }
+    let finished = streams.iter().all(Option::is_none);
+    drop(streams);
+    let now = Instant::now();
+    if !finished || now >= deadline {
+        terminate_subprocess(&mut child, cancellation, TerminatedBy::Deadline)?;
+        return Ok(
+            if matches!(
+                cancellation.terminated_by(child.id()),
+                Some(TerminatedBy::Stop)
+            ) {
+                DeadlineRun::Interrupted
+            } else {
+                DeadlineRun::DeadlineExceeded
+            },
+        );
+    }
+    let status = wait_for_subprocess(&mut child, now, Some(deadline - now), cancellation);
+    Ok(match status {
+        Ok(status) => DeadlineRun::Exited(status),
+        Err(_) if cancellation.is_cancelled() => DeadlineRun::Interrupted,
+        Err(EffectFailure::TransportTerminal) => DeadlineRun::DeadlineExceeded,
+        Err(failure) => return Err(failure),
     })
 }
 
@@ -1458,41 +1875,47 @@ fn wait_for_subprocess(
     deadline: Option<Duration>,
     cancellation: &SubprocessCancellation,
 ) -> Result<std::process::ExitStatus, EffectFailure> {
-    if cancellation.is_cancelled() || cancellation.termination_requested(child.id()) {
-        interrupt_subprocess(child, Some(cancellation))?;
+    if cancellation.is_cancelled() || cancellation.terminated_by(child.id()).is_some() {
+        terminate_subprocess(child, cancellation, TerminatedBy::Stop)?;
         return Err(EffectFailure::InterpreterFault(
             InterpreterFault::Interrupted,
         ));
     }
     let group = child.id();
-    let armed = deadline.map(|deadline| cancellation.deadline(group, started + deadline));
-    let fired = armed.as_ref().map(SubprocessDeadline::flag);
+    let armed = match deadline {
+        Some(deadline) => match cancellation.deadline(group, started + deadline) {
+            Ok(armed) => Some(armed),
+            Err(_) => {
+                let _ = terminate_subprocess(child, cancellation, TerminatedBy::Stop);
+                return Err(EffectFailure::InterpreterFault(
+                    InterpreterFault::ResourceExhausted,
+                ));
+            }
+        },
+        None => None,
+    };
     let status = child.wait().map_err(subprocess_io_failure);
     drop(armed);
     let status = status?;
-    if fired.is_some_and(|fired| fired.load(Ordering::SeqCst))
-        || cancellation.termination_requested(group)
-    {
-        return Err(EffectFailure::InterpreterFault(
+    match cancellation.terminated_by(group) {
+        None => Ok(status),
+        Some(TerminatedBy::Stop) => Err(EffectFailure::InterpreterFault(
             InterpreterFault::Interrupted,
-        ));
+        )),
+        Some(TerminatedBy::Deadline) => Err(EffectFailure::TransportTerminal),
     }
-    Ok(status)
 }
 
-fn interrupt_subprocess(
+fn terminate_subprocess(
     child: &mut std::process::Child,
-    cancellation: Option<&SubprocessCancellation>,
+    cancellation: &SubprocessCancellation,
+    by: TerminatedBy,
 ) -> Result<(), EffectFailure> {
     #[cfg(unix)]
-    let killed = if let Some(cancellation) = cancellation {
-        cancellation.terminate(child.id())
-    } else {
-        child.kill()
-    };
+    let killed = cancellation.terminate(child.id(), by);
     #[cfg(not(unix))]
     let killed = {
-        let _ = cancellation;
+        let _ = (cancellation, by);
         child.kill()
     };
     match killed {
@@ -1508,15 +1931,20 @@ fn interrupt_subprocess(
     Ok(())
 }
 
-pub(crate) fn read_bounded(mut reader: impl Read, limit: usize) -> std::io::Result<Vec<u8>> {
+pub(crate) fn read_bounded(
+    mut reader: impl Read,
+    limit: usize,
+) -> std::io::Result<(Vec<u8>, bool)> {
+    let mut truncated = false;
     let mut captured = Vec::with_capacity(limit.min(8 * 1024));
     let mut chunk = [0_u8; 8 * 1024];
     loop {
         let read = reader.read(&mut chunk)?;
         if read == 0 {
-            return Ok(captured);
+            return Ok((captured, truncated));
         }
-        let remaining = limit.saturating_sub(captured.len());
+        let remaining = limit - captured.len();
+        truncated |= read > remaining;
         captured.extend_from_slice(&chunk[..read.min(remaining)]);
     }
 }
@@ -1569,6 +1997,9 @@ impl DirectExecutorSelector {
             Effect::Spawn { .. } => Ok(Self::Constructor(EffectCtor::Spawn)),
             Effect::Notify { .. } => Ok(Self::Constructor(EffectCtor::Notify)),
             Effect::AgentInvoke { invoke, .. } => Ok(Self::AgentHarness(invoke.harness().clone())),
+            Effect::HarnessOpen { .. } | Effect::HarnessSend { .. } | Effect::Edit { .. } => {
+                Ok(Self::Constructor(effect.constructor()))
+            }
             Effect::RequestApproval { .. } => Err(EffectCtor::RequestApproval),
             Effect::MutateInstance { .. } => Err(EffectCtor::MutateInstance),
             Effect::Schedule { .. } => Ok(Self::Constructor(EffectCtor::Schedule)),
@@ -1589,11 +2020,14 @@ impl DirectExecutorSelector {
                     | EffectCtor::Spawn
                     | EffectCtor::Notify
                     | EffectCtor::Schedule
-                    | EffectCtor::PeerDiscover
                     | EffectCtor::PeerBind
                     | EffectCtor::PeerSend
                     | EffectCtor::PeerUnbind
-                    | EffectCtor::PeerReceive,
+                    | EffectCtor::PeerReceive
+                    | EffectCtor::PeerAcknowledge
+                    | EffectCtor::HarnessOpen
+                    | EffectCtor::HarnessSend
+                    | EffectCtor::Edit,
             ) | Self::AgentHarness(_)
         )
     }
@@ -1602,7 +2036,6 @@ impl DirectExecutorSelector {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum DirectExecutorRegistrationError {
     EmptySelectors,
-    EmptyProcessTargets,
     UnsupportedSelector(DirectExecutorSelector),
     DuplicateSelector(DirectExecutorSelector),
     SelectorAlreadyRegistered(DirectExecutorSelector),
@@ -1613,9 +2046,6 @@ impl fmt::Display for DirectExecutorRegistrationError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::EmptySelectors => formatter.write_str("direct executor has no selectors"),
-            Self::EmptyProcessTargets => {
-                formatter.write_str("process executor allowlist names no programs")
-            }
             Self::UnsupportedSelector(selector) => {
                 write!(
                     formatter,
@@ -1680,6 +2110,18 @@ impl fmt::Display for DirectExecutorSubmitError {
                     "the executor's program does not exist or is not an executable file"
                 )
             }
+            Self::ExecutorRejected(SubmitError::HarnessVersionUnsupported) => formatter.write_str(
+                "the executor's program version is older than the minimum supported version",
+            ),
+            Self::ExecutorRejected(SubmitError::Unbound) => {
+                write!(formatter, "the executor's harness is not bound")
+            }
+            Self::ExecutorRejected(SubmitError::TerminalUnbound) => {
+                formatter.write_str("the executor's terminal is not bound")
+            }
+            Self::ExecutorRejected(SubmitError::TerminalProgramNotExecutable) => {
+                formatter.write_str("the terminal program does not exist or is not executable")
+            }
         }
     }
 }
@@ -1689,7 +2131,7 @@ impl Error for DirectExecutorSubmitError {}
 pub struct DirectEffectExecutorRegistry {
     outcome_waker: Option<std::task::Waker>,
     process_worker_leases: Option<ProcessWorkerLeases>,
-    secret_vault: Option<Arc<crate::SecretVault>>,
+    secrets: crate::webhook_ingress::SecretSource,
     selectors: BTreeMap<DirectExecutorSelector, usize>,
     executors: Vec<Box<dyn Interpreter<circular_runtime::EffectId> + Send>>,
     next_poll: usize,
@@ -1707,7 +2149,7 @@ impl DirectEffectExecutorRegistry {
         Self {
             outcome_waker: None,
             process_worker_leases: None,
-            secret_vault: None,
+            secrets: crate::webhook_ingress::SecretSource::None,
             selectors: BTreeMap::new(),
             executors: Vec::new(),
             next_poll: 0,
@@ -1722,12 +2164,19 @@ impl DirectEffectExecutorRegistry {
     }
 
     pub(crate) fn bind_secret_vault(&mut self, vault: Option<Arc<crate::SecretVault>>) {
-        self.secret_vault = vault;
+        self.secrets = match vault {
+            Some(vault) => crate::webhook_ingress::SecretSource::Preloaded(vault),
+            None => crate::webhook_ingress::SecretSource::None,
+        };
+    }
+
+    pub(crate) fn bind_secret_source(&mut self, secrets: crate::webhook_ingress::SecretSource) {
+        self.secrets = secrets;
     }
 
     pub(crate) fn empty_on_same_vault(&self) -> Self {
         let mut registry = Self::new();
-        registry.bind_secret_vault(self.secret_vault.clone());
+        registry.bind_secret_source(self.secrets.clone());
         registry
     }
 
@@ -1735,15 +2184,18 @@ impl DirectEffectExecutorRegistry {
         &self,
         (outcome, detail): (EffectOutcome<circular_runtime::EffectId>, Option<String>),
     ) -> (EffectOutcome<circular_runtime::EffectId>, Option<String>) {
-        let Some(vault) = self.secret_vault.as_deref() else {
-            return (outcome, detail);
+        let safe = match self.secrets.load_vault() {
+            Ok(None) => true,
+            Ok(Some(vault)) => {
+                circular_runtime::encode_outcome(outcome.result(), outcome.failure_progress())
+                    .is_ok_and(|bytes| !vault.contains_material(&bytes))
+                    && !detail
+                        .as_ref()
+                        .is_some_and(|text| vault.contains_material(text.as_bytes()))
+            }
+            Err(_) => false,
         };
-        let leaks = circular_runtime::encode_outcome(outcome.result(), outcome.failure_progress())
-            .is_ok_and(|bytes| vault.contains_material(&bytes))
-            || detail
-                .as_ref()
-                .is_some_and(|text| vault.contains_material(text.as_bytes()));
-        if leaks {
+        if !safe {
             (
                 EffectOutcome::new(
                     outcome.correlation().clone(),
@@ -1775,20 +2227,43 @@ impl DirectEffectExecutorRegistry {
 
     pub fn register_process(
         &mut self,
-        grant: &WorkspaceProcessGrant,
         workspace: NormalizedPath,
+        state: &std::path::Path,
+        write_grant: &FsWriteGrant,
+        egress: &[circular_runtime::EgressEntry],
         max_output_bytes: usize,
         deadline: Duration,
     ) -> Result<(), DirectExecutorRegistrationError> {
-        if grant.parameters().targets().is_empty() {
-            return Err(DirectExecutorRegistrationError::EmptyProcessTargets);
-        }
-        let mut interpreter = AllowlistedProcessInterpreter::<circular_runtime::EffectId>::new(
-            grant,
+        self.register_process_with_worker(
             workspace,
+            state,
+            write_grant,
+            egress,
+            max_output_bytes,
+            deadline,
+            None,
+        )
+    }
+
+    pub(crate) fn register_process_with_worker(
+        &mut self,
+        workspace: NormalizedPath,
+        state: &std::path::Path,
+        write_grant: &FsWriteGrant,
+        egress: &[circular_runtime::EgressEntry],
+        max_output_bytes: usize,
+        deadline: Duration,
+        worker: Option<crate::kernel::worker::Mailbox>,
+    ) -> Result<(), DirectExecutorRegistrationError> {
+        let mut interpreter = AllowlistedProcessInterpreter::<circular_runtime::EffectId>::new(
+            workspace,
+            state.to_path_buf(),
+            write_grant.clone(),
+            egress.to_vec(),
             max_output_bytes,
             deadline,
         );
+        interpreter.worker = worker.map(|mailbox| mailbox.invocations());
         if let Some(leases) = &self.process_worker_leases {
             let leases = leases.clone();
             interpreter.lease_reader = Some(Arc::new(move |key| {
@@ -1803,21 +2278,32 @@ impl DirectEffectExecutorRegistry {
 
     pub fn register_http(
         &mut self,
-        grant: &HttpFetchGrant,
         max_body_bytes: usize,
         timeout: Duration,
         vault: Option<Arc<crate::SecretVault>>,
     ) -> Result<(), DirectExecutorRegistrationError> {
-        if vault.is_some() {
-            self.bind_secret_vault(vault.clone());
+        let secrets = match vault {
+            Some(vault) => crate::webhook_ingress::SecretSource::Preloaded(vault),
+            None => crate::webhook_ingress::SecretSource::None,
+        };
+        self.register_http_with_secrets(max_body_bytes, timeout, secrets)
+    }
+
+    pub(crate) fn register_http_with_secrets(
+        &mut self,
+        max_body_bytes: usize,
+        timeout: Duration,
+        secrets: crate::webhook_ingress::SecretSource,
+    ) -> Result<(), DirectExecutorRegistrationError> {
+        if !matches!(secrets, crate::webhook_ingress::SecretSource::None) {
+            self.bind_secret_source(secrets.clone());
         }
         self.register(
             [DirectExecutorSelector::Constructor(EffectCtor::Http)],
-            HttpFetchInterpreter::<circular_runtime::EffectId>::new(
-                grant,
+            HttpFetchInterpreter::<circular_runtime::EffectId>::with_secret_source(
                 max_body_bytes,
                 timeout,
-                vault,
+                secrets,
             ),
         )
     }
@@ -1839,7 +2325,7 @@ impl DirectEffectExecutorRegistry {
         }
         self.register(
             [DirectExecutorSelector::Constructor(EffectCtor::Notify)],
-            NotificationInterpreter::<circular_runtime::EffectId>::new(grant, endpoints),
+            NotificationInterpreter::<circular_runtime::EffectId>::new(endpoints),
         )
     }
 
@@ -1974,15 +2460,23 @@ impl DirectEffectExecutorRegistry {
             .map_err(DirectExecutorSubmitError::ExecutorRejected)
     }
 
-    pub fn next_outcome(&mut self) -> Option<EffectOutcome<circular_runtime::EffectId>> {
-        self.next_outcome_with_detail().map(|(outcome, _)| outcome)
-    }
-
-    fn next_outcome_with_detail(
+    pub(crate) fn next_outcome(
         &mut self,
-    ) -> Option<(EffectOutcome<circular_runtime::EffectId>, Option<String>)> {
-        self.poll_executors()
-            .map(|settled| self.guard_outcome(settled))
+        diagnostics: &crate::diagnostics::Diagnostics,
+    ) -> Option<EffectOutcome<circular_runtime::EffectId>> {
+        let settled = self.poll_executors()?;
+        let (outcome, detail) = self.guard_outcome(settled);
+        if let Some(detail) = detail {
+            let kind = match outcome.result() {
+                Ok(payload) => payload.kind_tag(),
+                Err(failure) => failure.kind_tag(),
+            };
+            diagnostics.send(format!(
+                "circular: effect {} ({kind}): {detail:?}",
+                outcome.correlation()
+            ));
+        }
+        Some(outcome)
     }
 
     fn poll_executors(
@@ -2003,11 +2497,87 @@ impl DirectEffectExecutorRegistry {
             outcome
         })
     }
+
+    pub(crate) fn take_deferred_wait(
+        &mut self,
+    ) -> Option<(
+        circular_runtime::EffectId,
+        SubmitError<circular_runtime::EffectId>,
+    )> {
+        for executor in &mut self.executors {
+            if let Some(deferred) = executor.take_deferred_wait() {
+                return Some(deferred);
+            }
+        }
+        None
+    }
 }
 
 #[cfg(test)]
 mod vault_security_tests {
     use super::*;
+
+    #[test]
+    fn missing_secret_settles_the_live_http_effect_before_transport() {
+        use circular_runtime::{
+            Capability, GrantIssuer, HttpFetchGrant, HttpHeader, HttpHosts, HttpRequestSpec,
+            HttpUrl,
+        };
+        let url = HttpUrl::try_new("https://example.invalid/").unwrap();
+        let grant = HttpFetchGrant::http_fetch(HttpHosts::exact([url.host()]));
+        let spec = HttpRequestSpec::try_new(
+            HttpMethod::Get,
+            url,
+            [HttpHeader::try_new_secret("authorization", "token").unwrap()],
+            Vec::new(),
+        )
+        .unwrap();
+        let effect = Effect::http(GrantIssuer::new().issue(&grant), None, spec);
+        let state = circular_testkit::temp::StateDir::new("http-vault");
+        let boundary = HttpFetchBoundary {
+            max_body_bytes: 1024,
+            timeout: Duration::from_secs(1),
+            secrets: crate::webhook_ingress::SecretSource::SecretsRoot(state.path().to_owned()),
+        };
+        assert_eq!(
+            boundary.perform(&effect),
+            Err(EffectFailure::ParameterDenied {
+                capability: Capability::HttpFetch
+            })
+        );
+    }
+
+    #[test]
+    fn unreadable_vault_suppresses_outcome_and_detail_at_settlement() {
+        let state = circular_testkit::temp::StateDir::new("outcome-vault");
+        let root = state.path().join("secrets");
+        let mut registry = DirectEffectExecutorRegistry::new();
+        registry.bind_secret_source(crate::webhook_ingress::SecretSource::SecretsRoot(
+            root.clone(),
+        ));
+        let settle = || {
+            registry.guard_outcome((
+                EffectOutcome::new(
+                    crate::test_effect(0),
+                    Ok(OutcomePayload::FileBytes((&b"private output"[..]).into())),
+                ),
+                Some("private detail".to_owned()),
+            ))
+        };
+        let (outcome, detail) = settle();
+        assert!(outcome.result().is_ok());
+        assert_eq!(detail.as_deref(), Some("private detail"));
+        std::fs::write(root, b"invalid vault root").unwrap();
+        let (outcome, detail) = settle();
+        assert_eq!(outcome.correlation(), &crate::test_effect(0));
+        assert_eq!(
+            outcome.result(),
+            &Err(EffectFailure::InterpreterFault(
+                InterpreterFault::InvalidInput
+            ))
+        );
+        assert!(detail.is_none());
+    }
 
     #[test]
     fn security_http_transport_has_independent_literal_boundaries() {
@@ -2024,7 +2594,9 @@ mod vault_security_tests {
             ("http://2130706433/", false),
         ] {
             assert_eq!(
-                permits_http_transport(&circular_runtime::HttpUrl::try_new(raw).unwrap()),
+                circular_runtime::HttpUrl::try_new(raw)
+                    .unwrap()
+                    .permits_transport(),
                 expected,
                 "{raw}"
             );

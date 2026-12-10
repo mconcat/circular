@@ -1,8 +1,8 @@
 
 use crate::{
-    AtomicStoreTransactionPort, CheckpointOwners, CrashDurableTransactionPort,
-    RecoveredTransactionModel, RecoveringTransactionModel, RecoveryTerminal, StoreTransaction,
-    StoreTransactionFailure, StoreTransactionReceipt, TransactionSchema,
+    AtomicStoreTransactionPort, CrashDurableTransactionPort, RecoveredTransactionModel,
+    RecoveringTransactionModel, StoreTransaction, StoreTransactionFailure, StoreTransactionReceipt,
+    TransactionObservation, TransactionSchema,
 };
 use std::collections::VecDeque;
 use std::convert::Infallible;
@@ -66,12 +66,9 @@ impl<S: TransactionSchema> ScriptedDurablePort<S> {
     #[must_use]
     pub fn with_script(steps: impl IntoIterator<Item = ScriptedCommitStep<S>>) -> Self {
         let model = RecoveringTransactionModel::empty()
-            .recover(
-                &CheckpointOwners::default(),
-                |_, _| -> Result<RecoveryTerminal<S>, Infallible> {
-                    unreachable!("an empty model does not terminalize")
-                },
-            )
+            .recover(|_, _| -> Result<TransactionObservation<S>, Infallible> {
+                unreachable!("an empty model does not terminalize")
+            })
             .expect("recovery of an empty model succeeds")
             .into_parts()
             .0;
@@ -201,11 +198,6 @@ mod tests {
         type ApprovalKey = u8;
         type Approval = &'static str;
         type ApprovalTicket = &'static str;
-        type ActorId = u8;
-        type Incarnation = u8;
-        type CheckpointStamp = u8;
-        type CheckpointState = &'static str;
-        type Outcome = &'static str;
         type ObservationKey = u8;
         type Observation = &'static str;
     }

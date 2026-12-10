@@ -1,3 +1,4 @@
+//! The four compatibility axes. No compatibility grades.
 
 use crate::{ObjectValue, PayloadVersionTag, Value};
 use std::fmt;

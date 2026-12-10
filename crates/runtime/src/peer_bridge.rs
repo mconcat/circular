@@ -9,10 +9,9 @@ use std::error::Error;
 use std::fmt;
 
 use crate::{
-    AdmittedPeerEvent, BindRequest, DiscoverRequest, DurablyCommittedPeerEvent, InboundPolicy,
-    PeerAcknowledgeError, PeerAdapter, PeerAdapterCapabilities, PeerAdapterName, PeerBinding,
-    PeerBindingId, PeerCursor, PeerEvent, PeerEventStream, PeerFailure, PeerSnapshot, SendRequest,
-    SubmissionReceipt, UnbindReceipt,
+    AdmittedPeerEvent, BindRequest, DurablyCommittedPeerEvent, InboundPolicy, PeerAcknowledgeError,
+    PeerAdapter, PeerAdapterCapabilities, PeerAdapterName, PeerBinding, PeerBindingId, PeerCursor,
+    PeerEvent, PeerEventStream, PeerFailure, SendRequest, SubmissionReceipt, UnbindReceipt,
 };
 
 /// Version of the local bridge/plugin protocol used to reach one provider harness.
@@ -75,9 +74,11 @@ pub trait VersionedPeerBridge {
 pub trait ProviderPeerBridge: VersionedPeerBridge {
     fn set_receive_waker(&mut self, _waker: std::task::Waker) {}
 
-    fn discover(&mut self, request: DiscoverRequest) -> Result<PeerSnapshot, PeerFailure>;
-
-    fn bind(&mut self, request: BindRequest) -> Result<PeerBinding, PeerFailure>;
+    fn bind(
+        &mut self,
+        request: BindRequest,
+        resume: &crate::BindResume,
+    ) -> Result<PeerBinding, PeerFailure>;
 
     fn send(&mut self, request: SendRequest) -> Result<SubmissionReceipt, PeerFailure>;
 
@@ -93,6 +94,8 @@ pub trait ProviderPeerBridge: VersionedPeerBridge {
     ) -> Result<AdmittedPeerEvent, PeerAcknowledgeError>;
 
     fn unbind(&mut self, binding: &PeerBindingId) -> Result<UnbindReceipt, PeerFailure>;
+
+    fn deactivate(&mut self, _close_now: bool) {}
 }
 
 pub struct BridgePeerAdapter<B> {
@@ -150,13 +153,13 @@ impl<B: ProviderPeerBridge> PeerAdapter for BridgePeerAdapter<B> {
         self.bridge.capabilities()
     }
 
-    fn discover(&mut self, request: DiscoverRequest) -> Result<PeerSnapshot, PeerFailure> {
-        self.bridge.discover(request)
-    }
-
-    fn bind(&mut self, request: BindRequest) -> Result<PeerBinding, PeerFailure> {
+    fn bind(
+        &mut self,
+        request: BindRequest,
+        resume: &crate::BindResume,
+    ) -> Result<PeerBinding, PeerFailure> {
         let policy = request.inbound_policy().clone();
-        let binding = self.bridge.bind(request)?;
+        let binding = self.bridge.bind(request, resume)?;
         self.inbound_policies.insert(binding.id().clone(), policy);
         Ok(binding)
     }
@@ -189,6 +192,13 @@ impl<B: ProviderPeerBridge> PeerAdapter for BridgePeerAdapter<B> {
         self.inbound_policies.remove(binding);
         Ok(receipt)
     }
+
+    fn deactivate(&mut self, close_now: bool) {
+        self.bridge.deactivate(close_now);
+        if close_now {
+            self.inbound_policies.clear();
+        }
+    }
 }
 
 #[cfg(test)]
@@ -196,10 +206,10 @@ mod tests {
     use super::*;
     use crate::{
         BindingLease, CrashDurablePeerOutcomeArrival, DeliveryDisposition, ExternalPeerSend,
-        InboundPolicy, MemoryPeerAdapter, OpaqueProviderFields, Peer, PeerActorIncarnation,
-        PeerAvailability, PeerBindingCapabilities, PeerBody, PeerCapabilities, PeerDisplayName,
-        PeerEvent, PeerFailureKind, PeerKind, PeerMessageId, PeerOutcomeArrivalReceipt,
-        PeerOutcomeArrivalStore, PeerRealmId, PeerStamp, ProviderMessageId, commit_peer_event,
+        InboundPolicy, MemoryPeerAdapter, OpaqueProviderFields, PeerActorIncarnation, PeerAddress,
+        PeerBindingCapabilities, PeerBody, PeerDisplayName, PeerEvent, PeerFailureKind,
+        PeerMessageId, PeerOutcomeArrivalReceipt, PeerOutcomeArrivalStore, PeerRealmId, PeerStamp,
+        ProviderMessageId, commit_peer_event,
     };
     use std::convert::Infallible;
     use std::num::NonZeroUsize;
@@ -239,14 +249,13 @@ mod tests {
     }
 
     impl ProviderPeerBridge for RecordingBridge {
-        fn discover(&mut self, request: DiscoverRequest) -> Result<PeerSnapshot, PeerFailure> {
-            self.push("discover");
-            self.inner.discover(request)
-        }
-
-        fn bind(&mut self, request: BindRequest) -> Result<PeerBinding, PeerFailure> {
+        fn bind(
+            &mut self,
+            request: BindRequest,
+            resume: &crate::BindResume,
+        ) -> Result<PeerBinding, PeerFailure> {
             self.push("bind");
-            self.inner.bind(request)
+            self.inner.bind(request, resume)
         }
 
         fn send(&mut self, request: SendRequest) -> Result<SubmissionReceipt, PeerFailure> {
@@ -302,31 +311,22 @@ mod tests {
 
     fn exercise(adapter: &mut BridgePeerAdapter<RecordingBridge>, expected_calls: &[&str]) {
         let realm = PeerRealmId::try_new(&b"realm"[..]).unwrap();
-        let external = adapter.bridge_mut().inner.register_external_peer(
-            realm.clone(),
-            display("external"),
-            PeerKind::Thread,
-            PeerAvailability::Idle,
-            PeerCapabilities::new(true, true, true),
-        );
-
-        let peers = adapter
-            .discover(DiscoverRequest::new(
-                adapter.name().clone(),
-                realm.clone(),
-                None,
-            ))
-            .unwrap();
-        assert_eq!(peers.peers(), std::slice::from_ref(&external));
+        let external = adapter
+            .bridge_mut()
+            .inner
+            .register_external_peer(realm.clone());
         let binding = adapter
-            .bind(BindRequest::new(
-                adapter.name().clone(),
-                PeerActorIncarnation::try_new(&b"actor"[..], &b"incarnation"[..]).unwrap(),
-                realm,
-                Some(display("Circular")),
-                InboundPolicy::AnyKnownPeer,
-                NonZeroUsize::new(4).unwrap(),
-            ))
+            .bind(
+                BindRequest::new(
+                    adapter.name().clone(),
+                    PeerActorIncarnation::try_new(&b"actor"[..], &b"incarnation"[..]).unwrap(),
+                    realm,
+                    Some(display("Circular")),
+                    InboundPolicy::AnyKnownPeer,
+                    NonZeroUsize::new(4).unwrap(),
+                ),
+                &Default::default(),
+            )
             .unwrap();
         assert_eq!(binding.lease(), BindingLease::Process);
         assert_eq!(
@@ -339,7 +339,7 @@ mod tests {
             .send(SendRequest::new(
                 binding.id().clone(),
                 outbound.clone(),
-                external.address().clone(),
+                external.clone(),
                 PeerBody::try_new("hello").unwrap(),
                 None,
                 OpaqueProviderFields::empty(),
@@ -353,9 +353,9 @@ mod tests {
             .inner
             .inject_external(ExternalPeerSend::new(
                 Some(ProviderMessageId::try_new(&b"provider-inbound"[..]).unwrap()),
-                external.address().clone(),
+                external.clone(),
                 binding.address().clone(),
-                Some(external.address().clone()),
+                Some(external.clone()),
                 Some(outbound),
                 PeerBody::try_new("reply").unwrap(),
                 OpaqueProviderFields::empty(),
@@ -380,7 +380,6 @@ mod tests {
     }
 
     const SHARED_CONTRACT_CALLS: &[&str] = &[
-        "discover",
         "bind",
         "send",
         "receive",
@@ -416,18 +415,22 @@ mod tests {
     }
 
     impl ProviderPeerBridge for PermissiveBridge {
-        fn discover(&mut self, request: DiscoverRequest) -> Result<PeerSnapshot, PeerFailure> {
-            self.inner.discover(request)
-        }
-        fn bind(&mut self, request: BindRequest) -> Result<PeerBinding, PeerFailure> {
-            self.inner.bind(BindRequest::new(
-                request.adapter().clone(),
-                request.actor().clone(),
-                request.realm().clone(),
-                request.requested_name().cloned(),
-                InboundPolicy::AnyKnownPeer,
-                request.inbox_capacity(),
-            ))
+        fn bind(
+            &mut self,
+            request: BindRequest,
+            resume: &crate::BindResume,
+        ) -> Result<PeerBinding, PeerFailure> {
+            self.inner.bind(
+                BindRequest::new(
+                    request.adapter().clone(),
+                    request.actor().clone(),
+                    request.realm().clone(),
+                    request.requested_name().cloned(),
+                    InboundPolicy::AnyKnownPeer,
+                    request.inbox_capacity(),
+                ),
+                resume,
+            )
         }
         fn send(&mut self, request: SendRequest) -> Result<SubmissionReceipt, PeerFailure> {
             self.inner.send(request)
@@ -462,20 +465,16 @@ mod tests {
     fn external(
         adapter: &mut BridgePeerAdapter<PermissiveBridge>,
         realm: &PeerRealmId,
-        name: &str,
-    ) -> Peer {
-        adapter.bridge_mut().inner.register_external_peer(
-            realm.clone(),
-            display(name),
-            PeerKind::Session,
-            PeerAvailability::Idle,
-            PeerCapabilities::new(true, true, true),
-        )
+    ) -> PeerAddress {
+        adapter
+            .bridge_mut()
+            .inner
+            .register_external_peer(realm.clone())
     }
 
     fn deliver(
         adapter: &mut BridgePeerAdapter<PermissiveBridge>,
-        from: &Peer,
+        from: &PeerAddress,
         to: &PeerBinding,
         body: &str,
     ) {
@@ -484,7 +483,7 @@ mod tests {
             .inner
             .inject_external(ExternalPeerSend::new(
                 None,
-                from.address().clone(),
+                from.clone(),
                 to.address().clone(),
                 None,
                 None,
@@ -514,10 +513,11 @@ mod tests {
     }
 
     impl ProviderPeerBridge for ScriptedInboundBridge {
-        fn discover(&mut self, _request: DiscoverRequest) -> Result<PeerSnapshot, PeerFailure> {
-            Err(PeerFailure::UnsupportedCapability)
-        }
-        fn bind(&mut self, _request: BindRequest) -> Result<PeerBinding, PeerFailure> {
+        fn bind(
+            &mut self,
+            _request: BindRequest,
+            _resume: &crate::BindResume,
+        ) -> Result<PeerBinding, PeerFailure> {
             Err(PeerFailure::UnsupportedCapability)
         }
         fn send(&mut self, _request: SendRequest) -> Result<SubmissionReceipt, PeerFailure> {
@@ -546,27 +546,24 @@ mod tests {
         let name = PeerAdapterName::try_new(BRIDGED).unwrap();
         let realm = PeerRealmId::try_new(&b"realm"[..]).unwrap();
         let mut memory = MemoryPeerAdapter::new(name.clone());
-        let sender = memory.register_external_peer(
-            realm.clone(),
-            display("sender"),
-            PeerKind::Session,
-            PeerAvailability::Idle,
-            PeerCapabilities::new(true, true, true),
-        );
+        let sender = memory.register_external_peer(realm.clone());
         let binding = memory
-            .bind(BindRequest::new(
-                name.clone(),
-                PeerActorIncarnation::try_new(&b"actor"[..], &b"incarnation"[..]).unwrap(),
-                realm,
-                Some(display("Circular")),
-                InboundPolicy::AnyKnownPeer,
-                NonZeroUsize::new(4).unwrap(),
-            ))
+            .bind(
+                BindRequest::new(
+                    name.clone(),
+                    PeerActorIncarnation::try_new(&b"actor"[..], &b"incarnation"[..]).unwrap(),
+                    realm,
+                    Some(display("Circular")),
+                    InboundPolicy::AnyKnownPeer,
+                    NonZeroUsize::new(4).unwrap(),
+                ),
+                &Default::default(),
+            )
             .unwrap();
         memory
             .inject_external(ExternalPeerSend::new(
                 None,
-                sender.address().clone(),
+                sender.clone(),
                 binding.address().clone(),
                 None,
                 None,
@@ -607,6 +604,7 @@ mod tests {
             None,
             DeliveryDisposition::Accepted,
             PeerStamp::new(1),
+            crate::OpaqueProviderFields::empty(),
         )
         .unwrap();
         assert_ne!(receipt.disposition(), DeliveryDisposition::Delivered);

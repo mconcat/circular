@@ -1,23 +1,27 @@
+import { authoredPortName } from '../../protocol/src/internal/authored-port-name.js';
+import { snapshotPorts } from './snapshot-ports.js';
+export { scopeAdmissions } from './snapshot-ports.js';
+import { makeDiagnostic } from './diagnostic.js';
 import { compareSourceNames } from './source-order.js';
-import { joinConfigIssue, assembleConfigIssue } from "@circular/core/internal";
 import { compactTemplateCommands } from './template-commands.js';
 /** Product reconstruction of flat programs, including Concrete and Template module bundles. */
 import { printExportSurface } from './export-surface-printer.js';
 import { noteFromCommand } from './notes.js';
 import * as core from '@circular/core';
-import { decodePortFlow, deriveBoundaryPortId } from '@circular/protocol';
+import { decodePortFlow } from '@circular/protocol';
 import { constructorSpelling, COMBINATOR_NAMES, publicName } from '@circular/core/internal';
-import { DEFAULT_EDGE_ATTRS, declarationPayloadValue, declarationCommandFromValue } from '@circular/protocol/declaration';
-import { actorSpelling, boundarySpelling, bindingIdentifier, replicatorPolicy, propertyKey, identifierName } from './generator-syntax.js';
+import { constructorSyntax, isContainerSpelling, templateConfigKeys } from '../../core/src/constructor-syntax.js';
+import { configReference, isConfigReference } from '../../core/src/form-config.js';
+import { WRITABLE_SPELLINGS } from '../../core/src/surface.generated.js';
+import { DEFAULT_EDGE_ATTRS, declarationPayloadValue, declarationCommandFromValue, declarationAddressFromValue } from '@circular/protocol/declaration';
+import { boundarySpelling } from './generator-syntax.js';
+import { bindingIdentifier, exportBindings, exportAlias as printExportAlias, scopeModulePaths, templateModulePaths, propertyKey, identifierName, scopeNames, nameKey, nameParts, scopedNameKey, lookupNameKey } from './declaration-names.js';
 
-function refuse(message, commandIndex = null, kind = null, detail = null) {
-  return Object.freeze({ status: "rejected", diagnostics: Object.freeze([Object.freeze({
-    phase: "Lowering", class: "Rejection", code: 0,
-    primary: commandIndex === null
-      ? { kind: "Bundle", module: "main.ts", specifier: null }
-      : { kind: "Command", commandIndex, path: null },
-    related: [], message, args: [kind, detail],
-  })]) });
+function refuse(message, commandIndex = null, kind = null, detail = null, protocol) {
+  return Object.freeze({ status: "rejected", diagnostics: Object.freeze([makeDiagnostic(
+    "Lowering", message, commandIndex === null ? null : { kind: "Command", commandIndex, path: null },
+    { args: [kind, detail], code: protocol?.code, protocol },
+  )]) });
 }
 
 function sameBytes(left, right) {
@@ -25,38 +29,43 @@ function sameBytes(left, right) {
     && left.length === right.length && left.every((byte, index) => byte === right[index]);
 }
 
-function literal(value, seen = new Set()) {
+const literalGlobals = ['Number', 'Uint8Array', 'globalThis'];
+function printLiteral(shadowed, value, seen = new Set(), expressions, fieldOrder) {
+  if (expressions?.has(value)) return expressions.get(value);
   if (value === null) return "null";
   if (typeof value === "string" || typeof value === "boolean") return JSON.stringify(value).replace(/\u2028/g, "\\u2028").replace(/\u2029/g, "\\u2029");
   if (typeof value === "bigint") return `${value}n`;
   if (typeof value === "number") {
     if (Object.is(value, -0)) return "-0";
-    if (Number.isNaN(value)) return "Number.NaN";
-    if (value === Infinity) return "Number.POSITIVE_INFINITY";
-    if (value === -Infinity) return "Number.NEGATIVE_INFINITY";
+    const number = shadowed === "Number" ? "globalThis.Number" : "Number";
+    if (Number.isNaN(value)) return `${number}.NaN`;
+    if (value === Infinity) return `${number}.POSITIVE_INFINITY`;
+    if (value === -Infinity) return `${number}.NEGATIVE_INFINITY`;
     return String(value);
   }
-  if (value instanceof Uint8Array) return `new Uint8Array([${[...value].join(", ")}])`;
+  if (value instanceof Uint8Array) return `new ${shadowed === "Uint8Array" ? "globalThis.Uint8Array" : "Uint8Array"}([${[...value].join(", ")}])`;
   if (typeof value !== "object" || seen.has(value)) throw new TypeError("unsupported or cyclic source value");
   seen.add(value);
   try {
     if (Array.isArray(value)) {
       if (Object.keys(value).length !== value.length) throw new TypeError("sparse or extended array");
-      return `[${value.map((item) => literal(item, seen)).join(", ")}]`;
+      return `[${value.map((item) => printLiteral(shadowed, item, seen, expressions, fieldOrder)).join(", ")}]`;
     }
     if (![Object.prototype, null].includes(Object.getPrototypeOf(value))) throw new TypeError("non-value object");
-    if (Reflect.ownKeys(value).some((key) => typeof key !== "string")) throw new TypeError("symbol field");
-    return `{ ${Object.keys(value).sort().map((key) => {
+    if (Reflect.ownKeys(value).some((key) => typeof key !== "string")) throw new TypeError("object has a symbol key");
+    const first = fieldOrder?.get(value) ?? [];
+    const keys = [...first, ...Object.keys(value).sort().filter(key => !first.includes(key))];
+    return `{ ${keys.map((key) => {
       const descriptor = Object.getOwnPropertyDescriptor(value, key);
       if (!descriptor.enumerable || !("value" in descriptor)) throw new TypeError("non-data field");
-      return `${propertyKey(key)}: ${literal(descriptor.value, seen)}`;
+      return `${propertyKey(key)}: ${printLiteral(shadowed, descriptor.value, seen, expressions, fieldOrder)}`;
     }).join(", ")} }`;
   } finally { seen.delete(value); }
 }
 
+const literal = printLiteral.bind(null, undefined);
+
 const CONTENT = new Set(['UpsertActor', 'UpsertEdge', 'UpsertScope', 'MoveToScope', 'SetFlags', 'SetPresentation', 'UpsertExportMount', 'UpsertAnnotation']);
-const ENVELOPE = new Set(['BeginEpoch', 'ValidateEpoch', 'CommitEpoch']);
-const DEFAULT_FLAGS = { bypass: false, mute: false, pause: false };
 const same = (a, b) => literal(a) === literal(b);
 const commandSame = (a, b) => a.kind === 'SetPresentation'
   ? same({ ...a, presentation: b.presentation }, b) && same(declarationPayloadValue(a, { context: (a.owner.actor ?? a.owner.annotation).arm === 'relative' ? 'snapshot' : 'mutation' }),
@@ -74,35 +83,38 @@ function pinnedCommand(command) {
 }
 
 function inputSource(config) {
-  if (config === null || typeof config !== 'object' || !Object.hasOwn(config, 'shape')) return config;
+  if (config === null || typeof config !== 'object' || !Object.hasOwn(config, 'shape') || isConfigReference(config.shape)) return config;
   const flow = decodePortFlow(config.shape);
   if (flow.kind !== 'Stream' || flow.item.kind !== 'Base') throw new TypeError('input shape is not a stream of one base type');
   return { ...config, shape: flow.item.base };
 }
-function boundarySource(type, config) {
-  const keys = type === 'input' ? ['label', 'shape'] : ['label'];
+function boundarySource(spelling, config) {
+  const keys = spelling === 'project_input' ? ['label', 'shape']
+    : spelling === 'project_output' ? ['label'] : ['label', 'primary'];
   if (typeof config?.label !== 'string' || !config.label || Object.keys(config).some(key => !keys.includes(key))) return null;
-  const { label: topic, ...declared } = type === 'input' ? inputSource(config) : config;
+  if (spelling === 'output') return config;
+  if (spelling !== 'project_input') return { topic: config.label };
+  const { label: topic, ...declared } = inputSource(config);
   return { topic, ...declared };
 }
 
-function configArguments(spelling, config) {
-  if (['bang', 'tap', 'counter', 'match'].includes(spelling)) {
-    if (spelling === 'bang' ? !config || Object.keys(config).length !== 0 : config !== null) throw new TypeError('invalid no-config value');
+function configArguments(spelling, config, print = literal) {
+  const { configCount, expressionKey: key } = constructorSyntax(spelling);
+  if (configCount === 0) {
+    if (COMBINATOR_NAMES.includes(spelling) ? !config || Object.keys(config).length !== 0 : config !== null) throw new TypeError('invalid no-config value');
     return [];
   }
-  const key = { map: 'transform', filter: 'predicate', alert: 'predicate' }[spelling];
   if (key) {
-    if (!config || typeof config[key] !== 'string') throw new TypeError('stored CEL must be a string');
-    if (spelling === 'alert') {
-      const { predicate, ...rest } = config;
-      return [literal(predicate), literal(rest)];
+    if (!config || typeof config[key] !== 'string' && !isConfigReference(config[key])) throw new TypeError('stored CEL must be a string or a config reference');
+    if (configCount === 2) {
+      const { [key]: expression, ...rest } = config;
+      return [print(expression), print(rest)];
     }
     if (Object.keys(config).length !== 1) throw new TypeError('constructor cannot preserve extra config fields');
-    return [literal(config[key])];
+    return [print(config[key])];
   }
-  if (spelling === 'input') return [literal(inputSource(config))];
-  const canonical = literal(config);
+  if (spelling === 'input') return [print(inputSource(config))];
+  const canonical = print(config);
   if (spelling === 'form') {
     let flow;
     try { flow = decodePortFlow(config?.fields); }
@@ -112,29 +124,13 @@ function configArguments(spelling, config) {
       const fields = flow.item.fields;
       const names = Object.keys(Object.fromEntries(fields.map(field => [field.name, field.shape.base])));
       if (names.every((name, index) => name === fields[index].name)) {
-        const map = `{ ${fields.map(field => `${propertyKey(field.name)}: ${literal(field.shape.base)}`).join(', ')} }`;
-        return [`{ ${Object.keys(config).sort().map(key => `${propertyKey(key)}: ${key === 'fields' ? map : literal(config[key])}`).join(', ')} }`];
+        const map = `{ ${fields.map(field => `${propertyKey(field.name)}: ${print(field.shape.base)}`).join(', ')} }`;
+        return [`{ ${Object.keys(config).sort().map(key => `${propertyKey(key)}: ${key === 'fields' ? map : print(config[key])}`).join(', ')} }`];
       }
     }
   }
   return [canonical];
 }
-
-const reconstructionPort = (id, primary) => Object.freeze({ id, primary });
-export const FIXED_SOURCE_RECONSTRUCTION_PORTS = Object.freeze({
-  join: Object.freeze({
-    in_ports: Object.freeze(['event', 'state', 'remove'].map(id => reconstructionPort(id, id === 'event'))),
-    out_ports: Object.freeze([reconstructionPort('event', true)]),
-  }),
-  assemble: Object.freeze({
-    in_ports: Object.freeze([reconstructionPort('event', true)]),
-    out_ports: Object.freeze([reconstructionPort('event', true), reconstructionPort('_error', false)]),
-  }),
-  match: Object.freeze({
-    in_ports: Object.freeze([reconstructionPort('event', true)]),
-    out_ports: Object.freeze([reconstructionPort('ok', true), reconstructionPort('err', false)]),
-  }),
-});
 
 /**
  * The order a generated program declares its actors in, read off the fold's own wires.
@@ -224,11 +220,12 @@ function flowOrder(items, nameOf, wires) {
 
 /** Complete compacted log + pinned catalog + optional admission ports keyed by actor binding. */
 function generateFlatProgram(commands, options, projections = new Map(), bundle = null, template = null) {
+  const literal = printLiteral.bind(null, template?.name);
+  const explicitDefaults = options?.explicitDefaults && !template?.name;
   if (!Array.isArray(commands)) return refuse('authoring.generator.complete-log-required');
   if (typeof options?.sdkVersion !== 'string' || !options.sdkVersion || !(options.specSet instanceof Uint8Array)
     || typeof options.bindings?.canonical !== 'function') return refuse('authoring.generator.pin-required');
   const actors = [], edges = [], flags = [], presentations = [], mounts = [], annotations = [], byName = new Map();
-  let begin = null, validated = false, committed = false, validationEpoch;
   for (let index = 0; index < commands.length; index++) {
     const command = commands[index], kind = command?.kind;
     if (kind === 'UpsertActor' && COMBINATOR_NAMES.includes(command.declaration?.actorType)) return refuse('authoring.generator.combinator-actor-not-supported', index, kind, command.declaration.actorType);
@@ -238,7 +235,7 @@ function generateFlatProgram(commands, options, projections = new Map(), bundle 
       }
       if (Object.hasOwn(command.declaration ?? {}, 'operations') && !Object.hasOwn(command.declaration, 'surface')) return refuse('authoring.generator.operations-not-supported', index, kind);
     }
-    if (!CONTENT.has(kind) && !ENVELOPE.has(kind)) return refuse('authoring.generator.unsupported-command', index, kind ?? null);
+    if (!CONTENT.has(kind)) return refuse('authoring.generator.unsupported-command', index, kind ?? null);
     try {
       let context = 'mutation', payload;
       try { payload = declarationPayloadValue(pinnedCommand(command), { context }); }
@@ -247,70 +244,47 @@ function generateFlatProgram(commands, options, projections = new Map(), bundle 
         context = 'snapshot'; payload = declarationPayloadValue(pinnedCommand(command), { context });
       }
       if (!commandSame(pinnedCommand(command), declarationCommandFromValue(kind, payload, { context }))) throw new TypeError('unrepresented or noncanonical command field');
-      if (kind === 'BeginEpoch') {
-        if (index !== 0) throw new TypeError('BeginEpoch must open the single epoch');
-        if (command.scope.value.length) return refuse('authoring.generator.scope-not-supported', index, kind);
-        if (!sameBytes(command.expectedEnvironment.specSet, options.specSet)) return refuse('authoring.generator.spec-set-mismatch', index, kind);
-        begin = command;
-      } else if (kind === 'ValidateEpoch') {
-        if (!begin || validated || committed) throw new TypeError('ValidateEpoch is out of order');
-        validated = true; validationEpoch = command.epoch;
-      } else if (kind === 'CommitEpoch') {
-        if (!begin || committed || index !== commands.length - 1 || validated && !same(command.epoch, validationEpoch)) throw new TypeError('CommitEpoch is out of order');
-        committed = true;
-      } else {
-        if (validated || committed) throw new TypeError('content follows validation');
-        if (kind === 'UpsertActor') {
-          const name = command.actor.value.local, d = command.declaration;
-          if (!bindingIdentifier(name) || byName.has(name)) throw new TypeError('actor identity is not a unique export binding');
-          if (d.actorType === 'assemble') {
-            const issue = assembleConfigIssue(d.config);
-            if (issue) throw new TypeError(issue);
-          }
-          if (d.actorType === "join") {
-            const issue = joinConfigIssue(d.config);
-            if (issue) throw new TypeError(issue);
-          }
-
-          const resolved = options.bindings.canonical(d.actorType);
-          if (resolved.status !== 'resolved') return refuse('authoring.generator.constructor-unresolved', index, kind, d.actorType);
-          const b = resolved.binding;
-          if (b.actorTypeId !== d.actorType || b.importSpecifier !== '@circular/core' || constructorSpelling(core[b.constructorExport]) !== d.actorType) {
-            return refuse('authoring.generator.constructor-not-normalized', index, kind, d.actorType);
-          }
-          const catalog = options.catalog?.find(row => row.actor_type === d.actorType);
-          const admission = options.admissions?.get(name);
-          if (admission && (admission.actor_type !== d.actorType || !same(admission.config, d.config))) throw new TypeError('admission does not describe the stored actor');
-          const boundaryPorts = d.actorType === 'input' ? { in_ports: [], out_ports: [{
-            id: deriveBoundaryPortId('inlet', command.actor.value, 0n), primary: true,
-          }] } : null;
-          const fixedSourcePorts = !catalog ? FIXED_SOURCE_RECONSTRUCTION_PORTS[d.actorType] ?? null : null;
-          const ports = admission ?? boundaryPorts ?? (catalog?.ports_unavailable_reason == null ? catalog : null) ?? fixedSourcePorts;
-          if (d.actorType === 'match' && !ports) throw new TypeError('match ports unavailable in catalog/admission');
-          const projection = projections.get(name);
-          const actor = { name, index, order: actors.length, command, spelling: projection?.spelling ?? d.actorType,
-            portNames: projection?.portNames, portsKnown: Boolean(projection || admission || fixedSourcePorts || (catalog && catalog.ports_unavailable_reason == null)),
-            args: projection?.args ?? configArguments(d.actorType, d.config), inputs: projection?.inputs ?? ports?.in_ports ?? [], outputs: projection?.outputs ?? ports?.out_ports ?? [] };
-          actors.push(actor); byName.set(name, actor);
-        } else if (kind === 'UpsertEdge') edges.push({ index, command });
-        else if (kind === 'UpsertExportMount') mounts.push({ index, command });
-        else if (kind === 'SetPresentation') presentations.push({ index, command });
-        else if (kind === 'UpsertAnnotation') annotations.push({ index, command });
-        else flags.push({ index, command });
-      }
+      if (kind === 'UpsertActor') {
+        const name = command.actor.value.local, d = command.declaration;
+        if (byName.has(name)) throw new TypeError('another actor already uses this export binding');
+        const resolved = options.bindings.canonical(d.actorType);
+        if (resolved.status !== 'resolved') return refuse('authoring.generator.constructor-unresolved', index, kind, d.actorType);
+        const b = resolved.binding;
+        if (b.actorTypeId !== d.actorType || b.importSpecifier !== '@circular/core' || constructorSpelling(core[b.constructorExport]) !== d.actorType) {
+          return refuse('authoring.generator.constructor-not-normalized', index, kind, d.actorType);
+        }
+        const catalog = options.catalog?.find(row => row.actor_type === d.actorType);
+        const admission = options.admissions?.get(nameKey([name]));
+        if (admission?.actor_type && (admission.actor_type !== d.actorType || !same(admission.config, d.config))) throw new TypeError('admission does not describe the stored actor');
+        const actorPorts = admission ?? (!template?.name && catalog?.ports_unavailable_reason == null ? catalog : null);
+        if ((!catalog || !actorPorts) && d.actorType === 'match') throw new TypeError(`port information for ${d.actorType} is unavailable from the catalog or admission result`);
+        const projection = projections.get(name);
+        const actor = { name, index, order: actors.length, command, spelling: projection?.spelling ?? d.actorType,
+          printConfig: projection?.printConfig,
+          args: projection?.args ?? (d.configRefs?.length ? null : configArguments(d.actorType, d.config, literal)),
+          inputs: projection?.inputs ?? actorPorts?.in_ports ?? [], outputs: projection?.outputs ?? actorPorts?.out_ports ?? [] };
+        actors.push(actor); byName.set(name, actor);
+      } else if (kind === 'UpsertEdge') edges.push({ index, command });
+      else if (kind === 'UpsertExportMount') mounts.push({ index, command });
+      else if (kind === 'SetPresentation') presentations.push({ index, command });
+      else if (kind === 'UpsertAnnotation') annotations.push({ index, command });
+      else flags.push({ index, command });
     } catch (error) { return refuse('authoring.generator.invalid-command', index, kind, error.message); }
   }
-  if (begin && !committed) return refuse('authoring.generator.incomplete-epoch');
   const flow = flowOrder(actors, actor => actor.name, edges.map(({ command }) =>
-    [command.declaration.from.actor.local, command.declaration.to.actor.local]));
+    [command.declaration.from.actor.local, command.declaration.to.actor.local]).concat(actors.flatMap(actor =>
+      (actor.command.declaration.configRefs ?? []).map(reference => [reference.from.actor.local, actor.name]))));
   actors.splice(0, actors.length, ...flow);
   actors.forEach((actor, order) => { actor.order = order; });
-  if (bundle) for (const actor of actors) bundle.actors.set([...bundle.scope, actor.name].join('/'), {
-    ...actor, name: [...bundle.scope, actor.name].join('.actors.'),
+  if (bundle) for (const actor of actors) bundle.actors.set(nameKey([...bundle.scope, actor.name]), {
+    ...actor,
   });
-  const keyOf = local => [...(bundle?.scope ?? []), local].join('/');
+  const keyOf = local => nameKey([...(bundle?.scope ?? []), local]);
   const actorOwner = actor => ({ actor: keyOf(actor.name) });
-  const lines = [], imports = new Map(), used = new Set([...byName.keys(), ...(template?.bindings ?? []), ...(template?.name ? [template.name] : [])]), notesById = new Map();
+  const taken = [...literalGlobals, ...(template?.bindings ?? []), ...(template?.name ? [template.name] : [])];
+  const locals = exportBindings([...byName.keys()], taken);
+  for (const actor of actors) actor.local = locals.get(actor.name);
+  const lines = [], imports = new Map(), used = new Set([...locals.values(), ...taken]), notesById = new Map();
   const say = (text, owner, refs = []) => lines.push({ text, owner, refs: [...new Set(refs)] });
   for (const { index, command } of annotations) {
     try {
@@ -324,15 +298,19 @@ function generateFlatProgram(commands, options, projections = new Map(), bundle 
   }
   let finalPresentations;
   const primary = (ports, id) => ports.filter(p => p.primary).length === 1 && ports.some(p => p.primary && p.id === id);
-  const prefix = edge => (edge.command.declaration.attrs.preprocess ?? []).map(step => `.${step.kind}(${configArguments(step.kind, step.config).join(', ')})`).join('');
-  const portName = (actor, port, direction) => actor.portNames?.[direction].get(port) ?? port;
+  const prefix = edge => (edge.command.declaration.attrs.preprocess ?? []).map(step => `.${step.kind}(${configArguments(step.kind, step.config, literal).join(', ')})`).join('');
+  const portName = (actor, port, direction) => {
+    const ports = direction === 'out' ? actor.outputs : actor.inputs;
+    const row = ports.find(row => row.id === port);
+    if (!row) throw new TypeError(`unknown ${direction} port ${actor.name}.${port} in the catalog or admission result`);
+    return authoredPortName(row);
+  };
   const endpoint = (actor, port, direction) => {
     const ports = direction === 'out' ? actor.outputs : actor.inputs;
-    if (actor.portsKnown && !ports.some(p => p.id === port)) {
-      throw new TypeError(`unknown ${direction} port ${actor.name}.${port} in catalog/admission`);
-    }
-    if (actor.spelling === 'match' && direction === 'out') return actor.name + property(port);
-    return actor.name + (primary(ports, port) ? '' : `.${direction}${property(portName(actor, port, direction))}`);
+    const name = portName(actor, port, direction);
+    if (actor.spelling === 'match' && direction === 'out') return (actor.local ?? actor.name) + property(name);
+    const useDefault = primary(ports, port) && (!isContainerSpelling(actor.spelling) || name === port);
+    return (actor.local ?? actor.name) + (useDefault ? '' : `.${direction}${property(name)}`);
   };
   const resolve = key => {
     if (key.scope.length) throw new TypeError('command references a scoped actor');
@@ -347,10 +325,16 @@ function generateFlatProgram(commands, options, projections = new Map(), bundle 
       const owner = entry.command.owner.actor ? resolve(address.value) : notesById.get(address.value.local);
       if (!owner || address.value.scope.length) throw new TypeError('command references an undeclared presentation owner');
       entry.owner = entry.command.owner.actor ? actorOwner(owner) : { annotation: keyOf(owner.id) };
-      byOwner.set(owner, entry);
+      const previous = byOwner.get(owner);
+      byOwner.set(owner, { ...entry, command: { ...entry.command, presentation: { ...previous?.command.presentation, ...entry.command.presentation } } });
     }
     for (const [owner, entry] of byOwner) {
       const p = entry.command.presentation, chain = [];
+      const defaults = Object.fromEntries(['label', 'group', 'anchor', 'fixed', 'size', 'board', 'view']
+        .filter(axis => p[axis] == null).map(axis => [axis, null]));
+      if (!p.collapsed) defaults.collapsed = false;
+      entry.reset = explicitDefaults && Object.keys(defaults).length
+        ? `${owner.local ?? owner.name}.setPresentation(${literal(defaults)});` : null;
       const add = (method, ...args) => chain.push(`.${method}(${args.map(value => literal(value)).join(', ')})`);
       if (p.label != null) add('label', p.label);
       if (p.fixed != null) add('at', Number(p.fixed.x), Number(p.fixed.y));
@@ -370,27 +354,62 @@ function generateFlatProgram(commands, options, projections = new Map(), bundle 
         const method = p.anchor.kind === 'Relative'
           ? { Before: 'before', After: 'after' }[p.anchor.relation]
           : { Horizontal: 'alignHorizontal', Vertical: 'alignVertical' }[p.anchor.axis];
-        chain.push(`.${method}(${target.name})`);
+        chain.push(`.${method}(${target.local ?? target.name})`);
       }
-      if (!chain.length && p.collapsed === false) add('collapsed', false);
-      entry.text = chain.length ? `${owner.name}${chain.join('')};` : null;
+      entry.text = chain.length ? `${owner.local ?? owner.name}${chain.join('')};` : null;
     }
     finalPresentations = [...byOwner.values()];
     for (const edge of edges) {
       const d = edge.command.declaration;
       edge.source = resolve(d.from.actor); edge.target = resolve(d.to.actor);
-      if (['match', 'join'].includes(edge.target.spelling)) endpoint(edge.target, d.to.port, 'in');
+      if (edge.target.spelling === 'match') endpoint(edge.target, d.to.port, 'in');
       const pairCount = edges.filter(e => same(e.command.declaration.from, d.from) && same(e.command.declaration.to, d.to)).length;
       edge.options = {};
       if (pairCount > 1 || d.ordinal !== 0) edge.options.ordinal = d.ordinal;
       if (!same(d.attrs.delay, DEFAULT_EDGE_ATTRS.delay)) edge.options.delay = d.attrs.delay;
       if (!same(d.attrs.policy, DEFAULT_EDGE_ATTRS.policy)) edge.options.policy = d.attrs.policy;
       edge.fold = edge.source.order < edge.target.order && Object.keys(edge.options).length === 0
-        && !['pipeline_actor', 'replicator'].includes(edge.target.command.declaration.actorType)
+        && !isContainerSpelling(edge.target.command.declaration.actorType)
         && (edge.target.spelling !== 'match' || edges.filter(e => same(e.command.declaration.to.actor, d.to.actor)).length === 1);
       edge.ready = Math.max(edge.source.order, edge.target.order);
     }
     for (const actor of actors) {
+      const references = actor.command.declaration.configRefs ?? [];
+      if (references.length) {
+        let alias = imports.get('ref');
+        if (!alias) {
+          alias = 'ref';
+          while (used.has(alias)) alias += '_';
+          used.add(alias); imports.set('ref', alias);
+        }
+        const config = structuredClone(actor.command.declaration.config ?? {}), expressions = new Map(), fieldOrder = new Map();
+        const field = (parent, key) => {
+          if (!fieldOrder.has(parent)) fieldOrder.set(parent, []);
+          if (!fieldOrder.get(parent).includes(key)) fieldOrder.get(parent).push(key);
+        };
+        for (const reference of references) {
+          const source = resolve(reference.from.actor);
+          let parent = config;
+          for (const key of reference.slot.slice(0, -1)) {
+            field(parent, key);
+            if (!Object.hasOwn(parent, key)) Object.defineProperty(parent, key, { value: {}, enumerable: true, configurable: true });
+            parent = parent[key];
+          }
+          const key = reference.slot.at(-1);
+          const marker = configReference(reference.from);
+          const outlet = `${source.local}.out${property(portName(source, reference.from.port, 'out'))}`;
+          const args = [outlet];
+          if (Object.hasOwn(parent, key)) {
+            const literalConfig = parent === config && actor.command.declaration.actorType === 'input' ? inputSource(config) : parent;
+            args.push(literal(literalConfig[key]));
+          }
+          expressions.set(marker, `${alias}(${args.join(', ')})`);
+          field(parent, key);
+          Object.defineProperty(parent, key, { value: marker, enumerable: true, configurable: true });
+        }
+        const print = value => literal(value, new Set(), expressions, fieldOrder);
+        actor.args = actor.printConfig ? actor.printConfig(config, print) : configArguments(actor.spelling, config, print);
+      }
       const incoming = edges.filter(e => e.target === actor && e.fold), args = [...actor.args];
       let receiver;
       if (incoming.length === 1 && actor.spelling !== 'match') {
@@ -417,18 +436,20 @@ function generateFlatProgram(commands, options, projections = new Map(), bundle 
           else args.push(`{ ${[...groups].map(([port, sources]) => `${propertyKey(portName(actor, port, 'in'))}: ${sources.length > 1 ? `[${sources.join(', ')}]` : sources[0]}`).join(', ')} }`);
         }
       }
-      say(`export let ${actor.name} = ${receiver}(${args.join(', ')});`, actorOwner(actor), incoming.map(edge => keyOf(edge.source.name)));
-      for (const entry of finalPresentations.filter(p => p.ready === actor.order && p.text)) say(entry.text, entry.owner, entry.refs);
-      if (!same(actor.command.declaration.flags, DEFAULT_FLAGS)) say(`${actor.name}.setFlags(${literal(actor.command.declaration.flags)});`, actorOwner(actor));
+      say(`${actor.local === actor.name ? 'export ' : ''}let ${actor.local} = ${receiver}(${args.join(', ')});`, actorOwner(actor), [...incoming.map(edge => keyOf(edge.source.name)), ...references.map(reference => keyOf(reference.from.actor.local))]);
+      if (!template?.name && actor.local !== actor.name) say(printExportAlias(actor.local, actor.name), actorOwner(actor));
+      for (const entry of finalPresentations.filter(p => p.ready === actor.order))
+        for (const text of [entry.reset, entry.text].filter(Boolean)) say(text, entry.owner, entry.refs);
       for (const edge of edges.filter(e => !e.fold && e.ready === actor.order)) {
         const d = edge.command.declaration;
         say(`${endpoint(edge.source, d.from.port, 'out')}${prefix(edge)}.into(${endpoint(edge.target, d.to.port, 'in')}${Object.keys(edge.options).length ? `, ${literal(edge.options)}` : ''});`,
           actorOwner(edge.target), [keyOf(edge.source.name)]);
       }
     }
-    for (const entry of flags) {
-      const actor = resolve(entry.command.actor.value);
-      say(`${actor.name}.setFlags(${literal(entry.command.flags)});`, actorOwner(actor));
+    const actorFlags = new Map(explicitDefaults ? actors.map(actor => [actor, { bypass: false, mute: false, pause: false }]) : []);
+    for (const { command } of flags) actorFlags.set(resolve(command.actor.value), command.flags);
+    for (const [actor, value] of actorFlags) {
+      if (explicitDefaults || Object.values(value).some(Boolean)) say(`${actor.local}.setFlags(${literal(value)});`, actorOwner(actor));
     }
   } catch (error) { return refuse('authoring.generator.invalid-command', null, null, error.message); }
   const mountNames = new Set();
@@ -438,23 +459,29 @@ function generateFlatProgram(commands, options, projections = new Map(), bundle 
   for (const { index, command } of mounts) {
     try {
       const name = command.mount.value.local, roles = command.declaration.roles;
-      if (mountNames.has(name) || !Object.keys(roles).length && !Object.hasOwn(command.declaration, 'surface')) throw new TypeError('mount requires unique name and nonempty roles');
+      if (mountNames.has(name)) throw new TypeError('duplicate export mount name');
+      if (!Object.keys(roles).length && !Object.hasOwn(command.declaration, 'surface')) {
+        throw new TypeError('export mount requires a role or a surface');
+      }
       mountNames.add(name);
       for (const role of ['request', 'progress', 'result', 'error']) {
         if (!Object.hasOwn(roles, role)) continue;
         const e = roles[role], actor = e.actor.scope.length && bundle
-          ? bundle.actors.get([...bundle.scope, ...e.actor.scope.map(s => s.name), e.actor.local].join('/')) : resolve(e.actor);
-        const receiverActor = actor && { ...actor, name: [...e.actor.scope.map(s => s.name), e.actor.local].join('.actors.') };
+          ? bundle.actors.get(nameKey([...bundle.scope, ...scopeNames(e.actor.scope), e.actor.local])) : resolve(e.actor);
+        const names = [...e.actor.scope.map(s => s.name), e.actor.local];
+        const receiverActor = actor && { ...actor, local: locals.get(names[0]) + names.slice(1).map(name => `.actors${property(name)}`).join('') };
         if (!actor) throw new TypeError('mount references an undeclared actor');
-        if (role === 'request' && (actor.command.declaration.actorType !== 'input' || !primary(actor.outputs, e.port))) {
-          throw new TypeError('request requires the writable boundary primary endpoint');
+        const injectable = actor.inputs.some(p => p.id === e.port && p.injectable === true);
+        if (role === 'request' && !injectable && (!WRITABLE_SPELLINGS.has(actor.spelling) || !primary(actor.outputs, e.port))) {
+          throw new TypeError('request requires a writable boundary or registered injectable inlet');
         }
-        const receiver = role === 'request' ? receiverActor.name
-          : actor.command.declaration.actorType === 'input' ? `${receiverActor.name}.out${property(e.port)}`
+        const receiver = role === 'request' ? injectable
+          ? `${receiverActor.local}.in${property(portName(actor, e.port, 'in'))}` : receiverActor.local
+          : WRITABLE_SPELLINGS.has(actor.spelling) ? `${receiverActor.local}.out${property(portName(actor, e.port, 'out'))}`
           : actor.outputs.some(p => p.id === e.port) || !actor.inputs.some(p => p.id === e.port) ? endpoint(receiverActor, e.port, 'out')
-          : `${receiverActor.name}.in${property(portName(actor, e.port, 'in'))}`;
+          : `${receiverActor.local}.in${property(portName(actor, e.port, 'in'))}`;
         say(`${receiver}.mount(${literal(name)}, ${literal(role)});`,
-          { actor: [...(bundle?.scope ?? []), ...e.actor.scope.map(s => s.name), e.actor.local].join('/') });
+          { actor: nameKey([...(bundle?.scope ?? []), ...scopeNames(e.actor.scope), e.actor.local]) });
       }
       if (Object.hasOwn(command.declaration, 'surface')) {
         hasSurfaces = true;
@@ -469,9 +496,10 @@ function generateFlatProgram(commands, options, projections = new Map(), bundle 
     used.add(alias); imports.set('note', alias);
     for (const note of notesById.values()) {
       const id = note.name === note.id ? '' : `id: ${literal(note.id)}, `;
-      say(`export let ${note.name} = ${alias}({ ${id}refs: [${note.refs.join(', ')}], text: ${literal(note.text)} });`,
+      say(`export let ${note.name} = ${alias}({ ${id}refs: [${note.refs.map(name => locals.get(name)).join(', ')}], text: ${literal(note.text)} });`,
         { annotation: keyOf(note.id) }, note.refs.map(keyOf));
-      for (const entry of finalPresentations.filter(p => p.ready === note.order && p.text)) say(entry.text, entry.owner, entry.refs);
+      for (const entry of finalPresentations.filter(p => p.ready === note.order))
+        for (const text of [entry.reset, entry.text].filter(Boolean)) say(text, entry.owner, entry.refs);
     }
   }
   const namedImports = [...imports].map(([spelling, alias]) => publicName(spelling) === alias
@@ -479,21 +507,23 @@ function generateFlatProgram(commands, options, projections = new Map(), bundle 
   const head = [...(template?.imports ?? []),
     ...(namedImports.length ? [`import { ${namedImports.join(', ')} } from "@circular/core";`] : []),
     ...(hasSurfaces ? [`import * as ${exportAlias} from "@circular/exports";`] : []), ''];
+  const returned = template?.name && actors.some(actor => actor.local !== actor.name)
+    ? [`  return { ${[...actors.map(actor => `${propertyKey(actor.name)}: ${actor.local}`),
+      ...[...notesById.values()].map(note => `${propertyKey(note.name)}: ${note.name}`)].join(', ')} };`] : [];
   const body = template?.name ? [`export function ${template.name}() {`,
-    ...lines.map(({ text }) => '  ' + text.replace(/^export let /, 'let ')), '}'] : lines.map(({ text }) => text);
+    ...lines.map(({ text }) => '  ' + text.replace(/^export let /, 'let ')), ...returned, '}'] : lines.map(({ text }) => text);
   const source = [...head, ...body, ''].join('\n');
   const first = head.length + (template?.name ? 2 : 1);
   const statements = lines.map(({ owner, refs }, index) => Object.freeze({ module: 'main.ts', line: first + index,
     owner: Object.freeze(template?.name ? { template: template.name } : owner), refs: Object.freeze(template?.name ? [] : refs) }));
   return Object.freeze({ status: 'complete', diagnostics: [], value: Object.freeze({
     program: { entry: 'main.ts', modules: new Map([['main.ts', new TextEncoder().encode(source)]]) },
-    pin: { sdkVersion: options.sdkVersion, specSet: new Uint8Array(options.specSet) }, begin,
+    pin: { sdkVersion: options.sdkVersion, specSet: new Uint8Array(options.specSet) },
     statements: Object.freeze(statements),
   }) });
 }
 
 const TEMPLATE_VALUE = new Set(['UpsertTemplate', 'RetireTemplate']);
-const CONTAINERS = ['pipeline_actor', 'replicator'];
 
 /** The stored Template values a log ends with, by name. A retired name is gone. */
 function templateValues(commands) {
@@ -510,8 +540,13 @@ function templateValues(commands) {
   return templates;
 }
 
+/**
+ * The Template functions one module names, each imported once. `reserved` are the module's own
+ * bindings; `specifier` is the way from this module to `templates/<name>.ts`. Only the import binding
+ * is aliased; the import always resolves back to the original function name.
+ */
 function templateImports(reserved, specifier) {
-  const used = new Set(reserved), references = new Map();
+  const used = new Set([...literalGlobals, ...reserved]), references = new Map();
   return {
     used, references,
     reference(template) {
@@ -532,71 +567,78 @@ function templateImports(reserved, specifier) {
  * A container bound to a stored Template value, in a Template function or at the root. Its config
  * names the value; its ports are the value's boundaries.
  */
-function templateContainer(command, templates, imports, ports) {
+function templateContainer(command, templates, imports, ports, print = literal) {
   const { actorType, config } = command.declaration;
-  if (!templates.has(config?.template) || !Array.isArray(config.in) || !Array.isArray(config.out)) throw new TypeError('container template missing');
-  const expected = actorType === 'replicator' ? ['at','capacity','in','out','template','ttl'] : ['in','out','template'];
-  if (Object.keys(config).sort().join(',') !== expected.join(',')) throw new TypeError('invalid template config');
-  if (actorType === 'replicator' && !replicatorPolicy({at:config.at,ttl:config.ttl,capacity:config.capacity})) throw new TypeError('invalid replicator policy');
-  const args = [`{ template: ${imports.reference(config.template)}, in: ${literal(config.in)}, out: ${literal(config.out)}${actorType === 'replicator' ? `, at: ${literal(config.at)}, ttl: ${literal(config.ttl)}, capacity: ${literal(config.capacity)}` : ''} }`];
-  const boundaries = (type, direction) => templates.get(config.template)
-    .filter(c => c.kind === 'UpsertActor' && c.declaration.actorType === type)
-    .map(c => [deriveBoundaryPortId(direction, c.actor.value, 0n), c.declaration.config.label]);
-  const portNames = { in: new Map(boundaries('input', 'inlet')), out: new Map(boundaries('output', 'outlet')) };
-  return { spelling: actorType, args, portNames,
-    inputs: actorType === 'replicator' ? ports?.in_ports ?? [] : [...portNames.in.keys()].map(id => ({ id, primary: false })),
-    outputs: [...portNames.out.keys()].map(id => ({ id, primary: false })) };
+  if (!templates.has(config?.template)) throw new TypeError(`container template missing: ${config?.template ?? command.actor.value.local}`);
+  if (!Array.isArray(config.in)) throw new TypeError('container config.in must be an array');
+  if (!Array.isArray(config.out)) throw new TypeError('container config.out must be an array');
+  const printConfig = (value, print = literal) => {
+    const keys = [...new Set([...templateConfigKeys(actorType), ...Object.keys(value)])].filter(key => Object.hasOwn(value, key));
+    return [`{ ${keys.map(key => `${propertyKey(key)}: ${key === 'template' ? imports.reference(value[key]) : print(value[key])}`).join(', ')} }`];
+  };
+  if (!ports) throw new TypeError(`container ports unavailable for ${command.actor.value.local}`);
+  return { spelling: actorType, args: printConfig(config, print), printConfig, inputs: ports.in_ports, outputs: ports.out_ports };
+}
+
+/** A template module reads the port rows folded in that template's namespace. */
+function generateTemplateModule(name, local, templates, templatePaths, options) {
+  const literal = printLiteral.bind(null, name);
+  const answer = options?.templateAdmissions?.get(name);
+  if (!answer || answer.rejected) {
+    return refuse('authoring.generator.invalid-template', null, name, answer?.rejected?.diagnostics[0].code ?? null);
+  }
+  const admissions = new Map(answer.items.map(row => [
+    scopedNameKey(declarationAddressFromValue(row.actor, 'actor', 'snapshot').value), row,
+  ]));
+  const actors = local.filter(c => c.kind === 'UpsertActor');
+  const projections = new Map(), imports = templateImports([...actors.map(c => c.actor.value.local), name], target => `./${templatePaths.get(target).slice('templates/'.length, -3)}`);
+  for (const command of actors) {
+    const { actorType, config } = command.declaration, binding = command.actor.value.local;
+    if (command.actor.value.scope.length) throw new TypeError('cannot declare a runtime descendant in a template');
+    const ports = admissions.get(scopedNameKey(command.actor.value));
+    const spelling = boundarySpelling(actorType, config);
+    if (spelling) {
+      const source = boundarySource(spelling, config);
+      if (!source) throw new TypeError('invalid template boundary');
+      if (!ports) throw new TypeError(`boundary ports unavailable for ${name}.${binding}`);
+      projections.set(binding, { spelling, args: [literal(source)], inputs: ports.in_ports, outputs: ports.out_ports });
+    } else if (isContainerSpelling(actorType)) projections.set(binding, templateContainer(command, templates, imports, ports, literal));
+  }
+  return generateFlatProgram(local, { ...options, admissions }, projections, null, imports.template(name));
 }
 
 /**
- * One stored Template value as its function module, `templates/<name>.ts`, printed by the flat idiom
- * emitter. A Template value has its own namespace: the admissions of standing actors, keyed by their
- * paths, never describe its actors, so its ports come from the catalog and its boundaries.
+ * A complete compacted log is partitioned by final identity; all modules use the flat §7 emitter.
+ * The root and every source scope are the concrete modules; each stored Template value is a function
+ * module. A container is either kind wherever it stands. One log may hold both.
  */
-function generateTemplateModule(name, local, templates, options) {
-  const actors = local.filter(c => c.kind === 'UpsertActor');
-  const projections = new Map(), imports = templateImports([...actors.map(c => c.actor.value.local), name], target => `./${target}`);
-  const catalogPorts = actorType => options.catalog?.find(r => r.actor_type === actorType);
-  for (const command of actors) {
-    const { actorType, config } = command.declaration, binding = command.actor.value.local;
-    if (command.actor.value.scope.length) throw new TypeError('runtime descendant is not authorable');
-    if (boundarySpelling(actorType)) {
-      const source = boundarySource(actorType, config);
-      if (!source) throw new TypeError('invalid template boundary');
-      const input = actorType === 'input', port = deriveBoundaryPortId(input ? 'inlet' : 'outlet', command.actor.value, 0n);
-      projections.set(binding, { spelling: boundarySpelling(actorType), args: [literal(source)],
-        inputs: input ? [] : [{ id: port, primary: true }], outputs: input ? [{ id: port, primary: true }] : [] });
-    } else if (CONTAINERS.includes(actorType)) projections.set(binding, templateContainer(command, templates, imports, catalogPorts(actorType)));
-  }
-  return generateFlatProgram(local, { ...options, admissions: new Map() }, projections, null, imports.template(name));
-}
-
 export function generateProgram(commands, options) {
+  if (options?.admissions) options = { ...options, admissions: new Map(
+    [...options.admissions].map(([key, row]) => [lookupNameKey(key), row])) };
   if (!Array.isArray(commands) || !commands.some(c => TEMPLATE_VALUE.has(c?.kind) || ['UpsertScope', 'MoveToScope'].includes(c?.kind)
-    || c?.kind === 'UpsertActor' && (c.actor?.value?.scope?.length || CONTAINERS.includes(c.declaration?.actorType)))) {
+    || c?.kind === 'UpsertActor' && (c.actor?.value?.scope?.length || isContainerSpelling(c.declaration?.actorType)))) {
     return generateFlatProgram(commands, options);
   }
   const templateModules = new Map();
-  let templates;
+  let templates, templatePaths;
   try {
     templates = templateValues(commands);
+    templatePaths = templateModulePaths(templates.keys());
     for (const [name, local] of [...templates].sort(([a], [b]) => compareSourceNames(a, b))) {
-      const result = generateTemplateModule(name, local, templates, options);
+      const result = generateTemplateModule(name, local, templates, templatePaths, options);
       if (result.status !== 'complete') return result;
-      const module = `templates/${name}.ts`;
+      const module = templatePaths.get(name);
       templateModules.set(module, { bytes: result.value.program.modules.get('main.ts'),
         statements: result.value.statements.map(statement => Object.freeze({ ...statement, module })) });
     }
   } catch (error) { return refuse('authoring.generator.invalid-template', null, 'UpsertTemplate', error.message); }
-  const pathOf = scope => scope.map(segment => {
-    if (Object.keys(segment).length !== 1 || !bindingIdentifier(segment.name)) throw new TypeError('scope name is not a BindingIdentifier');
-    return segment.name;
-  }).join('/');
-  const actorId = key => [...key.scope.map(s => s.name), key.local].join('/');
-  const scopes = new Map(), actors = new Map(), content = [], envelopes = [];
+  const pathOf = scope => nameKey(scopeNames(scope));
+  const actorId = scopedNameKey;
+  const rootPath = nameKey([]);
+  const scopeAt = key => nameParts(key).map(name => ({ name }));
+  const scopes = new Map(), actors = new Map(), content = [];
   let commandIndex = null, commandKind = null;
   const at = command => { commandIndex = commands.indexOf(command); commandKind = command?.kind ?? null; };
-  let begin = null, ended = false, validated = false, validationEpoch;
   try {
     for (const [index, command] of commands.entries()) {
       at(command);
@@ -607,32 +649,16 @@ export function generateProgram(commands, options) {
         if (Object.hasOwn(command.declaration ?? {}, 'operations') && !Object.hasOwn(command.declaration, 'surface')) return refuse('authoring.generator.operations-not-supported', index, kind);
         for (const endpoint of Object.values(command.declaration?.roles ?? {})) {
           pathOf(endpoint.actor.scope);
-          if (!bindingIdentifier(endpoint.actor.local)) throw new TypeError('mount endpoint is not a BindingIdentifier');
         }
       }
-      if (!CONTENT.has(kind) && !ENVELOPE.has(kind) && !['UpsertScope', 'MoveToScope'].includes(kind)) return refuse('authoring.generator.unsupported-command', index, kind);
+      if (!CONTENT.has(kind) && !['UpsertScope', 'MoveToScope'].includes(kind)) return refuse('authoring.generator.unsupported-command', index, kind);
       let context = 'mutation', payload;
       try { payload = declarationPayloadValue(pinnedCommand(command), { context }); }
       catch (error) { if (error.code !== 'ADDRESS_ARM_NOT_ADMITTED') throw error; context = 'snapshot'; payload = declarationPayloadValue(pinnedCommand(command), { context }); }
       if (!commandSame(pinnedCommand(command), declarationCommandFromValue(kind, payload, { context }))) return refuse('authoring.generator.invalid-command', index, kind);
-      if (ENVELOPE.has(kind)) {
-        envelopes.push(command);
-        if (kind === 'BeginEpoch') {
-          if (index !== 0 || command.scope.value.length) throw new TypeError('bundle requires a root-relative epoch');
-          begin = command;
-        } else if (kind === 'ValidateEpoch') {
-          if (!begin || validated || ended) throw new TypeError('invalid validation order');
-          validated = true; validationEpoch = command.epoch;
-        } else {
-          if (!begin || ended || index !== commands.length - 1 || validated && !same(validationEpoch, command.epoch)) throw new TypeError('invalid commit order');
-          ended = true;
-        }
-        continue;
-      }
-      if (validated || ended) throw new TypeError('content follows validation');
       if (kind === 'UpsertScope') {
         const path = pathOf(command.scope.value);
-        if (!path || scopes.has(path)) throw new TypeError('duplicate or root scope declaration');
+        if (path === rootPath || scopes.has(path)) throw new TypeError('duplicate or root scope declaration');
         scopes.set(path, command);
       } else if (kind === 'MoveToScope') {
         return refuse('authoring.generator.compacted-log-required', index, kind);
@@ -646,13 +672,12 @@ export function generateProgram(commands, options) {
         }
       }
     }
-    if (begin && !ended) return refuse('authoring.generator.incomplete-epoch');
     const noteIds = new Set();
     for (const command of content) {
       if (command.kind !== 'UpsertAnnotation') continue;
       try {
         const scope = command.annotation.value.scope, path = pathOf(scope);
-        if (path && !scopes.has(path)) throw new TypeError('Note scope is not declared');
+        if (path !== rootPath && !scopes.has(path)) throw new TypeError('Note scope is not declared');
         const note = noteFromCommand(command, scope), id = JSON.stringify([scope, note.id]);
         if (noteIds.has(id) || note.refs.some(local => ![...actors.values()].some(actor => same(actor.actor.value, { scope, local })))) throw new TypeError('duplicate Note or unresolved ref');
         noteIds.add(id);
@@ -663,56 +688,61 @@ export function generateProgram(commands, options) {
       at(command);
       if (sourceScope(command) && !scopes.has(id)) throw new TypeError('container has no explicit paired scope');
       const parent = pathOf(command.actor.value.scope);
-      if (parent && !scopes.has(parent)) throw new TypeError('actor has no declared scope');
+      if (parent !== rootPath && !scopes.has(parent)) throw new TypeError('actor has no declared scope');
     }
+    const scopePaths = scopeModulePaths([...scopes.keys()].map(scopeAt));
+    const moduleAt = key => key === rootPath ? 'main.ts' : scopePaths.get(key);
     const projections = new Map();
     const projectionsOf = path => { if (!projections.has(path)) projections.set(path, new Map()); return projections.get(path); };
     const byName = (a, b) => compareSourceNames(a.actor.value.local, b.actor.value.local);
-    const root = templateImports([...actors.values()].filter(c => !c.actor.value.scope.length).map(c => c.actor.value.local), target => `./templates/${target}`);
-    for (const command of [...actors.values()].filter(c => CONTAINERS.includes(c.declaration.actorType) && !sourceScope(c)).sort(byName)) {
+    const root = templateImports([...actors.values()].filter(c => !c.actor.value.scope.length).map(c => c.actor.value.local), target => `./${templatePaths.get(target).slice(0, -3)}`);
+    const templateImportsByScope = new Map([[rootPath, root]]);
+    for (const path of scopes.keys()) templateImportsByScope.set(path, templateImports(
+      [...actors.values()].filter(c => pathOf(c.actor.value.scope) === path).map(c => c.actor.value.local),
+      target => `${'../'.repeat(nameParts(path).length)}${templatePaths.get(target).slice(0, -3)}`));
+    for (const command of [...actors.values()].filter(c => isContainerSpelling(c.declaration.actorType) && !sourceScope(c)).sort(byName)) {
       at(command);
-      if (command.actor.value.scope.length) throw new TypeError('template-bound container in a source scope has no SDK spelling');
-      projectionsOf('').set(command.actor.value.local, templateContainer(command, templates, root,
-        options?.admissions?.get(command.actor.value.local) ?? options?.catalog?.find(row => row.actor_type === command.declaration.actorType)));
+      const parent = pathOf(command.actor.value.scope);
+      const fact = options?.admissions?.get(scopedNameKey(command.actor.value));
+      projectionsOf(parent).set(command.actor.value.local, templateContainer(command, templates, templateImportsByScope.get(parent), fact));
     }
     for (const [path, scope] of scopes) {
       at(scope);
       const container = actors.get(path);
       if (scope.declaration.role === 'Template') throw new TypeError('template scope has no authored form');
-      if (!container || !sourceScope(container)) throw new TypeError('scope has no paired container of matching role');
+      if (!container || !sourceScope(container)) throw new TypeError('scope has no corresponding container with the required role');
       const parent = pathOf(container.actor.value.scope);
-      const config = { source: `scopes/${path}.ts`, in: [], out: [] }, seen = new Set();
-      const portNames = { in: new Map(), out: new Map() };
+      const config = { source: moduleAt(path), in: [], out: [] };
+      const ports = options?.admissions?.get(scopedNameKey(container.actor.value));
+      if (!ports) throw new TypeError('committed container ports unavailable');
       for (const [direction, type] of [['in', 'input'], ['out', 'output']]) {
-        const entries = scope.declaration.boundary[direction === 'in' ? 'inlets' : 'outlets'];
         const topics = new Set();
-        for (const binding of entries) {
-          const id = actorId(binding.inner.actor), child = actors.get(id);
-          if (!child || pathOf(child.actor.value.scope) !== path || child.declaration.actorType !== type || seen.has(id)) throw new TypeError('boundary identity or direction mismatch');
-          seen.add(id);
-          const source = boundarySource(type, child.declaration.config), topic = source?.topic;
-          if (!source) throw new TypeError('boundary config differs from parent topic');
-          if (topics.has(topic)) throw new TypeError('duplicate boundary topic');
+        for (const child of actors.values()) {
+          if (pathOf(child.actor.value.scope) !== path || child.declaration.actorType !== type) continue;
+          const spelling = boundarySpelling(type, child.declaration.config);
+          const source = boundarySource(spelling, child.declaration.config), topic = child.declaration.config?.label;
+          if (!source || topics.has(topic)) throw new TypeError('invalid or duplicate boundary topic');
           topics.add(topic);
-          const { inner: { port: inner }, outer } = binding;
-          config[direction].push(topic);
-          portNames[direction].set(outer, topic);
-          projectionsOf(path).set(child.actor.value.local, { spelling: actorSpelling(type, child.actor.value.scope), args: [literal(source)],
-            inputs: direction === 'out' ? [{ id: inner, primary: true }] : [], outputs: direction === 'in' ? [{ id: inner, primary: true }] : [] });
+          const childPorts = options?.admissions?.get(scopedNameKey(child.actor.value));
+          if (!childPorts) throw new TypeError('committed boundary ports unavailable');
+          if (source.topic !== undefined) config[direction].push(topic);
+          projectionsOf(path).set(child.actor.value.local, { spelling, args: [literal(source)],
+            inputs: childPorts.in_ports, outputs: childPorts.out_ports });
+        }
+        for (const port of ports[direction === 'in' ? 'in_ports' : 'out_ports']) {
+          if (!topics.has(authoredPortName(port))) throw new TypeError('boundary port has no authored topic');
         }
       }
-      for (const [id, child] of actors) if (pathOf(child.actor.value.scope) === path && ['input', 'output'].includes(child.declaration.actorType) && !seen.has(id)) throw new TypeError('boundary actor has no counterpart');
       projectionsOf(parent).set(container.actor.value.local, { spelling: 'pipeline_actor',
-        args: [literal(config)], portNames,
-        inputs: [...portNames.in.keys()].map(id => ({ id, primary: false })),
-        outputs: [...portNames.out.keys()].map(id => ({ id, primary: false })) });
+        args: [literal(config)], inputs: ports.in_ports, outputs: ports.out_ports });
     }
-    const groups = new Map([['', []], ...[...scopes.keys()].map(path => [path, []])]);
+
+    const groups = new Map([[rootPath, []], ...[...scopes.keys()].map(path => [path, []])]);
     for (const command of content) {
       at(command);
       if (command.kind === 'UpsertExportMount') {
         const path = pathOf(command.mount.value.scope);
-        if (!groups.has(path)) throw new TypeError('mount scope not declared');
+        if (!groups.has(path)) throw new TypeError('the mount belongs to an undeclared scope');
         const scope = command.mount.value.scope;
         const roles = Object.fromEntries(Object.entries(command.declaration.roles).map(([role, endpoint]) => {
           if (!same(endpoint.actor.scope.slice(0, scope.length), scope)) throw new TypeError('mount endpoint is outside its scope');
@@ -722,17 +752,17 @@ export function generateProgram(commands, options) {
           declaration: { ...command.declaration, roles } });
       } else if (command.kind === 'UpsertEdge') {
         const d = command.declaration, path = pathOf(d.from.actor.scope);
-        if (path !== pathOf(d.to.actor.scope)) throw new TypeError('edge crosses module boundary without container');
-        if (!groups.has(path)) throw new TypeError('edge scope not declared');
+        if (path !== pathOf(d.to.actor.scope)) throw new TypeError('wire crosses a module boundary without a container');
+        if (!groups.has(path)) throw new TypeError('the wire belongs to an undeclared scope');
         const endpoint = e => ({ ...e, actor: { ...e.actor, scope: [] } });
         const from = endpoint(d.from), to = endpoint(d.to);
         groups.get(path).push({ ...command, edge: { ...command.edge, value: { from, to, ordinal: d.ordinal } }, declaration: { ...d, from, to } });
       } else if (command.kind === 'SetPresentation') {
         const path = pathOf((command.owner.actor ?? command.owner.annotation).value.scope), p = command.presentation;
-        if (!groups.has(path)) throw new TypeError('presentation scope not declared');
+        if (!groups.has(path)) throw new TypeError('the presentation belongs to an undeclared scope');
         let anchor = p.anchor;
         if (anchor != null && anchor !== 'Flow') {
-          if (pathOf(anchor.target.scope) !== path) throw new TypeError('presentation anchor crosses module boundary');
+          if (pathOf(anchor.target.scope) !== path) throw new TypeError('presentation anchor crosses a module boundary');
           anchor = { ...anchor, target: { ...anchor.target, scope: [] } };
         }
         groups.get(path).push({ ...command,
@@ -746,30 +776,35 @@ export function generateProgram(commands, options) {
           declaration: { ...command.declaration, refs: command.declaration.refs.map(ref => ({ ...ref, scope: [] })) } });
       } else {
         const path = pathOf(command.actor.value.scope);
-        if (!groups.has(path)) throw new TypeError('actor scope not declared');
-        groups.get(path).push({ ...command, actor: { ...command.actor, value: { ...command.actor.value, scope: [] } } });
+        if (!groups.has(path)) throw new TypeError('the actor belongs to an undeclared scope');
+        const declaration = command.kind === 'UpsertActor' && command.declaration.configRefs?.length
+          ? { ...command.declaration, configRefs: command.declaration.configRefs.map(reference => {
+            if (pathOf(reference.from.actor.scope) !== path) throw new TypeError('config reference crosses a module boundary');
+            return { ...reference, from: { ...reference.from, actor: { ...reference.from.actor, scope: [] } } };
+          }) } : command.declaration;
+        groups.get(path).push({ ...command, ...(declaration ? { declaration } : {}), actor: { ...command.actor, value: { ...command.actor.value, scope: [] } } });
       }
     }
     const printed = new Map(), mountActors = new Map(); let pin;
-    const ordered = [...groups].sort(([a], [b]) => (a ? a.split('/').length : 0) - (b ? b.split('/').length : 0));
-    for (const [path, local] of [...ordered.filter(([path]) => path).reverse(), ordered[0]]) {
+    const ordered = [...groups].sort(([a], [b]) => nameParts(a).length - nameParts(b).length);
+    for (const [path, local] of [...ordered.filter(([path]) => path !== rootPath).reverse(), ordered[0]]) {
       const localAdmissions = new Map(local.filter(c => c.kind === 'UpsertActor').flatMap(c => {
-        const row = options?.admissions?.get(path ? `${path}/${c.actor.value.local}` : c.actor.value.local);
-        return row ? [[c.actor.value.local, row]] : [];
+        const row = options?.admissions?.get(nameKey([...nameParts(path), c.actor.value.local]));
+        return row ? [[nameKey([c.actor.value.local]), row]] : [];
       }));
-      const result = generateFlatProgram(path ? local : [...envelopes.filter(c => c.kind === 'BeginEpoch'), ...local, ...envelopes.filter(c => c.kind !== 'BeginEpoch')],
-        { ...options, admissions: localAdmissions }, projectionsOf(path), { actors: mountActors, scope: path ? path.split('/') : [] }, path ? null : root.template(null));
+      const result = generateFlatProgram(local,
+        { ...options, admissions: localAdmissions }, projectionsOf(path), { actors: mountActors, scope: nameParts(path) }, templateImportsByScope.get(path).template(null));
       if (result.status !== 'complete') return result;
       pin = result.value.pin;
-      const module = path ? `scopes/${path}.ts` : 'main.ts';
+      const module = moduleAt(path);
       printed.set(module, { bytes: result.value.program.modules.get('main.ts'),
         statements: result.value.statements.map(statement => Object.freeze({ ...statement, module })) });
     }
-    const registrations = [...templates.keys()].filter(target => !root.references.has(target)).sort().map((target, index) => {
+    const registrations = [...templates.keys()].filter(target => ![...templateImportsByScope.values()].some(imports => imports.references.has(target))).sort().map((target, index) => {
       let alias = `__registeredTemplate${index}`;
       while (root.used.has(alias)) alias += '_';
       root.used.add(alias);
-      return `export { ${target} as ${alias} } from ${JSON.stringify(`./templates/${target}`)};`;
+      return `export { ${target} as ${alias} } from ${JSON.stringify(`./${templatePaths.get(target).slice(0, -3)}`)};`;
     });
     if (registrations.length) {
       const main = printed.get('main.ts');
@@ -777,11 +812,11 @@ export function generateProgram(commands, options) {
         statements: main.statements.map(statement => Object.freeze({ ...statement, line: statement.line + registrations.length })) });
     }
     const parentFirst = [...ordered.map(([path]) => {
-      const module = path ? `scopes/${path}.ts` : 'main.ts';
+      const module = moduleAt(path);
       return [module, printed.get(module)];
     }), ...templateModules];
     return Object.freeze({ status: 'complete', diagnostics: [], value: Object.freeze({
-      program: { entry: 'main.ts', modules: new Map(parentFirst.map(([module, { bytes }]) => [module, bytes])) }, pin, begin,
+      program: { entry: 'main.ts', modules: new Map(parentFirst.map(([module, { bytes }]) => [module, bytes])) }, pin,
       statements: Object.freeze(parentFirst.flatMap(([, { statements }]) => statements)) }) });
   } catch (error) { return refuse('authoring.generator.invalid-command', commandIndex, commandKind, error.message); }
 }
@@ -789,7 +824,7 @@ export function generateProgram(commands, options) {
 /** The owner-local session consumes More pages on one correlation; only its complete result is admitted. */
 export async function generateProgramFromSession(session, options) {
   let result;
-  try { result = await session.authoringSnapshot(options.scope ?? [], options.pageLimit ?? 256); }
+  try { result = await snapshotPorts(session, options.scope ?? [], options.pageLimit ?? 256); }
   catch (error) { return refuse("authoring.generator.snapshot-failed", null, null, `${error?.code ?? error?.name ?? "Error"}: ${String(error?.message ?? error)}`); }
   if (result?.status !== "accepted" || !Array.isArray(result.value?.commands)) {
     return refuse("authoring.generator.snapshot-incomplete", null, null, result?.diagnostic?.message ?? result?.diagnostics?.map((diagnostic) => diagnostic.message).join("; ") ?? result?.status ?? null);
@@ -797,5 +832,15 @@ export async function generateProgramFromSession(session, options) {
   if (!sameBytes(result.value.anchor?.environment?.specSet, options.specSet)) {
     return refuse("authoring.generator.spec-set-mismatch");
   }
-  return generateProgram(result.value.commands, options);
+  try {
+    const ports = await result.readPorts();
+    if (ports.status === 'rejected') {
+      const diagnostic = ports.diagnostics[0];
+      return refuse('authoring.generator.snapshot-incomplete', null, null, diagnostic.message, diagnostic);
+    }
+    if (ports.status === 'anchor-mismatch') {
+      return refuse('authoring.generator.snapshot-incomplete', null, null, 'port facts do not match the snapshot revision');
+    }
+    return generateProgram(result.value.commands, { ...options, admissions: ports.admissions, templateAdmissions: ports.templates });
+  } catch (error) { return refuse('authoring.generator.snapshot-failed', null, null, String(error?.message ?? error)); }
 }

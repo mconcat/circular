@@ -2,13 +2,37 @@
 use circular_protocol::declaration_payload::PresentationOwner;
 use std::collections::BTreeMap;
 
+use super::delta_rows::RowKey;
+
 use circular_plan::{Name, Template};
 use circular_protocol::boundary_port::BoundaryActorGeneration;
 use circular_protocol::declaration_payload::{
-    ActorDeclaration, AnnotationDeclaration, AuthoringEnvironment, DeclaredEdgeKey,
-    EdgeDeclaration, ExportDeclaration, PlanActorKey, PlanAnnotationKey, PlanExportKey,
-    Presentation, ScopeDeclaration, ScopeSegment,
+    ActorFlags, AnnotationDeclaration, AuthoringEnvironment, DeclaredEdgeKey, EdgeDeclaration,
+    ExportDeclaration, PlanActorKey, PlanAnnotationKey, PlanExportKey, Presentation,
+    ScopeDeclaration, ScopeSegment,
 };
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct DeclaredActor {
+    pub config_refs: Vec<
+        circular_protocol::declaration_payload::ConfigReference<
+            circular_protocol::declaration_payload::PlanActorKey,
+        >,
+    >,
+    pub actor_type: String,
+    pub config: circular_core::Value,
+    pub flags: ActorFlags,
+}
+
+impl From<DeclaredActor> for circular_protocol::declaration_payload::ActorDeclaration {
+    fn from(value: DeclaredActor) -> Self {
+        Self {
+            actor_type: value.actor_type,
+            config_refs: value.config_refs,
+            config: value.config,
+        }
+    }
+}
 
 #[derive(Clone, Debug)]
 pub struct Table<K, V>(Vec<(K, V)>);
@@ -198,7 +222,7 @@ impl<K: PartialEq, V> Changes<K, V> {
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Delta {
-    actors: Changes<PlanActorKey, ActorDeclaration>,
+    actors: Changes<PlanActorKey, DeclaredActor>,
     presentations: Changes<PresentationOwner, Presentation<PlanActorKey>>,
     generations: Changes<PlanActorKey, BoundaryActorGeneration>,
     edges: Changes<DeclaredEdgeKey, EdgeDeclaration>,
@@ -226,7 +250,7 @@ impl Delta {
     }
 
     #[must_use]
-    pub fn actors(&self) -> &Changes<PlanActorKey, ActorDeclaration> {
+    pub fn actors(&self) -> &Changes<PlanActorKey, DeclaredActor> {
         &self.actors
     }
 
@@ -313,7 +337,7 @@ macro_rules! sections {
 }
 
 sections! {
-    Actors: actors => Table<PlanActorKey, ActorDeclaration>;
+    Actors: actors => Table<PlanActorKey, DeclaredActor>;
     Presentations: presentations => Table<PresentationOwner, Presentation<PlanActorKey>>;
     Generations: generations => Table<PlanActorKey, BoundaryActorGeneration>;
     Edges: edges => Table<DeclaredEdgeKey, EdgeDeclaration>;
@@ -326,7 +350,7 @@ sections! {
 
 #[derive(Clone, Debug, Default)]
 pub struct DeclaredTables {
-    actors: Table<PlanActorKey, ActorDeclaration>,
+    actors: Table<PlanActorKey, DeclaredActor>,
     presentations: Table<PresentationOwner, Presentation<PlanActorKey>>,
     generations: Table<PlanActorKey, BoundaryActorGeneration>,
     edges: Table<DeclaredEdgeKey, EdgeDeclaration>,
@@ -339,7 +363,7 @@ pub struct DeclaredTables {
 
 impl DeclaredTables {
     #[must_use]
-    pub fn actors(&self) -> &Table<PlanActorKey, ActorDeclaration> {
+    pub fn actors(&self) -> &Table<PlanActorKey, DeclaredActor> {
         &self.actors
     }
 
@@ -411,36 +435,52 @@ impl DeclaredTables {
         }
     }
 
+    fn below(&self, scope: &[ScopeSegment]) -> Vec<RowKey> {
+        let under = |candidate: &[ScopeSegment]| candidate.starts_with(scope);
+        let scopes = (self.scopes.keys())
+            .filter(|key| under(key))
+            .map(|key| RowKey::Scope(key.clone()));
+        let actors = (self.actors.keys())
+            .filter(|key| under(&key.scope))
+            .map(|key| RowKey::Actor(key.clone()));
+        let edges = (self.edges.iter())
+            .filter(|(_, edge)| under(&edge.from.0.scope) || under(&edge.to.0.scope))
+            .map(|(key, _)| RowKey::Edge(key.clone()));
+        let exports = (self.exports.keys())
+            .filter(|key| under(&key.scope))
+            .map(|key| RowKey::Export(key.clone()));
+        let annotations = (self.annotations.keys())
+            .filter(|key| under(&key.scope))
+            .map(|key| RowKey::Annotation(key.clone()));
+        let presentations = (self.presentations.keys())
+            .filter(|key| under(key.scope()))
+            .map(|key| RowKey::Presentation(key.clone()));
+        scopes
+            .chain(actors)
+            .chain(edges)
+            .chain(exports)
+            .chain(annotations)
+            .chain(presentations)
+            .collect()
+    }
+
     pub(crate) fn remove_below(&mut self, scope: &[ScopeSegment]) {
-        let below = |candidate: &[ScopeSegment]| candidate.starts_with(scope);
-        let scopes = self.scopes.drain_where(|key, _| below(key));
-        let actors = self.actors.drain_where(|key, _| below(&key.scope));
-        let edges = self
-            .edges
-            .drain_where(|_, edge| below(&edge.from.0.scope) || below(&edge.to.0.scope));
-        let presentations = self.presentations.drain_where(|key, _| below(key.scope()));
-        let exports = self.exports.drain_where(|key, _| below(&key.scope));
-        let annotations = self.annotations.drain_where(|key, _| below(&key.scope));
-        if let Some(delta) = self.recording.as_mut() {
-            for key in scopes {
-                delta.scopes.record(key, Change::Gone);
-            }
-            for key in actors {
-                delta.actors.record(key, Change::Gone);
-            }
-            for key in edges {
-                delta.edges.record(key, Change::Gone);
-            }
-            for key in presentations {
-                delta.presentations.record(key, Change::Gone);
-            }
-            for key in exports {
-                delta.exports.record(key, Change::Gone);
-            }
-            for key in annotations {
-                delta.annotations.record(key, Change::Gone);
+        for row in self.below(scope) {
+            match row {
+                RowKey::Template(name) => self.remove::<Templates>(&name),
+                RowKey::Scope(key) => self.remove::<Scopes>(&key),
+                RowKey::Actor(key) => self.remove::<Actors>(&key),
+                RowKey::Edge(key) => self.remove::<Edges>(&key),
+                RowKey::Export(key) => self.remove::<Exports>(&key),
+                RowKey::Annotation(key) => self.remove::<Annotations>(&key),
+                RowKey::Presentation(key) => self.remove::<Presentations>(&key),
             }
         }
+    }
+
+    #[must_use]
+    pub(crate) fn first_below(&self, scope: &[ScopeSegment]) -> Option<RowKey> {
+        self.below(scope).into_iter().next()
     }
 
     pub(crate) fn open_recording(&mut self) {

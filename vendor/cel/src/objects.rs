@@ -54,6 +54,8 @@ pub struct Map {
 
 impl std::fmt::Debug for Map {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // Expression failures are observable too; keep their object keys in
+        // the same canonical order as successful iteration.
         let ordered: std::collections::BTreeMap<_, _> = self.map.iter().collect();
         formatter
             .debug_struct("Map")
@@ -76,6 +78,7 @@ impl Map {
     /// and uint keys.
     pub fn get(&self, key: &(dyn AsKeyRef + '_)) -> Option<&Value> {
         self.map.get(key).or_else(|| {
+            // Also check keys that are cross type comparable.
             let keyref = key.as_keyref();
             match keyref {
                 KeyRef::Int(k) => {
@@ -292,6 +295,7 @@ impl<'a> TryFrom<&'a Value> for KeyRef<'a> {
     }
 }
 
+// Implement conversion from HashMap<K, V> into CelMap
 impl<K: Into<Key>, V: Into<Value>> From<HashMap<K, V>> for Map {
     fn from(map: HashMap<K, V>) -> Self {
         let mut new_map = HashMap::with_capacity(map.len());
@@ -543,6 +547,7 @@ pub enum Value {
 
     Function(Arc<String>, Option<Box<Value>>),
 
+    // Atoms
     Int(i64),
     UInt(u64),
     Float(f64),
@@ -695,6 +700,7 @@ impl PartialEq for Value {
             (Value::Duration(a), Value::Duration(b)) => a == b,
             #[cfg(feature = "chrono")]
             (Value::Timestamp(a), Value::Timestamp(b)) => a == b,
+            // Allow different numeric types to be compared without explicit casting.
             (Value::Int(a), Value::UInt(b)) => a
                 .to_owned()
                 .try_into()
@@ -730,10 +736,12 @@ impl PartialOrd for Value {
             (Value::Duration(a), Value::Duration(b)) => Some(a.cmp(b)),
             #[cfg(feature = "chrono")]
             (Value::Timestamp(a), Value::Timestamp(b)) => Some(a.cmp(b)),
+            // Allow different numeric types to be compared without explicit casting.
             (Value::Int(a), Value::UInt(b)) => Some(
                 a.to_owned()
                     .try_into()
                     .map(|a: u64| a.cmp(b))
+                    // If the i64 doesn't fit into a u64 it must be less than 0.
                     .unwrap_or(Ordering::Less),
             ),
             (Value::Int(a), Value::Float(b)) => (*a as f64).partial_cmp(b),
@@ -741,6 +749,7 @@ impl PartialOrd for Value {
                 a.to_owned()
                     .try_into()
                     .map(|a: i64| a.cmp(b))
+                    // If the u64 doesn't fit into a i64 it must be greater than i64::MAX.
                     .unwrap_or(Ordering::Greater),
             ),
             (Value::UInt(a), Value::Float(b)) => (*a as f64).partial_cmp(b),
@@ -779,12 +788,14 @@ impl From<&Key> for Key {
     }
 }
 
+// Convert Vec<T> to Value
 impl<T: Into<Value>> From<Vec<T>> for Value {
     fn from(v: Vec<T>) -> Self {
         Value::List(v.into_iter().map(|v| v.into()).collect::<Vec<_>>().into())
     }
 }
 
+// Convert Vec<u8> to Value
 impl From<Vec<u8>> for Value {
     fn from(v: Vec<u8>) -> Self {
         Value::Bytes(v.into())
@@ -792,6 +803,7 @@ impl From<Vec<u8>> for Value {
 }
 
 #[cfg(feature = "bytes")]
+// Convert Bytes to Value
 impl From<::bytes::Bytes> for Value {
     fn from(v: ::bytes::Bytes) -> Self {
         Value::Bytes(v.to_vec().into())
@@ -799,12 +811,14 @@ impl From<::bytes::Bytes> for Value {
 }
 
 #[cfg(feature = "bytes")]
+// Convert &Bytes to Value
 impl From<&::bytes::Bytes> for Value {
     fn from(v: &::bytes::Bytes) -> Self {
         Value::Bytes(v.to_vec().into())
     }
 }
 
+// Convert String to Value
 impl From<String> for Value {
     fn from(v: String) -> Self {
         Value::String(v.into())
@@ -817,6 +831,7 @@ impl From<&str> for Value {
     }
 }
 
+// Convert Option<T> to Value
 impl<T: Into<Value>> From<Option<T>> for Value {
     fn from(v: Option<T>) -> Self {
         match v {
@@ -826,6 +841,7 @@ impl<T: Into<Value>> From<Option<T>> for Value {
     }
 }
 
+// Convert HashMap<K, V> to Value
 impl<K: Into<Key>, V: Into<Value>> From<HashMap<K, V>> for Value {
     fn from(v: HashMap<K, V>) -> Self {
         Value::Map(v.into())
@@ -1006,6 +1022,7 @@ impl Value {
         match &expr.expr {
             Expr::Literal(literal) => Ok(literal.to_val()),
             Expr::Call(call) => {
+                // START OF SPECIAL CASES FOR operators::...
                 if call.args.len() == 3 && call.func_name == operators::CONDITIONAL {
                     let cond = Value::resolve_val(&call.args[0], ctx);
                     return if try_bool(cond)? {
@@ -1073,6 +1090,7 @@ impl Value {
                             let value = if let Some(opt) = value.downcast_ref::<CelOptional>() {
                                 is_optional = true;
                                 match opt.inner() {
+                                    // todo try to keep this borrowed
                                     Some(v) => Cow::Owned(v.clone_as_boxed()),
                                     None => {
                                         return Ok(Cow::<dyn Val>::Owned(Box::new(
@@ -1143,7 +1161,9 @@ impl Value {
                                 },
                             )));
                         }
+                        // END OF SPECIAL CASES
 
+                        // all below is NOT special in the interpreter
                         operators::ADD => {
                             let lhs = Value::resolve_val(&call.args[0], ctx)?;
                             let rhs = Value::resolve_val(&call.args[1], ctx)?;
@@ -1313,6 +1333,7 @@ impl Value {
                 }
                 match &call.target {
                     None => {
+                        // TODO: Optimize for the 1 and 2 arg cases and avoid the Vec altogether
                         let args: Result<Vec<Cow<dyn Val>>, ExecutionError> = call
                             .args
                             .iter()
@@ -1368,6 +1389,7 @@ impl Value {
                             Some(func) => (None, func, args),
                         };
                         let mut ctx = FunctionContext::new(&call.func_name, target, ctx, args);
+                        // todo fix this to _not_ use `Value`
                         let v = (func)(&mut ctx)?;
                         Ok(Cow::<dyn Val>::Owned(TryInto::<Box<dyn Val>>::try_into(v)?))
                     }
@@ -1407,6 +1429,7 @@ impl Value {
                 } else {
                     match left.get_type().kind() {
                         Kind::Map => {
+                            // todo avoid cloning when not needed
                             Ok(Cow::<dyn Val>::Owned(
                                 left.as_indexer()
                                     .ok_or_else(|| {
@@ -1457,6 +1480,7 @@ impl Value {
                         EntryExpr::MapEntry(e) => (&e.key, &e.value, e.optional),
                     };
                     let key: CelMapKey = Value::resolve_val(k, ctx)?.into_owned().try_into()?;
+                    // todo do not clone if not needed!
                     let value = Value::resolve_val(v, ctx)?.into_owned();
 
                     if is_optional {
@@ -1570,8 +1594,12 @@ impl ops::Add<Value> for Value {
 
             (Value::List(mut l), Value::List(mut r)) => {
                 {
+                    // If this is the only reference to `l`, we can append to it in place.
+                    // `l` is replaced with a clone otherwise.
                     let l = Arc::make_mut(&mut l);
 
+                    // Likewise, if this is the only reference to `r`, we can move its values
+                    // instead of cloning them.
                     match Arc::get_mut(&mut r) {
                         Some(r) => l.append(r),
                         None => l.extend(r.iter().cloned()),
@@ -1581,6 +1609,8 @@ impl ops::Add<Value> for Value {
                 Ok(Value::List(l))
             }
             (Value::String(mut l), Value::String(r)) => {
+                // If this is the only reference to `l`, we can append to it in place.
+                // `l` is replaced with a clone otherwise.
                 Arc::make_mut(&mut l).push_str(&r);
                 Ok(Value::String(l))
             }
@@ -1749,12 +1779,14 @@ fn checked_op(
     lhs: &chrono::DateTime<chrono::FixedOffset>,
     rhs: &chrono::Duration,
 ) -> ResolveResult {
+    // Add lhs and rhs together, checking for data type overflow
     let result = match op {
         TsOp::Add => lhs.checked_add_signed(*rhs),
         TsOp::Sub => lhs.checked_sub_signed(*rhs),
     }
     .ok_or_else(|| ExecutionError::Overflow(op.str(), (*lhs).into(), (*rhs).into()))?;
 
+    // Check for cel-spec limits
     if result > *MAX_TIMESTAMP || result < *MIN_TIMESTAMP {
         Err(ExecutionError::Overflow(
             op.str(),

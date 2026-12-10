@@ -36,7 +36,7 @@ impl InstanceTransitionRecordError {
             Self::NotLifecycle => "instance transition is not a lifecycle occurrence",
             Self::PayloadNotCanonical => "instance transition payload is not canonical",
             Self::CarrierNotArray => "instance transition carrier is not [kind, scope, key]",
-            Self::CarrierArity => "instance transition carrier does not have three fields",
+            Self::CarrierArity => "instance transition must have three fields",
             Self::UnknownTransitionKind => "instance transition kind is unknown",
             Self::MalformedScope => "instance-set scope is malformed",
             Self::MalformedKey => "instance key is malformed",
@@ -205,6 +205,26 @@ pub(crate) struct InstanceLifecycle {
     incarnation: Option<u64>,
 }
 
+pub(crate) fn replicator_key_at(
+    declaration: &circular_plan::ActorDecl,
+) -> Result<Option<circular_actors::config::PayloadPath>, InstanceTransitionRecordError> {
+    declaration
+        .domain()
+        .config()
+        .record()
+        .entries()
+        .iter()
+        .find(|(name, _)| name.as_str() == circular_actors::replicator_actor::ReplicatorRouting::AT)
+        .map(|(_, value)| {
+            let value = value
+                .to_wire_value()
+                .map_err(|_| InstanceTransitionRecordError::MalformedKeyPath)?;
+            circular_actors::config::payload_path_from_value(&value)
+                .map_err(|_| InstanceTransitionRecordError::MalformedKeyPath)
+        })
+        .transpose()
+}
+
 impl InstanceLifecycle {
     pub(crate) fn read(
         &mut self,
@@ -256,23 +276,7 @@ impl InstanceLifecycle {
             self.incarnation = None;
         }
         self.declared = Some((generation, began));
-        let at = declaration
-            .domain()
-            .config()
-            .record()
-            .entries()
-            .iter()
-            .find(|(name, _)| {
-                name.as_str() == circular_actors::replicator_actor::ReplicatorRouting::AT
-            })
-            .map(|(_, value)| {
-                let value = value
-                    .to_wire_value()
-                    .map_err(|_| InstanceTransitionRecordError::MalformedKeyPath)?;
-                circular_actors::config::payload_path_from_value(&value)
-                    .map_err(|_| InstanceTransitionRecordError::MalformedKeyPath)
-            })
-            .transpose()?;
+        let at = replicator_key_at(declaration)?;
         if self
             .configurations
             .last_key_value()
@@ -436,11 +440,8 @@ impl InstanceLifecycleReplay {
             let Some(payload) = body.payload() else {
                 return Ok(false);
             };
-            let value = circular_core::decode(
-                payload.body(),
-                circular_core::Ceilings::for_boundary(circular_core::Boundary::Journal),
-            )
-            .map_err(|_| InstanceTransitionRecordError::PayloadNotCanonical)?;
+            let value = crate::recorded::RecordedPayload::journal_value(payload)
+                .map_err(|_| InstanceTransitionRecordError::PayloadNotCanonical)?;
             if !crate::kernel::turn::lifecycle(inlet, &value)
                 .map_err(|_| InstanceTransitionRecordError::PayloadNotCanonical)?
                 .is_some_and(|life| life.declares())
@@ -509,6 +510,136 @@ impl InstanceLifecycleReplay {
             .flat_map(InstanceLifecycle::minted)
     }
 
+    pub(crate) fn contains(&self, scope: &ScopeId, key: &InstanceKey) -> bool {
+        self.sets
+            .get(scope)
+            .and_then(|life| life.get(key))
+            .is_some()
+    }
+
+    /// Persist the fold at the same cut as its input facts, including declarations
+    /// whose key configuration has not reached the container yet.
+    pub(crate) fn checkpoint_value(&self) -> Option<Value> {
+        use circular_core::RevisionEpochId;
+        let configuration =
+            |at: RevisionEpochId, path: &Option<circular_actors::config::PayloadPath>| {
+                let value = match path {
+                    None => Value::Null,
+                    Some(path) => Value::Array(
+                        path.segments()
+                            .iter()
+                            .map(|segment| {
+                                if let Some(key) = segment.as_key() {
+                                    Some(Value::string(key))
+                                } else {
+                                    Some(Value::Int(i64::try_from(segment.as_index()?).ok()?))
+                                }
+                            })
+                            .collect::<Option<Vec<_>>>()?,
+                    ),
+                };
+                Some(Value::array([Value::UInt(at.get()), value]))
+            };
+        let mut sets = Vec::with_capacity(self.sets.len());
+        for (scope, life) in &self.sets {
+            let live = life
+                .live
+                .iter()
+                .map(|(key, (at, owner))| {
+                    Some(Value::array([
+                        circular_store::instance_key_value(key),
+                        circular_store::record_stamp_value(at).ok()?,
+                        Value::UInt(*owner),
+                    ]))
+                })
+                .collect::<Option<Vec<_>>>()?;
+            sets.push(Value::array([
+                circular_store::scope_value(scope).ok()?,
+                life.declared.map_or(Value::Null, |(generation, began)| {
+                    Value::array([Value::UInt(generation), Value::UInt(began.get())])
+                }),
+                Value::Array(
+                    life.configurations
+                        .iter()
+                        .map(|(revision, path)| configuration(*revision, path))
+                        .collect::<Option<Vec<_>>>()?,
+                ),
+                match &life.active {
+                    Some((revision, path)) => configuration(*revision, path)?,
+                    None => Value::Null,
+                },
+                life.incarnation_began
+                    .map_or(Value::Null, |at| Value::UInt(at.get())),
+                life.incarnation.map_or(Value::Null, Value::UInt),
+                Value::Array(live),
+            ]));
+        }
+        Some(Value::Array(sets))
+    }
+
+    pub(crate) fn from_checkpoint_value(value: &Value) -> Option<Self> {
+        use circular_core::RevisionEpochId;
+        fn optional<T>(value: &Value, read: impl FnOnce(&Value) -> Option<T>) -> Option<Option<T>> {
+            match value {
+                Value::Null => Some(None),
+                value => Some(Some(read(value)?)),
+            }
+        }
+        let uint = |value: &Value| match value {
+            Value::UInt(n) => Some(*n),
+            _ => None,
+        };
+        let configuration = |value: &Value| {
+            let [Value::UInt(revision), path] = value.as_array()? else {
+                return None;
+            };
+            Some((
+                RevisionEpochId::new(*revision),
+                optional(path, |v| {
+                    circular_actors::config::payload_path_from_value(v).ok()
+                })?,
+            ))
+        };
+        let mut sets = BTreeMap::new();
+        for value in value.as_array()? {
+            let [scope, declared, configurations, active, began, owner, live] = value.as_array()?
+            else {
+                return None;
+            };
+            let life = InstanceLifecycle {
+                declared: optional(declared, |value| {
+                    let [Value::UInt(generation), Value::UInt(revision)] = value.as_array()? else {
+                        return None;
+                    };
+                    Some((*generation, RevisionEpochId::new(*revision)))
+                })?,
+                configurations: configurations
+                    .as_array()?
+                    .iter()
+                    .map(configuration)
+                    .collect::<Option<_>>()?,
+                active: optional(active, configuration)?,
+                incarnation_began: optional(began, uint)?.map(RevisionEpochId::new),
+                incarnation: optional(owner, uint)?,
+                live: live
+                    .as_array()?
+                    .iter()
+                    .map(|value| {
+                        let [key, at, Value::UInt(owner)] = value.as_array()? else {
+                            return None;
+                        };
+                        Some((
+                            circular_store::instance_key_from_value(key).ok()?,
+                            (circular_store::record_stamp_from_value(at).ok()?, *owner),
+                        ))
+                    })
+                    .collect::<Option<_>>()?,
+            };
+            sets.insert(circular_store::scope_from_value(scope).ok()?, life);
+        }
+        Some(Self { sets })
+    }
+
     pub(crate) fn owned(&self, actor: &circular_plan::NamedActorId) -> InstanceLifecycle {
         let scope = actor
             .scope()
@@ -555,7 +686,6 @@ mod tests {
     use crate::authoring_assembly::projection::AuthoredProjectionBuilder;
     use circular_core::{Sequence, Stamp, Tick};
     use circular_plan::{Name, PipelineActorDecl, ScopeRole, ScopeSeg, admit_template};
-    use circular_runtime::{InstanceGovernor, InstanceIntent, InstanceRegistry};
     use circular_store::{
         AppendBatch, AppendResult, Bound, MemoryStore, ObservationScope, PagePolicy, Query,
         ScanStart, Store,
@@ -627,58 +757,37 @@ mod tests {
             Tick::new(sequence),
             circular_plan::NamedActorId::new(ScopeId::root(), name("fleet")),
             Sequence::new(sequence).expect("positive sequence"),
-            circular_core::RevisionEpochId::new(1).expect("first revision"),
+            circular_core::RevisionEpochId::new(1),
         )
-    }
-
-    fn step(
-        registry: &mut InstanceRegistry<Seal>,
-        authority: &InstanceAuthority<Seal>,
-        intent: InstanceIntent,
-        sequence: u64,
-    ) -> (InstanceDisposition, Option<Record<ProductStore>>) {
-        let key = intent.key().clone();
-        let disposition = registry.apply(authority, intent);
-        let record = instance_transition_record(
-            disposition,
-            instance_set_scope(authority),
-            key,
-            stamp(sequence),
-            4,
-        )
-        .expect("canonical lifecycle carrier")
-        .map(Record::Observation);
-        (disposition, record)
     }
 
     #[test]
     fn lifecycle_occurrences_reproduce_the_live_set_at_every_prefix() {
         let plan = fleet_plan();
         let cells = authority(&plan, "cell");
-        let mut registry = InstanceRegistry::<Seal>::new();
         let mut journal = Vec::new();
         let script = [
-            InstanceIntent::Instantiate { key: key("a") },
-            InstanceIntent::Instantiate { key: key("a") },
-            InstanceIntent::Instantiate { key: key("b") },
-            InstanceIntent::Retire { key: key("ghost") },
-            InstanceIntent::Retire { key: key("a") },
-            InstanceIntent::Instantiate { key: key("a") },
-            InstanceIntent::Instantiate { key: key("c") },
-            InstanceIntent::Retire { key: key("b") },
+            (InstanceDisposition::Minted, "a", vec!["a"]),
+            (InstanceDisposition::AlreadyLive, "a", vec!["a"]),
+            (InstanceDisposition::Minted, "b", vec!["a", "b"]),
+            (InstanceDisposition::NotLive, "ghost", vec!["a", "b"]),
+            (InstanceDisposition::Retired, "a", vec!["b"]),
+            (InstanceDisposition::Minted, "a", vec!["a", "b"]),
+            (InstanceDisposition::Minted, "c", vec!["a", "b", "c"]),
+            (InstanceDisposition::Retired, "b", vec!["a", "c"]),
         ];
-
-        for (index, intent) in script.into_iter().enumerate() {
-            let (_, record) = step(
-                &mut registry,
-                &cells,
-                intent,
-                u64::try_from(index).expect("small index") + 1,
-            );
-            if let Some(record) = record {
-                journal.push(record);
+        for (index, (disposition, cell, expected)) in script.into_iter().enumerate() {
+            if let Some(record) = instance_transition_record(
+                disposition,
+                instance_set_scope(&cells),
+                key(cell),
+                stamp(index as u64 + 1),
+                4,
+            )
+            .expect("canonical lifecycle carrier")
+            {
+                journal.push(Record::Observation(record));
             }
-
             let mut replay = InstanceLifecycleReplay::new();
             replay
                 .declarations(
@@ -694,14 +803,14 @@ mod tests {
                     .live(&instance_set_scope(&cells))
                     .cloned()
                     .collect::<Vec<_>>(),
-                registry.live(&cells).cloned().collect::<Vec<_>>(),
-                "prefix {index} diverged"
+                expected.into_iter().map(key).collect::<Vec<_>>(),
+                "prefix {index} diverged",
             );
         }
         assert_eq!(
             journal.len(),
             6,
-            "idempotent and no-op intents write nothing"
+            "idempotent and no-op dispositions write nothing"
         );
     }
 
@@ -711,8 +820,6 @@ mod tests {
         let cells = authority(&plan, "cell");
         let shards = authority(&plan, "shard");
         assert_ne!(instance_set_scope(&cells), instance_set_scope(&shards));
-
-        let mut registry = InstanceRegistry::<Seal>::new();
         let mut replay = InstanceLifecycleReplay::new();
         replay
             .declarations(
@@ -720,36 +827,35 @@ mod tests {
                 &crate::run_graph::flatten(&plan).unwrap(),
             )
             .unwrap();
-        for (authority, sequence) in [(&cells, 1), (&shards, 2)] {
-            let (_, record) = step(
-                &mut registry,
-                authority,
-                InstanceIntent::Instantiate { key: key("same") },
-                sequence,
-            );
+        for (authority, sequence, disposition) in [
+            (&cells, 1, InstanceDisposition::Minted),
+            (&shards, 2, InstanceDisposition::Minted),
+            (&cells, 3, InstanceDisposition::Retired),
+        ] {
+            let record = instance_transition_record(
+                disposition,
+                instance_set_scope(authority),
+                key("same"),
+                stamp(sequence),
+                4,
+            )
+            .unwrap()
+            .expect("set-changing occurrence");
             assert!(
                 replay
-                    .read(&record.expect("minted occurrence"))
+                    .read(&Record::Observation(record))
                     .expect("valid occurrence")
             );
+            assert_eq!(
+                replay.count(&instance_set_scope(&cells)),
+                usize::from(sequence < 3)
+            );
+            assert_eq!(
+                replay.count(&instance_set_scope(&shards)),
+                usize::from(sequence >= 2)
+            );
         }
-        assert_eq!(replay.count(&instance_set_scope(&cells)), 1);
-        assert_eq!(replay.count(&instance_set_scope(&shards)), 1);
         assert_eq!(replay.scopes().count(), 2);
-
-        let (_, record) = step(
-            &mut registry,
-            &cells,
-            InstanceIntent::Retire { key: key("same") },
-            3,
-        );
-        assert!(
-            replay
-                .read(&record.expect("retired occurrence"))
-                .expect("valid occurrence")
-        );
-        assert_eq!(replay.count(&instance_set_scope(&cells)), 0);
-        assert_eq!(replay.count(&instance_set_scope(&shards)), 1);
     }
 
     #[test]
@@ -834,13 +940,13 @@ mod tests {
         let empty = AuthoredProjectionBuilder::new().finish().unwrap();
         replay
             .declarations(
-                circular_core::RevisionEpochId::new(2).unwrap(),
+                circular_core::RevisionEpochId::new(2),
                 &crate::run_graph::flatten(&empty).unwrap(),
             )
             .unwrap();
         assert_eq!(replay.count(&scope()), 0);
         replay
-            .declarations(circular_core::RevisionEpochId::new(3).unwrap(), &declared)
+            .declarations(circular_core::RevisionEpochId::new(3), &declared)
             .unwrap();
         assert_eq!(replay.minted(&scope()).count(), 0);
     }
@@ -857,7 +963,7 @@ mod tests {
         replay.fold(InstanceDisposition::Minted, scope(), key("a"), stamp(1));
         replay
             .declarations(
-                circular_core::RevisionEpochId::new(2).unwrap(),
+                circular_core::RevisionEpochId::new(2),
                 &crate::run_graph::flatten(&fleet_generation(1)).unwrap(),
             )
             .unwrap();
@@ -867,7 +973,7 @@ mod tests {
             Tick::new(3),
             circular_plan::NamedActorId::new(fleet_scope(), name("cell")),
             Sequence::new(3).unwrap(),
-            circular_core::RevisionEpochId::new(2).unwrap(),
+            circular_core::RevisionEpochId::new(2),
         );
         replay.fold(InstanceDisposition::Minted, scope(), key("a"), minted);
         assert_eq!(
@@ -876,7 +982,7 @@ mod tests {
         );
         replay
             .declarations(
-                circular_core::RevisionEpochId::new(3).unwrap(),
+                circular_core::RevisionEpochId::new(3),
                 &crate::run_graph::flatten(&fleet_generation(1)).unwrap(),
             )
             .unwrap();

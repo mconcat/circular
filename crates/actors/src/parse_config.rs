@@ -31,7 +31,27 @@ impl Decoder {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ParseConfig {
     decoder: Decoder,
-    field: Box<str>,
+    field: Option<Box<str>>,
+}
+
+fn open_object_shape() -> crate::Shape {
+    crate::Shape::Object {
+        fields: crate::FieldMap::try_new(Vec::new()).expect("empty field map is unique"),
+        open: true,
+    }
+}
+
+fn extract_text<'a>(
+    compiled: &CompiledDecoder,
+    value: &'a Value,
+) -> Result<&'a str, DecodeFailure> {
+    match (compiled, value) {
+        (_, Value::String(text)) => Ok(text.as_str()),
+        (CompiledDecoder::Json, Value::Bytes(bytes)) => {
+            std::str::from_utf8(bytes).map_err(|_| DecodeFailure::FieldNotText)
+        }
+        _ => Err(DecodeFailure::FieldNotText),
+    }
 }
 
 impl ParseConfig {
@@ -51,13 +71,16 @@ impl ParseConfig {
             .get(Self::DECODER)
             .and_then(Value::as_str)
             .ok_or(ParseConfigError::MissingDecoder)?;
-        let field = root
-            .get(Self::FIELD)
-            .and_then(Value::as_str)
-            .ok_or(ParseConfigError::MissingField)?;
-        if field.is_empty() {
-            return Err(ParseConfigError::EmptyField);
-        }
+        let field = match root.get(Self::FIELD) {
+            None => None,
+            Some(value) => {
+                let text = value.as_str().ok_or(ParseConfigError::MissingField)?;
+                if text.is_empty() {
+                    return Err(ParseConfigError::EmptyField);
+                }
+                Some(Box::<str>::from(text))
+            }
+        };
         let arguments = root.get(Self::ARGUMENTS);
         let arguments = match arguments {
             None => None,
@@ -90,10 +113,7 @@ impl ParseConfig {
             _ => return Err(ParseConfigError::UnknownDecoder),
         };
 
-        Ok(Self {
-            decoder,
-            field: field.into(),
-        })
+        Ok(Self { decoder, field })
     }
 
     #[must_use]
@@ -102,18 +122,38 @@ impl ParseConfig {
     }
 
     #[must_use]
-    pub fn field(&self) -> &str {
-        &self.field
+    pub fn field(&self) -> Option<&str> {
+        self.field.as_deref()
+    }
+
+    #[must_use]
+    pub fn shapes(&self) -> (crate::Shape, crate::Shape) {
+        match self.field {
+            Some(_) => {
+                let object = open_object_shape();
+                (object.clone(), object)
+            }
+            None => (
+                crate::Shape::Any,
+                match self.decoder {
+                    Decoder::Json => crate::Shape::Any,
+                    Decoder::KeyValue { .. } | Decoder::Regex { .. } => open_object_shape(),
+                },
+            ),
+        }
     }
 
     #[must_use]
     pub fn merge(&self, payload: &Value, decoded: &BTreeMap<String, Value>) -> Value {
+        let Some(source_field) = self.field() else {
+            return Value::object(decoded.clone()).expect("the map keys are already unique");
+        };
         let mut merged: BTreeMap<String, Value> = payload
             .as_object()
             .map(|object| {
                 object
                     .iter()
-                    .filter(|(key, _)| *key != self.field())
+                    .filter(|(key, _)| *key != source_field)
                     .map(|(key, value)| ((*key).to_owned(), value.clone()))
                     .collect()
             })
@@ -133,17 +173,14 @@ impl ParseConfig {
         compiled: &CompiledDecoder,
         payload: &Value,
     ) -> Result<Decoded, DecodeFailure> {
-        let field = payload
-            .as_object()
-            .and_then(|object| object.get(self.field()))
-            .ok_or(DecodeFailure::FieldAbsent)?;
-        let text = match (compiled, field) {
-            (_, Value::String(text)) => text.as_str(),
-            (CompiledDecoder::Json, Value::Bytes(bytes)) => {
-                std::str::from_utf8(bytes).map_err(|_| DecodeFailure::FieldNotText)?
-            }
-            _ => return Err(DecodeFailure::FieldNotText),
+        let source = match self.field() {
+            Some(field) => payload
+                .as_object()
+                .and_then(|object| object.get(field))
+                .ok_or(DecodeFailure::FieldAbsent)?,
+            None => payload,
         };
+        let text = extract_text(compiled, source)?;
 
         match compiled {
             CompiledDecoder::Json => decode_json(text),
@@ -169,12 +206,26 @@ fn decode_json(text: &str) -> Result<Decoded, DecodeFailure> {
 }
 
 pub fn json_value(value: serde_json::Value) -> Result<Value, DecodeFailure> {
+    decode_json_value(value, false)
+}
+
+/// Decode a language-neutral message, preserving integers above i64::MAX as UInt.
+pub fn json_message(value: serde_json::Value) -> Result<Value, DecodeFailure> {
+    decode_json_value(value, true)
+}
+
+fn decode_json_value(
+    value: serde_json::Value,
+    wide_unsigned: bool,
+) -> Result<Value, DecodeFailure> {
     Ok(match value {
         serde_json::Value::Null => Value::Null,
         serde_json::Value::Bool(flag) => Value::Bool(flag),
         serde_json::Value::Number(number) => {
             if let Some(integer) = number.as_i64() {
                 Value::int(integer)
+            } else if wide_unsigned && let Some(integer) = number.as_u64() {
+                Value::uint(integer)
             } else if let Some(float) = number.as_f64() {
                 Value::float(float)
             } else {
@@ -185,16 +236,40 @@ pub fn json_value(value: serde_json::Value) -> Result<Value, DecodeFailure> {
         serde_json::Value::Array(items) => Value::Array(
             items
                 .into_iter()
-                .map(json_value)
+                .map(|item| decode_json_value(item, wide_unsigned))
                 .collect::<Result<Vec<_>, _>>()?,
         ),
         serde_json::Value::Object(fields) => Value::object(
             fields
                 .into_iter()
-                .map(|(key, value)| json_value(value).map(|value| (key, value)))
+                .map(|(key, value)| {
+                    decode_json_value(value, wide_unsigned).map(|value| (key, value))
+                })
                 .collect::<Result<Vec<_>, _>>()?,
         )
         .map_err(|_| DecodeFailure::Malformed)?,
+    })
+}
+
+pub fn value_json(value: &Value) -> Option<serde_json::Value> {
+    Some(match value {
+        Value::Null => serde_json::Value::Null,
+        Value::Bool(flag) => serde_json::Value::Bool(*flag),
+        Value::Int(integer) => (*integer).into(),
+        Value::Float(float) => {
+            serde_json::Value::Number(serde_json::Number::from_f64(float.get())?)
+        }
+        Value::String(text) => serde_json::Value::String(text.clone()),
+        Value::Array(items) => {
+            serde_json::Value::Array(items.iter().map(value_json).collect::<Option<_>>()?)
+        }
+        Value::Object(fields) => serde_json::Value::Object(
+            fields
+                .iter()
+                .map(|(key, value)| value_json(value).map(|value| (key.to_owned(), value)))
+                .collect::<Option<_>>()?,
+        ),
+        Value::UInt(_) | Value::Bytes(_) => return None,
     })
 }
 
@@ -236,15 +311,16 @@ impl core::fmt::Display for ParseConfigError {
     fn fmt(&self, formatter: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
             Self::NotAnObject => formatter.write_str("parse config is not an object"),
-            Self::MissingDecoder => formatter.write_str("parse config is missing decoder"),
-            Self::UnknownDecoder => {
-                formatter.write_str("decoder is not one of the three supported variants")
-            }
-            Self::MissingField => formatter.write_str("parse config is missing field"),
+            Self::MissingDecoder => formatter.write_str("decoder must be a string"),
+            Self::UnknownDecoder => formatter.write_str("unsupported decoder"),
+            Self::MissingField => formatter.write_str("field must be a string"),
             Self::EmptyField => formatter.write_str("field name is empty"),
             Self::ArgumentsNotAnObject => formatter.write_str("arguments is not an object"),
             Self::MissingArgument { name } => {
-                write!(formatter, "missing required decoder argument {name}")
+                write!(
+                    formatter,
+                    "decoder argument {name} must be a nonempty string"
+                )
             }
         }
     }
@@ -258,15 +334,6 @@ pub enum DecodeFailure {
     FieldNotText,
     Malformed,
     NoMatch,
-}
-
-impl DecodeFailure {
-    pub const ALL: [Self; 4] = [
-        Self::FieldAbsent,
-        Self::FieldNotText,
-        Self::Malformed,
-        Self::NoMatch,
-    ];
 }
 
 #[derive(Clone, Debug)]
@@ -316,7 +383,7 @@ impl core::fmt::Display for PatternRejection {
                 write!(formatter, "pattern is not valid in this dialect: {detail}")
             }
             Self::NoNamedCaptures => {
-                formatter.write_str("no named captures are available to produce fields")
+                formatter.write_str("the pattern needs a named capture to produce a field")
             }
         }
     }
@@ -331,12 +398,18 @@ pub fn parse_event(
     compiled: &CompiledDecoder,
     payload: &ProductPayload,
 ) -> Result<ProductPayload, DecodeFailure> {
+    if config.field().is_none() && matches!(compiled, CompiledDecoder::Json) {
+        let text = extract_text(compiled, payload.value())?;
+        let parsed: serde_json::Value =
+            serde_json::from_str(text).map_err(|_| DecodeFailure::Malformed)?;
+        let value = json_value(parsed)?;
+        return Ok(ProductPayload::new(
+            crate::flatten::ground_shape_of(&value),
+            value,
+        ));
+    }
     let decoded = config.decode_with(compiled, payload.value())?;
-    let shape = crate::GroundShape::try_new(crate::Shape::Object {
-        fields: crate::FieldMap::try_new(Vec::new()).expect("empty fields"),
-        open: true,
-    })
-    .expect("open object is ground");
+    let shape = crate::GroundShape::try_new(open_object_shape()).expect("open object is ground");
     Ok(ProductPayload::new(
         shape,
         config.merge(payload.value(), &decoded),
@@ -391,7 +464,12 @@ mod tests {
         ]))
         .expect("json takes no argument");
         assert_eq!(json.decoder(), &Decoder::Json);
-        assert_eq!(json.field(), "body");
+        assert_eq!(json.field(), Some("body"));
+
+        let whole =
+            ParseConfig::from_value(&config(&[(ParseConfig::DECODER, Value::string("json"))]))
+                .expect("omitted field parses the payload directly");
+        assert_eq!(whole.field(), None);
 
         let kv = ParseConfig::from_value(&config(&[
             (ParseConfig::DECODER, Value::string("kv")),
@@ -482,7 +560,10 @@ mod tests {
             Err(ParseConfigError::MissingDecoder)
         );
         assert_eq!(
-            ParseConfig::from_value(&config(&[(ParseConfig::DECODER, Value::string("json"))])),
+            ParseConfig::from_value(&config(&[
+                (ParseConfig::DECODER, Value::string("json")),
+                (ParseConfig::FIELD, Value::int(1)),
+            ])),
             Err(ParseConfigError::MissingField)
         );
         assert_eq!(
@@ -530,20 +611,6 @@ mod tests {
                 .get("body")
                 .and_then(Value::as_str),
             Some("decoded")
-        );
-    }
-
-    #[test]
-    fn the_four_failure_arms_are_recorded_but_do_not_split_the_emission() {
-        assert_eq!(DecodeFailure::ALL.len(), 4);
-        let distinct = DecodeFailure::ALL
-            .into_iter()
-            .collect::<std::collections::BTreeSet<_>>();
-        assert_eq!(distinct.len(), DecodeFailure::ALL.len());
-        let spec = crate::get(crate::ActorType::Parse);
-        assert!(
-            spec.requires().is_empty(),
-            "parse does not require a term-class capability"
         );
     }
 
@@ -652,5 +719,76 @@ mod tests {
             CompiledDecoder::compile(config.decoder()),
             Err(PatternRejection::NoNamedCaptures)
         ));
+    }
+
+    #[test]
+    fn omitted_field_parses_whole_payload_for_json_kv_and_regex() {
+        let any = crate::GroundShape::try_new(crate::Shape::Any).unwrap();
+        let (json_cfg, json_dec) =
+            compiled_config(&config(&[(ParseConfig::DECODER, Value::string("json"))]));
+        for (raw, expected) in [
+            (
+                Value::string(r#"{"a":1,"b":"ok"}"#),
+                config(&[("a", Value::int(1)), ("b", Value::string("ok"))]),
+            ),
+            (
+                Value::string(r#"["x","y"]"#),
+                Value::Array(vec![Value::string("x"), Value::string("y")]),
+            ),
+            (Value::string("42"), Value::int(42)),
+            (Value::Bytes(br#""utf8""#.to_vec()), Value::string("utf8")),
+        ] {
+            let out = parse_event(&json_cfg, &json_dec, &ProductPayload::new(any.clone(), raw))
+                .expect("whole-payload json decode");
+            assert_eq!(out.value(), &expected);
+        }
+        assert_eq!(
+            parse_event(
+                &json_cfg,
+                &json_dec,
+                &ProductPayload::new(any.clone(), Value::int(7))
+            )
+            .unwrap_err(),
+            DecodeFailure::FieldNotText
+        );
+
+        let (kv_cfg, kv_dec) = compiled_config(&config(&[
+            (ParseConfig::DECODER, Value::string("kv")),
+            (
+                ParseConfig::ARGUMENTS,
+                arguments(&[
+                    (ParseConfig::PAIR_SEPARATOR, " "),
+                    (ParseConfig::VALUE_SEPARATOR, "="),
+                ]),
+            ),
+        ]));
+        let kv_out = parse_event(
+            &kv_cfg,
+            &kv_dec,
+            &ProductPayload::new(any.clone(), Value::string("k=1 m=two")),
+        )
+        .unwrap();
+        assert_eq!(
+            kv_out.value(),
+            &config(&[("k", Value::string("1")), ("m", Value::string("two"))])
+        );
+
+        let (rx_cfg, rx_dec) = compiled_config(&config(&[
+            (ParseConfig::DECODER, Value::string("regex")),
+            (
+                ParseConfig::ARGUMENTS,
+                arguments(&[(ParseConfig::PATTERN, r"^(?P<tag>[a-z]+):(?P<id>\d+)$")]),
+            ),
+        ]));
+        let rx_out = parse_event(
+            &rx_cfg,
+            &rx_dec,
+            &ProductPayload::new(any, Value::string("item:99")),
+        )
+        .unwrap();
+        assert_eq!(
+            rx_out.value(),
+            &config(&[("tag", Value::string("item")), ("id", Value::string("99"))])
+        );
     }
 }

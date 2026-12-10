@@ -11,85 +11,120 @@
  * Decoding does not judge connectability: that is the daemon's Shape layer. It
  * only refuses what the Rust decoder refuses, with the same ceilings.
  */
-import { BaseShape } from './internal/closed-tables.js';
+import { unexpectedResult } from './internal/read-failure.js';
+import { BaseShape, PORT_SHAPE_MAX_DEPTH, PORT_OBJECT_MAX_FIELDS } from './internal/closed-tables.js';
 
-const PORT_SHAPE_MAX_DEPTH = 16;
-/** Canonical object-shape width ceiling (Rust `PORT_OBJECT_MAX_FIELDS`). */
-const PORT_OBJECT_MAX_FIELDS = 64;
 /** Rust `circular_core::BaseShape` spellings, from `@circular/protocol/tables`. */
 export const PORT_BASE_SHAPES = BaseShape;
 const BASE_SHAPES = new Set(PORT_BASE_SHAPES);
 
-function fail(detail) { throw new TypeError(`port-type: ${detail}`); }
+function fail(detail, code = 'CONFIG_VALUE_INVALID') {
+  throw Object.assign(new TypeError(`port-type: ${detail}`), { code });
+}
 const isPlainObject = value => value !== null && typeof value === 'object' && !Array.isArray(value)
   && !(value instanceof Uint8Array);
 
-function shapeAt(value, depth) {
-  if (depth > PORT_SHAPE_MAX_DEPTH) fail(`port shape depth exceeds ${PORT_SHAPE_MAX_DEPTH}`);
-  if (!Array.isArray(value)) fail('port shape is not an Array');
+function shapeAt(value, depth, reject) {
+  if (depth > PORT_SHAPE_MAX_DEPTH) reject(`port shape depth exceeds ${PORT_SHAPE_MAX_DEPTH}`);
+  if (!Array.isArray(value)) reject('port shape is not an Array');
   const [tag] = value;
-  if (tag === 1n && value.length === 1) return Object.freeze({ kind: 'Any' });
-  if (tag === 2n && value.length === 2 && typeof value[1] === 'string') {
-    if (!BASE_SHAPES.has(value[1])) fail(`port shape has unknown base ${JSON.stringify(value[1])}`);
+  if (tag === 1n) {
+    if (value.length !== 1) reject('Any shape takes no arguments');
+    return Object.freeze({ kind: 'Any' });
+  }
+  if (tag === 2n) {
+    if (value.length !== 2 || typeof value[1] !== 'string') reject('Base shape requires one string argument');
+    if (!BASE_SHAPES.has(value[1])) reject(`port shape has unknown base ${JSON.stringify(value[1])}`);
     return Object.freeze({ kind: 'Base', base: value[1] });
   }
-  if (tag === 3n && value.length === 2) return Object.freeze({ kind: 'Array', item: shapeAt(value[1], depth + 1) });
-  if (tag === 4n && value.length === 3 && Array.isArray(value[1]) && typeof value[2] === 'boolean') {
+  if (tag === 3n) {
+    if (value.length !== 2) reject('Array shape requires one item shape');
+    return Object.freeze({ kind: 'Array', item: shapeAt(value[1], depth + 1, reject) });
+  }
+  if (tag === 4n) {
+    if (value.length !== 3 || !Array.isArray(value[1]) || typeof value[2] !== 'boolean') {
+      reject('Object shape requires a field array and a boolean open flag');
+    }
     if (value[1].length > PORT_OBJECT_MAX_FIELDS) {
-      fail(`port object shape has ${value[1].length} fields; maximum is ${PORT_OBJECT_MAX_FIELDS}`);
+      reject(`port object shape has ${value[1].length} fields; maximum is ${PORT_OBJECT_MAX_FIELDS}`, 'FIELD_LIMIT_REACHED');
     }
     const seen = new Set();
     const fields = value[1].map(raw => {
-      if (!isPlainObject(raw)) fail('port shape field is not an Object');
+      if (!isPlainObject(raw)) reject('port shape field is not an Object');
       const extra = Object.keys(raw).find(key => key !== 'name' && key !== 'shape');
-      if (extra !== undefined) fail(`port shape field carries unknown field ${JSON.stringify(extra)}`);
-      if (!Object.hasOwn(raw, 'name')) fail('port shape field has no "name"');
-      if (typeof raw.name !== 'string') fail('field name is not a String');
-      if (raw.name.length === 0) fail('port object shape has an empty field name');
-      if (!Object.hasOwn(raw, 'shape')) fail('port shape field has no "shape"');
-      const shape = shapeAt(raw.shape, depth + 1);
-      if (seen.has(raw.name)) fail(`port object shape repeats field ${JSON.stringify(raw.name)}`);
+      if (extra !== undefined) reject(`unknown field ${JSON.stringify(extra)} in a port shape field`);
+      if (!Object.hasOwn(raw, 'name')) reject('port shape field has no "name"', 'FIELD_NAME_INVALID');
+      if (typeof raw.name !== 'string') reject('field name is not a String', 'FIELD_NAME_INVALID');
+      if (raw.name.length === 0) reject('port object shape has an empty field name', 'FIELD_NAME_INVALID');
+      if (!Object.hasOwn(raw, 'shape')) reject('port shape field has no "shape"');
+      const shape = shapeAt(raw.shape, depth + 1, reject);
+      if (seen.has(raw.name)) reject(`port object shape repeats field ${JSON.stringify(raw.name)}`, 'FIELD_NAME_INVALID');
       seen.add(raw.name);
       return Object.freeze({ name: raw.name, shape });
     });
     return Object.freeze({ kind: 'Object', fields: Object.freeze(fields), open: value[2] });
   }
-  if (tag === 5n && value.length === 2 && typeof value[1] === 'string' && value[1].length > 0) {
+  if (tag === 5n) {
+    if (value.length !== 2 || typeof value[1] !== 'string' || value[1].length === 0) {
+      reject('Variable shape requires one nonempty string name');
+    }
     return Object.freeze({ kind: 'Variable', name: value[1] });
   }
-  return fail('port shape has an unknown closed arm');
+  return reject('port shape has an unknown tag');
 }
 
 /** Rust `decode_port_shape`. */
-export function decodePortShape(value) { return shapeAt(value, 0); }
+export function decodePortShape(value) { return shapeAt(value, 0, fail); }
 
-function decodePortRate(value) {
-  if (!Array.isArray(value)) fail('port rate is not an Array');
-  if (value.length === 2 && value[0] === 1n && typeof value[1] === 'bigint' && value[1] > 0n) {
-    return Object.freeze({ kind: 'Period', ticks: value[1] });
+function decodePortRate(value, reject) {
+  if (!Array.isArray(value)) reject('port rate is not an Array');
+  if (value[0] === 1n) {
+    const ticks = value[1];
+    if (value.length !== 2 || typeof ticks !== 'bigint' || ticks <= 0n || ticks >= 2n ** 63n) {
+      reject('Period rate requires one positive integer tick count');
+    }
+    return Object.freeze({ kind: 'Period', ticks });
   }
-  if (value.length === 2 && value[0] === 2n && typeof value[1] === 'string') {
+  if (value[0] === 2n) {
+    if (value.length !== 2 || typeof value[1] !== 'string') reject('Variable rate requires one string name');
     return Object.freeze({ kind: 'Variable', name: value[1] });
   }
-  return fail('port rate has an unknown or zero arm');
+  return reject('port rate has an unknown tag');
 }
 
 /** Rust `decode_port_flow`. */
-export function decodePortFlow(value) {
-  if (!Array.isArray(value)) fail('port flow is not an Array');
-  if (value.length === 2 && value[0] === 1n) return Object.freeze({ kind: 'Stream', item: decodePortShape(value[1]) });
-  if (value.length === 3 && value[0] === 2n) {
-    return Object.freeze({ kind: 'Signal', item: decodePortShape(value[1]), rate: decodePortRate(value[2]) });
+function flowAt(value, reject) {
+  if (!Array.isArray(value)) reject('port flow is not an Array');
+  if (value[0] === 1n) {
+    if (value.length !== 2) reject('Stream flow requires one item shape');
+    return Object.freeze({ kind: 'Stream', item: shapeAt(value[1], 0, reject) });
   }
-  return fail('port flow has an unknown closed arm');
+  if (value[0] === 2n) {
+    if (value.length !== 3) reject('Signal flow requires an item shape and a rate');
+    return Object.freeze({ kind: 'Signal', item: shapeAt(value[1], 0, reject), rate: decodePortRate(value[2], reject) });
+  }
+  return reject('port flow has an unknown tag');
 }
+
+export function decodePortFlow(value) { return flowAt(value, fail); }
+
+function failAnswer(detail) { throw unexpectedResult(`port-type: ${detail}`); }
+
+export function portShapeFromAnswer(value) { return shapeAt(value, 0, failAnswer); }
+export function portFlowFromAnswer(value) { return flowAt(value, failAnswer); }
 
 function encodeShape(shape) {
   switch (shape?.kind) {
     case 'Any': return [1n];
     case 'Base': return [2n, shape.base];
     case 'Array': return [3n, encodeShape(shape.item)];
-    case 'Object': return [4n, shape.fields.map(field => ({ name: field.name, shape: encodeShape(field.shape) })), shape.open];
+    case 'Object': {
+      if (!Array.isArray(shape.fields)) fail('port shape fields must be an Array');
+      return [4n, shape.fields.map(field => {
+        if (!isPlainObject(field)) fail('port shape field is not an Object');
+        return { name: field.name, shape: encodeShape(field.shape) };
+      }), shape.open];
+    }
     case 'Variable': return [5n, shape.name];
     default: return fail('port shape has an unknown kind');
   }
@@ -121,10 +156,13 @@ export function encodePortFlow(flow) {
  * value rather than dropped.
  */
 export function portFlowAvailabilityFromValue(value) {
-  if (!Array.isArray(value) || value.length !== 2) fail('port Flow availability is not a two-member Array');
-  if (value[0] === 1n) return Object.freeze({ kind: 'Known', flow: decodePortFlow(value[1]) });
-  if (value[0] === 2n && typeof value[1] === 'string' && value[1].length > 0) {
+  if (!Array.isArray(value) || value.length !== 2) failAnswer('port Flow availability is not a two-member Array');
+  if (value[0] === 1n) return Object.freeze({ kind: 'Known', flow: portFlowFromAnswer(value[1]) });
+  if (value[0] === 2n) {
+    if (typeof value[1] !== 'string' || value[1].length === 0) {
+      failAnswer('Unavailable flow requires a nonempty reason string');
+    }
     return Object.freeze({ kind: 'Unavailable', reason: value[1] });
   }
-  return fail('port Flow availability has an unknown arm');
+  return failAnswer('port Flow availability has an unknown tag');
 }

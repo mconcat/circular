@@ -49,9 +49,9 @@ function compareBytes(a, b) {
 export function decodeHello(bytes, resourceCeilings) {
   const value = decodeValueBeta(bytes, resourceCeilings);
   if (!object(value)) fail('HELLO_SHAPE', 'Hello must be an object');
-  const allowed = new Set(['features', 'protocol_version', 'requested_roles']);
+  const allowed = new Set(['features', 'protocol_version', 'requested_roles', 'target']);
   for (const key of Object.keys(value)) if (!allowed.has(key)) fail('HELLO_SHAPE', 'unexpected Hello member');
-  for (const key of ['features', 'protocol_version', 'requested_roles']) {
+  for (const key of ['features', 'protocol_version', 'requested_roles', 'target']) {
     if (!Object.hasOwn(value, key)) fail('HELLO_SHAPE', `Hello requires ${key}`);
   }
   const protocolVersion = int(value.protocol_version, 65535n, 'protocol_version');
@@ -67,9 +67,27 @@ export function decodeHello(bytes, resourceCeilings) {
   let previous;
   const requestedRoles = value.requested_roles.map(role => {
     const encoded = encodeValueBeta(role, resourceCeilings);
-    if (previous && compareBytes(previous, encoded) >= 0) fail('ROLE_ORDER', 'role set is duplicated or not in canonical byte order');
+    if (previous && compareBytes(previous, encoded) >= 0) fail('ROLE_ORDER', 'the role set contains a duplicate or is not in canonical byte order');
     previous = encoded;
     return roleFromValue(role);
   });
-  return { protocolVersion, features, requestedRoles };
+  return { protocolVersion, features, requestedRoles, target: sessionTargetFromValue(value.target) };
+}
+
+/** SessionTarget follows the published argument-free / argument-bearing sum. */
+export function sessionTargetFromValue(value) {
+  if (value === 1n) return Object.freeze({ kind: 'Daemon' });
+  if (Array.isArray(value) && value.length === 2 && value[0] === 2n
+    && value[1] instanceof Uint8Array && value[1].length === 32) {
+    return Object.freeze({ kind: 'Pipeline', project: Uint8Array.from(value[1]) });
+  }
+  fail('HELLO_SHAPE', 'target is Daemon or Pipeline with a 32-byte ProjectId');
+}
+export function sessionTargetValue(target) {
+  if (target?.kind === 'Daemon' && Object.keys(target).length === 1) return 1n;
+  if (target?.kind === 'Pipeline' && Object.keys(target).length === 2
+    && target.project instanceof Uint8Array && target.project.length === 32) {
+    return [2n, Uint8Array.from(target.project)];
+  }
+  fail('HELLO_SHAPE', 'target is required: Daemon or Pipeline with a 32-byte ProjectId');
 }

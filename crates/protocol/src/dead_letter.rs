@@ -1,6 +1,6 @@
 //! Typed protocol vocabulary for a recorded dead-letter reason.
 //!
-//! Runtime owns the six semantic arms. This module owns their published spellings and the
+//! Runtime owns the semantic arms. This module owns their published spellings and the
 //! value boundary that preserves the two arm arguments. A consumer must decode through the
 //! closed match below: an unknown spelling is an error, not a record to skip.
 
@@ -9,7 +9,7 @@ use circular_core::Value;
 use crate::wire_value::{WireError, exhausted, object_from_value, take};
 
 circular_core::closed_table! {
-    /// The six published dead-letter reason spellings — **the one declaration**.
+    /// The published dead-letter reason spellings — **the one declaration**.
     ///
     /// Both the runtime's typed reason and this protocol carrier name their arm through this
     /// table, so encode (`as_str`) and decode (`from_str`) come from the same line. Declaration
@@ -21,6 +21,7 @@ circular_core::closed_table! {
         Poisoned => "poisoned",
         ActorDeclared => "actor_declared",
         Capacity => "capacity",
+        SenderRetired => "sender_retired",
     }
 }
 
@@ -32,6 +33,7 @@ pub enum DeadLetterReason {
     Poisoned,
     ActorDeclared(String),
     Capacity,
+    SenderRetired,
 }
 
 impl DeadLetterReason {
@@ -45,6 +47,7 @@ impl DeadLetterReason {
             Self::Poisoned => DeadLetterReasonKind::Poisoned,
             Self::ActorDeclared(_) => DeadLetterReasonKind::ActorDeclared,
             Self::Capacity => DeadLetterReasonKind::Capacity,
+            Self::SenderRetired => DeadLetterReasonKind::SenderRetired,
         }
     }
 
@@ -60,9 +63,11 @@ impl DeadLetterReason {
     pub fn to_value(&self) -> Value {
         let detail = match self {
             Self::Processing(cause) => cause.clone(),
-            Self::OutcomeUnclaimed | Self::DestinationGone | Self::Poisoned | Self::Capacity => {
-                Value::Null
-            }
+            Self::OutcomeUnclaimed
+            | Self::DestinationGone
+            | Self::Poisoned
+            | Self::Capacity
+            | Self::SenderRetired => Value::Null,
             Self::ActorDeclared(name) => Value::String(name.clone()),
         };
         Value::object([
@@ -83,7 +88,7 @@ pub enum DeadLetterReasonRejection {
     ActorDeclaredNameIsNotText,
 }
 
-/// Decode exactly one of the six published reasons.
+/// Decode exactly one of the published reasons.
 ///
 /// Unknown spellings fail closed. In particular, a future arm cannot disappear from an
 /// older client's failure list by being treated as an ignorable value.
@@ -109,6 +114,7 @@ pub fn decode_dead_letter_reason(
         }
         DeadLetterReasonKind::Poisoned => unit_reason(detail, DeadLetterReason::Poisoned),
         DeadLetterReasonKind::Capacity => unit_reason(detail, DeadLetterReason::Capacity),
+        DeadLetterReasonKind::SenderRetired => unit_reason(detail, DeadLetterReason::SenderRetired),
         DeadLetterReasonKind::ActorDeclared => match detail {
             Value::String(name) => Ok(DeadLetterReason::ActorDeclared(name)),
             _ => Err(DeadLetterReasonRejection::ActorDeclaredNameIsNotText),
@@ -138,14 +144,15 @@ mod tests {
     use super::*;
 
     #[test]
-    fn all_six_reasons_round_trip_and_actor_declared_keeps_its_name() {
+    fn all_published_reasons_round_trip_and_actor_declared_keeps_its_name() {
         let reasons = [
-            DeadLetterReason::Processing(Value::array([Value::uint(4)])),
+            DeadLetterReason::Processing(Value::array([Value::string("domain_rejected")])),
             DeadLetterReason::OutcomeUnclaimed,
             DeadLetterReason::DestinationGone,
             DeadLetterReason::Poisoned,
             DeadLetterReason::ActorDeclared("transform_failed".to_owned()),
             DeadLetterReason::Capacity,
+            DeadLetterReason::SenderRetired,
         ];
         let spellings = [
             "processing",
@@ -154,6 +161,7 @@ mod tests {
             "poisoned",
             "actor_declared",
             "capacity",
+            "sender_retired",
         ];
         assert_eq!(reasons.each_ref().map(DeadLetterReason::as_str), spellings);
         assert_eq!(
@@ -169,6 +177,74 @@ mod tests {
         let second =
             DeadLetterReason::ActorDeclared("output_shape_unresolved".to_owned()).to_value();
         assert_ne!(first, second, "ActorDeclared's argument was discarded");
+    }
+
+    #[test]
+    fn generated_processing_details_round_trip_canonically() {
+        let endpoint = |actor: &str| {
+            Value::object([
+                (
+                    "actor",
+                    Value::object([("scope", Value::array([])), ("local", Value::string(actor))])
+                        .unwrap(),
+                ),
+                ("port", Value::string("event")),
+            ])
+            .unwrap()
+        };
+        for seed in 0_u64..32 {
+            for detail in [
+                Value::array([Value::uint(seed)]),
+                Value::array([
+                    Value::uint(seed),
+                    Value::object([(
+                        "failure_point",
+                        Value::object([
+                            (
+                                "edge",
+                                Value::array([
+                                    Value::int(1),
+                                    endpoint(&format!("source{seed}")),
+                                    endpoint(&format!("target{seed}")),
+                                    Value::int(0),
+                                ]),
+                            ),
+                            (
+                                "step",
+                                Value::object([
+                                    ("index", Value::uint(seed + 1)),
+                                    ("kind", Value::string("map")),
+                                ])
+                                .unwrap(),
+                            ),
+                        ])
+                        .unwrap(),
+                    )])
+                    .unwrap(),
+                ]),
+            ] {
+                let original =
+                    Value::object([("code", Value::string("processing")), ("detail", detail)])
+                        .unwrap();
+                let context = format!("seed={seed} input={original:?}");
+                let bytes = circular_core::encode(
+                    &original,
+                    circular_core::Ceilings::for_boundary(circular_core::Boundary::Wire),
+                )
+                .expect(&context);
+                let decoded = decode_dead_letter_reason(original.clone()).expect(&context);
+                assert_eq!(decoded.to_value(), original, "{context}");
+                assert_eq!(
+                    circular_core::encode(
+                        &decoded.to_value(),
+                        circular_core::Ceilings::for_boundary(circular_core::Boundary::Wire)
+                    )
+                    .unwrap(),
+                    bytes,
+                    "{context}"
+                );
+            }
+        }
     }
 
     #[test]

@@ -76,6 +76,7 @@ impl fmt::Display for ActorId {
             Self::System(SystemActor::Stream) => formatter.write_str("the stream"),
             Self::System(SystemActor::Heartbeat) => formatter.write_str("the heartbeat"),
             Self::System(SystemActor::Pipeline) => formatter.write_str("the pipeline"),
+            Self::System(SystemActor::Edit) => formatter.write_str("the edit"),
         }
     }
 }

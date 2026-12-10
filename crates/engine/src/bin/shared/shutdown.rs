@@ -29,21 +29,8 @@ impl Shutdown {
     pub(crate) fn persist_system(
         self,
         system: &crate::daemon::ledger::SystemRuntime,
-        revision: circular_core::RevisionEpochId,
     ) -> Result<(), String> {
-        system.pipeline.shutdown(revision, self.body())
-    }
-
-    /// The standing run records its own shutdown at the revision it stands at.
-    pub(crate) fn persist_run(
-        self,
-        mut standing: crate::daemon::ledger::ServerRun,
-    ) -> Result<(), String> {
-        let body = self.body();
-        let reason = body.reason.as_str();
-        standing.persist_shutdown(body)?;
-        eprintln!("circular-daemon: shutdown body committed: reason={reason}");
-        Ok(())
+        system.pipeline.shutdown(self.body())
     }
 
     pub(crate) fn requested(self) -> bool {

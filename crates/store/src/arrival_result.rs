@@ -3,26 +3,16 @@ use circular_core::{Boundary, Ceilings, Value};
 use circular_runtime::EnvelopeResult;
 
 pub(crate) fn encode(result: &EnvelopeResult) -> Result<Vec<u8>, RecordCodecError> {
-    let value = match result {
-        EnvelopeResult::Ok => Value::array([Value::UInt(1)]),
-        EnvelopeResult::Err {
-            reason,
-            failure_point,
-        } => {
-            if failure_point.is_some()
-                && !matches!(reason, circular_runtime::DeadLetterReason::Processing(_))
-            {
-                return Err(RecordCodecError::LengthOutOfRange);
-            }
-            Value::array([
-                Value::UInt(2),
-                circular_runtime::failure_value::dead_letter_reason_with_failure_point(
-                    reason,
-                    failure_point.as_ref(),
-                ),
-            ])
-        }
-    };
+    if let EnvelopeResult::Err {
+        reason,
+        failure_point: Some(_),
+        ..
+    } = result
+        && !matches!(reason, circular_runtime::DeadLetterReason::Processing(_))
+    {
+        return Err(RecordCodecError::LengthOutOfRange);
+    }
+    let value = circular_runtime::failure_value::envelope_result_value(result);
     circular_core::encode(&value, Ceilings::for_boundary(Boundary::Journal))
         .map_err(|_| RecordCodecError::LengthOutOfRange)
 }
@@ -107,7 +97,10 @@ mod tests {
             Value::UInt(2),
             Value::object([
                 ("code", Value::string("processing")),
-                ("detail", Value::array([Value::UInt(3)])),
+                (
+                    "detail",
+                    Value::array([Value::string("input_out_of_domain")]),
+                ),
             ])
             .unwrap(),
         ]);

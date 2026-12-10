@@ -1,26 +1,29 @@
 //! Strict daemon projection for live runtime approval custody.
 
+use super::ledger::projection::{ProjectionRecord, ProjectionSnapshot};
+use circular_actors::FailureDetail;
 use circular_core::Value;
 use circular_plan::{ActorId, InstanceKey, LocalKey, ScopeSeg, SystemActor};
 use circular_protocol::approval_payload::{
     ApprovalCause, ApprovalDecisionOutcome, ApprovalDecisionReceipt, ApprovalEmitterIdentity,
     ApprovalOpenState, ApprovalProducerAvailability, ApprovalQueueAnchor, ApprovalQueuePersistence,
-    ApprovalQueuePersistenceUnavailable, ApprovalQueueRow, ApprovalSummaryAvailability,
-    ApprovalSummaryUnavailable, approval_decision_receipt_value, approval_queue_anchor_value,
-    approval_queue_row_value,
+    ApprovalQueuePersistenceUnavailable, ApprovalQueueRow, approval_decision_receipt_value,
+    approval_queue_anchor_value, approval_queue_row_value,
 };
-use circular_protocol::declaration_payload::{QueryPage, Terminal};
+use circular_protocol::declaration_payload::Rejected;
+use circular_protocol::rejection_code::RejectionReason;
 use circular_protocol::scope_identity::ScopeSegment as WireScopeSegment;
 use circular_runtime::{ApprovalRequestOutcome, OpenApprovalState};
-use engine::{
-    RuntimeApprovalDecision, RuntimeApprovalQueueSnapshot, RuntimeApprovalRow,
-    RuntimeApprovalSummary, RuntimeApprovalSummaryUnavailable,
-};
+use engine::execution_profile::ProductExecutionProfile;
+use engine::{RuntimeApprovalDecision, RuntimeApprovalQueueSnapshot, RuntimeApprovalRow};
 
-pub(crate) fn queue_page(
+pub(crate) fn queue_snapshot(
     snapshot: RuntimeApprovalQueueSnapshot,
     producer: ApprovalProducerAvailability,
-) -> Result<QueryPage, String> {
+    project: [u8; 32],
+    queue: &engine::RuntimeApprovalQueue,
+    profile: &ProductExecutionProfile,
+) -> Result<ProjectionSnapshot, String> {
     if !matches!(producer, ApprovalProducerAvailability::Available) && !snapshot.rows().is_empty() {
         return Err("approval queue has rows while the product producer is unavailable".to_owned());
     }
@@ -36,62 +39,77 @@ pub(crate) fn queue_page(
         },
     })
     .map_err(|error| format!("approval anchor: {error:?}"))?;
-    let items = snapshot
+    let records = snapshot
         .rows()
         .iter()
-        .map(project_row)
         .map(|row| {
-            row.and_then(|row| {
-                approval_queue_row_value(&row).map_err(|error| format!("approval row: {error:?}"))
-            })
+            let row = project_row(row, project, queue, profile)?;
+            let position = circular_core::encode(
+                &row.item,
+                circular_core::Ceilings::for_boundary(circular_core::Boundary::Identity),
+            )
+            .map_err(|error| format!("effect key: {error:?}"))?;
+            let value = approval_queue_row_value(&row)
+                .map_err(|error| format!("approval row: {error:?}"))?;
+            Ok(ProjectionRecord::positioned(position, value))
         })
-        .collect::<Result<Vec<_>, _>>()?;
-    Ok(QueryPage {
-        cut: None,
-        folded_from: None,
-        reached: None,
-        anchor,
-        items,
-        terminal: Terminal::Complete,
-    })
+        .collect::<Result<Vec<_>, String>>()?;
+    Ok(ProjectionSnapshot::recorded(anchor, records, Vec::new()))
 }
 
+/// Projects the recorded approval answer for the records subscription.
 pub(crate) fn decision_receipt(
     item: circular_runtime::EffectId,
     decision: RuntimeApprovalDecision,
 ) -> Result<Value, String> {
+    decision_result(item, decision).map_err(|rejected| rejected.message)
+}
+
+pub(crate) fn decision_result(
+    item: circular_runtime::EffectId,
+    decision: RuntimeApprovalDecision,
+) -> Result<Value, Rejected> {
+    let reject = |message: String| {
+        RejectionReason::Unresolved.reject(circular_protocol::Partition::LedgerTransition, message)
+    };
+    let reject_key = |detail: FailureDetail| reject(detail.code().to_owned());
     let outcome = match decision {
         RuntimeApprovalDecision::Applied(ApprovalRequestOutcome::Approved(ticket)) => {
             ApprovalDecisionOutcome::Approved {
-                ledger_item: key_value(ticket.ledger_item())?,
-                target_effect: key_value(ticket.target_effect())?,
+                ledger_item: key_value(ticket.ledger_item()).map_err(reject_key)?,
+                target_effect: key_value(ticket.target_effect()).map_err(reject_key)?,
             }
         }
         RuntimeApprovalDecision::Applied(ApprovalRequestOutcome::Denied) => {
             ApprovalDecisionOutcome::Denied
         }
         RuntimeApprovalDecision::Rejected => {
-            return Err("approval item already has a terminal decision".to_owned());
+            return Err(
+                reject("approval item already has a terminal decision".into())
+                    .at(FailureDetail::APPROVAL_TERMINAL_DECISION.to_value()),
+            );
         }
         RuntimeApprovalDecision::Unknown => {
-            return Err("approval item is not pending in the standing run".to_owned());
+            return Err(
+                reject("approval item is not pending in the standing pipeline".into())
+                    .at(FailureDetail::APPROVAL_NOT_PENDING.to_value()),
+            );
         }
     };
     approval_decision_receipt_value(&ApprovalDecisionReceipt {
-        item: key_value(&item)?,
+        item: key_value(&item).map_err(reject_key)?,
         outcome,
     })
-    .map_err(|error| format!("approval decision receipt: {error:?}"))
+    .map_err(|error| reject(format!("approval decision receipt: {error:?}")))
 }
 
 pub(crate) fn actor_event_approval(
     fact: engine::effect_outcome_record::RecordedApproval,
-) -> Result<(&'static str, Value), String> {
+) -> Result<(&'static str, Value), FailureDetail> {
     use circular_protocol::actor_events::ApprovalDecisionKind as Kind;
     use engine::effect_outcome_record::RecordedApproval;
-    let object = |fields: Vec<(&str, Value)>| {
-        Value::object(fields).map_err(|error| format!("approval fact: {error:?}"))
-    };
+    let object =
+        |fields: Vec<(&str, Value)>| Value::object(fields).expect("distinct approval fields");
     match fact {
         RecordedApproval::Decision { item, decision } => {
             let mut fields = vec![("item", key_value(&item)?)];
@@ -104,44 +122,58 @@ pub(crate) fn actor_event_approval(
                     fields.push(("decision", Value::string(Kind::Denied.as_str())));
                 }
             }
-            Ok(("approval", object(fields)?))
+            Ok(("approval", object(fields)))
         }
         RecordedApproval::Ticket(ticket) => Ok((
             "ticket",
-            object(vec![("item", key_value(ticket.ledger_item())?)])?,
+            object(vec![("item", key_value(ticket.ledger_item())?)]),
         )),
     }
 }
 
-fn project_row(row: &RuntimeApprovalRow) -> Result<ApprovalQueueRow, String> {
+fn project_row(
+    row: &RuntimeApprovalRow,
+    project: [u8; 32],
+    queue: &engine::RuntimeApprovalQueue,
+    profile: &ProductExecutionProfile,
+) -> Result<ApprovalQueueRow, String> {
+    use engine::restart_custody_codec::ApprovalTarget;
+
+    let (summary, widenings, approval_path) = match row.summary() {
+        ApprovalTarget::Effect(term) => (super::approval_effect::summary(term), None, None),
+        ApprovalTarget::Edit(index) => {
+            let edit = super::approval_effect::edit_approval(queue, *index, profile)?;
+            (edit.summary, Some(edit.widenings), edit.approval_path)
+        }
+    };
     Ok(ApprovalQueueRow {
-        item: key_value(&row.item())?,
+        item: key_value(&row.item()).map_err(|detail| detail.code())?,
+        project,
         emitter: emitter(row.emitter())?,
-        target_effect: key_value(&row.target_effect())?,
+        target_effect: key_value(&row.target_effect()).map_err(|detail| detail.code())?,
         state: match row.state() {
             OpenApprovalState::Requested => ApprovalOpenState::Requested,
             OpenApprovalState::Approved(ticket) => ApprovalOpenState::Approved {
-                ledger_item: key_value(ticket.ledger_item())?,
-                target_effect: key_value(ticket.target_effect())?,
+                ledger_item: key_value(ticket.ledger_item()).map_err(|detail| detail.code())?,
+                target_effect: key_value(ticket.target_effect()).map_err(|detail| detail.code())?,
             },
         },
-        summary: match row.summary() {
-            RuntimeApprovalSummary::Unavailable(
-                RuntimeApprovalSummaryUnavailable::ProductEffectSummaryIsUnit,
-            ) => ApprovalSummaryAvailability::Unavailable(
-                ApprovalSummaryUnavailable::ProductEffectSummaryIsUnit,
-            ),
-        },
-        cause: cause(row),
+        summary,
+        widenings,
+        approval_path,
+        cause: cause(row.emitter(), row.cause()),
     })
 }
 
-fn cause(row: &RuntimeApprovalRow) -> Option<ApprovalCause> {
-    let index = row.cause()?;
+pub(crate) fn cause(
+    actor: &ActorId,
+    index: Option<circular_core::ArrivalIndex>,
+) -> Option<ApprovalCause> {
+    let index = index?;
     let ActorId::Scoped {
         scope,
         local: LocalKey::Named(name),
-    } = row.emitter()
+    } = actor
     else {
         return None;
     };
@@ -153,7 +185,7 @@ fn cause(row: &RuntimeApprovalRow) -> Option<ApprovalCause> {
     })
 }
 
-fn emitter(actor: &ActorId) -> Result<ApprovalEmitterIdentity, String> {
+pub(crate) fn emitter(actor: &ActorId) -> Result<ApprovalEmitterIdentity, String> {
     Ok(match actor {
         ActorId::Scoped { scope, local } => {
             let scope = scope
@@ -175,7 +207,10 @@ fn emitter(actor: &ActorId) -> Result<ApprovalEmitterIdentity, String> {
         ActorId::System(SystemActor::Stream) => ApprovalEmitterIdentity::SystemStream,
         ActorId::System(SystemActor::Heartbeat) => ApprovalEmitterIdentity::SystemHeartbeat,
         ActorId::System(SystemActor::Pipeline) => {
-            return Err("Pipeline is a record-only producer, not an approval emitter".into());
+            return Err("Pipeline only records events and cannot issue approval requests".into());
+        }
+        ActorId::System(SystemActor::Edit) => {
+            return Err("Edit only records events and cannot issue approval requests".into());
         }
     })
 }
@@ -206,16 +241,21 @@ mod tests {
 
     #[test]
     fn producer_unavailable_is_not_an_empty_available_queue() {
-        let page = queue_page(
+        let snapshot = queue_snapshot(
             RuntimeApprovalQueue::new().snapshot().unwrap(),
             ApprovalProducerAvailability::Unavailable(
                 ApprovalProducerUnavailable::NoRegisteredApprovalEmitter,
             ),
+            [0; 32],
+            &RuntimeApprovalQueue::new(),
+            &ProductExecutionProfile::default(),
         )
         .unwrap();
-        assert!(page.items.is_empty());
+        assert!(snapshot.records.is_empty());
         assert!(matches!(
-            decode_approval_queue_anchor(page.anchor).unwrap().producer,
+            decode_approval_queue_anchor(snapshot.anchor)
+                .unwrap()
+                .producer,
             ApprovalProducerAvailability::Unavailable(
                 ApprovalProducerUnavailable::NoRegisteredApprovalEmitter
             )
@@ -223,14 +263,7 @@ mod tests {
     }
 }
 
-fn key_value(key: &circular_runtime::EffectId) -> Result<Value, String> {
-    let bytes = circular_runtime::EffectId::encode(key).map_err(|e| e.to_string())?;
-    circular_core::decode(
-        &bytes,
-        circular_core::Ceilings::for_boundary(circular_core::Boundary::Identity),
-    )
-    .map_err(|e| format!("effect key: {e:?}"))
-}
+pub(crate) use engine::effect_outcome_record::effect_key_value as key_value;
 
 /// The same boundary in the receiving direction — a decision arrives carrying
 /// the carrier and is answered by the runtime, which speaks `EffectId`.

@@ -16,41 +16,27 @@ crate::closed_table! {
         EditableScopeProbe = 8 => "editable_scope_probe",
         PipelineActor = 9 => "pipeline_actor",
         Debounce = 10 => "debounce",
-        Throttle = 11 => "throttle",
         Alert = 12 => "alert",
-        Filter = 13 => "filter",
-        Dedup = 16 => "dedup",
-        Map = 19 => "map",
-        Parse = 23 => "parse",
         Tap = 25 => "tap",
         Input = 26 => "input",
         Output = 27 => "output",
         Replicator = 28 => "replicator",
         Agent = 29 => "agent",
-        TokenCostMeter = 30 => "token_cost_meter",
-        Counter = 34 => "counter",
-        Ema = 35 => "ema",
-        WindowedReduce = 36 => "windowed_reduce",
         Timer = 39 => "timer",
         ToolExecutor = 42 => "tool_executor",
         Notify = 45 => "notify",
-        Cli = 49 => "cli",
-        Bang = 50 => "bang",
-        Peer = 51 => "peer",
-        Listener = 54 => "listener",
-        KeyedReduce = 55 => "keyed_reduce",
         FixturePanic = 56 => "fixture_panic",
         Request = 57 => "request",
         File = 58 => "file",
-        Json = 59 => "json",
         Otlp = 60 => "otlp",
         Match = 61 => "match",
-        Assemble = 62 => "assemble",
-        Join = 63 => "join",
         Form = 64 => "form",
+        Webhook = 66 => "webhook",
+        Text = 67 => "text",
     }
     retired: [
-        14, 15, 17, 18, 20, 21, 22, 24, 31, 32, 33, 37, 38, 40, 41, 43, 44, 46, 47, 48, 52, 53,
+        11, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 30, 31, 32, 33, 34, 35, 36, 37, 38,
+        40, 41, 43, 44, 46, 47, 48, 49, 50, 51, 52, 53, 54, 55, 59, 62, 63, 65,
     ];
 }
 
@@ -141,7 +127,7 @@ impl fmt::Display for PortIdError {
         let message = match self {
             Self::Empty => "port id must not be empty",
             Self::TooLong => "port id must be at most 32 bytes",
-            Self::InvalidFirstByte => "port id must start with lowercase ASCII",
+            Self::InvalidFirstByte => "port ID must start with a-z (_ is reserved for derived IDs)",
             Self::InvalidByte => "port id contains a non-canonical byte",
             Self::Reserved => "authored port id must not use the reserved underscore prefix",
         };
@@ -191,10 +177,10 @@ mod tests {
 
     #[test]
     fn canonical_references_include_reserved_ports_but_authored_ids_do_not() {
-        let reserved = PortId::try_new("_error").expect("reserved references are canonical");
-        assert_eq!(reserved.as_str(), "_error");
+        let reserved = PortId::try_new("_timer").expect("reserved references are canonical");
+        assert_eq!(reserved.as_str(), "_timer");
         assert_eq!(
-            PortId::try_authored_static("_error"),
+            PortId::try_authored_static("_timer"),
             Err(PortIdError::Reserved)
         );
         assert_eq!(PortId::try_new("Event"), Err(PortIdError::InvalidFirstByte));

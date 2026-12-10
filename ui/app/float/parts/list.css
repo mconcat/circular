@@ -1,0 +1,22 @@
+.float-list {
+  position: absolute; pointer-events: auto; box-sizing: border-box;
+  width: 330px; display: flex; flex-direction: column; padding: 0 0 3px;
+  background: var(--panel); border: 1px solid var(--ink); box-shadow: var(--shadow);
+  font: 400 var(--fs-read)/var(--lh-read) var(--sans); color: var(--ink);
+}
+.float-list .rows { min-height: 0; overflow: auto; touch-action: pan-y; }
+.float-list .rows:focus { outline: none; }
+.float-list .hd { padding: 5px 8px 4px; border-bottom: 1px solid var(--line); color: var(--ink2); font-weight: 600; }
+.float-list .hd:not(:first-child) { border-top: 1px solid var(--line); margin-top: 3px; }
+.float-list input { flex: none; box-sizing: border-box; width: 100%; padding: 5px 8px 4px; border: 0;
+  border-bottom: 1px solid var(--line); border-radius: 0; outline: 0; background: var(--panel);
+  font: inherit; color: var(--ink); caret-color: var(--ink); }
+.float-list input::placeholder { color: var(--ink3); }
+.float-list .r { display: block; box-sizing: border-box; width: 100%; padding: 3px 8px;
+  border: 0; border-radius: 0; background: none; text-align: left; font: inherit; color: inherit; }
+.float-list button.r { cursor: pointer; }
+.float-list .r.on { background: var(--ink); color: var(--panel); }
+.float-list .r:disabled { color: var(--ink3); cursor: default; }
+.float-list .r small { display: block; font: inherit; color: var(--ink2); }
+.float-list .empty { color: var(--ink2); }
+.float-list:focus { outline: none; }

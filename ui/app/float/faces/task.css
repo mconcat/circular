@@ -1,0 +1,65 @@
+.node .tsk{padding:8px 10px 7px;font:400 var(--fs-read)/var(--lh-read) var(--sans);color:var(--ink);cursor:default;flex:none}
+.node .tsk .rh{flex:none;display:flex;align-items:center;gap:6px;height:16px;white-space:nowrap;overflow:hidden}
+.node .tsk .rh>.pr:first-child{text-transform:uppercase;letter-spacing:.05em;font-weight:600;color:var(--ink2)}
+.node .tsk .rh .no,.node .tsk .rh .pt,.node .tsk .rh .t,.node .tsk .rh .d{font:400 10.5px/16px var(--mono);color:var(--ink2);font-variant-numeric:tabular-nums}
+.node .tsk .rh .no{color:var(--em-core);font-weight:500}
+.node .tsk .rh .pt{padding:0 4px;border-radius:2px;background:var(--bezel);box-shadow:inset 0 0 0 1px var(--well-rim);line-height:14px}
+.node .tsk .rh .who{color:var(--ink2)}
+.node .tsk .rh .t{margin-left:auto}
+/* The text received: two lines, three in a window taller than the default. */
+.node .tsk .q{position:relative;flex:none;color:var(--ink);max-height:32px;overflow:hidden;margin-top:1px;padding-left:7px;border-left:2px solid var(--well-rim);overflow-wrap:anywhere;white-space:pre-line}
+.node .tsk:not(.ghost) .q{border-left-color:var(--em-age-1)}
+.node .tsk.roomy .q{max-height:48px}
+.node .tsk .w0{color:var(--ink2)}
+.node .tsk .rule{flex:none;height:1px;background:var(--well-rim);margin:6px -10px 2px}
+.node .tsk .ah{height:22px;align-items:center}
+.node .tsk .ah .t{line-height:22px}
+.node .tsk .ah .d{color:var(--ink);font-weight:500}
+/* The stamp: machined status seal badge right after "Answer". */
+.node .tsk .seal{flex:none;font:600 11px/14px var(--sans);padding:1px 6px;border-radius:2px;border:1px solid var(--em-core);background:color-mix(in srgb,var(--em-core) 14%,var(--panel));color:var(--ink);box-shadow:0 0 6px var(--em-halo)}
+.node[data-plate="paused"] .tsk .seal,.node[data-plate="forced"] .tsk .seal,
+.node[data-standing="sunken"] .tsk .seal,.node[data-standing="outline"] .tsk .seal{box-shadow:none}
+.node .tsk .seal.err{color:var(--kt-block);border:1.5px solid var(--k-block);background:color-mix(in srgb,var(--k-block) 14%,var(--panel));box-shadow:none}
+.node .tsk .seal.cut{color:var(--ink2);border:1px dashed var(--ink2);background:color-mix(in srgb,var(--ink) 6%,var(--panel));box-shadow:none}
+.node .tsk .seal.in{animation:tsk-seal .18s ease-in-out}
+@keyframes tsk-seal{from{opacity:0}}
+/* The answer lines eat the height left inside a recessed instrument output well. */
+.node .tsk .ans{position:relative;flex:1 1 auto;min-height:48px;margin-top:1px;padding:0 6px;background:var(--well);border-radius:2px;box-shadow:inset 0 0 0 1px var(--well-rim),inset 0 1px 0 var(--well-hi)}
+.node .tsk .ls{position:absolute;left:6px;right:6px;top:0;pointer-events:none}
+.node .tsk .ls i{display:block;height:15px;border-bottom:1px solid color-mix(in srgb,var(--well-rim) 70%,transparent)}
+.node .tsk .tx{position:relative;overflow:hidden;overflow-wrap:anywhere}
+.node .tsk .tx .why{font:500 var(--fs-term)/16px var(--mono);color:var(--kt-block)}
+.node .tsk .tx .sub{color:var(--ink2)}
+.node .tsk .tx .dash{color:var(--pr3)}
+.node .tsk .num{font-variant-numeric:tabular-nums;font-family:var(--mono)}
+/* A recorded empty value: a 12×1.5 ink stroke, then its word. */
+.node .tsk .e0{display:inline-block;width:12px;height:1.5px;background:var(--ink);vertical-align:3px;margin-right:6px}
+.node .tsk .ev{color:var(--ink2)}
+/* A record answer: a printed column of field names (fitted to the longest, up to 96) and ink values. */
+.node .tsk .kv{display:grid;grid-template-columns:fit-content(96px) minmax(0,1fr);column-gap:8px}
+.node .tsk .kv .k{font:500 10px/16px var(--mono);color:var(--pr3);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+/* The overflow piece: only the last line, where it stands, leaves its right 34 free, so the text ends first. */
+.node .tsk .fsp{float:right;width:0}
+.node .tsk .more{float:right;clear:right;box-sizing:border-box;width:34px;height:16px;padding-left:6px;text-align:right;font:500 10px/16px var(--sans);color:var(--pr3);letter-spacing:.02em;white-space:nowrap}
+/* The grain of turns: duration-proportional exchange timeline cells. */
+.node .tsk .sr{flex:none;display:flex;align-items:center;gap:8px;height:13px;margin-top:4px}
+.node .tsk .sr .pr{flex:none;text-transform:uppercase;letter-spacing:.04em}
+.node .tsk .strip{flex:1;min-width:0;display:flex;justify-content:flex-end;align-items:center;gap:2px;height:13px;overflow:hidden}
+.node .tsk .strip b{flex:none;height:9px;border-radius:1.5px;box-sizing:border-box;background:var(--em-age-1);cursor:pointer;position:relative;opacity:.72}
+.node .tsk .strip b.on{opacity:1;background:var(--em-core);box-shadow:0 0 5px var(--em-halo)}
+.node[data-plate="paused"] .tsk .strip b.on,.node[data-plate="forced"] .tsk .strip b.on,
+.node[data-standing="sunken"] .tsk .strip b.on,.node[data-standing="outline"] .tsk .strip b.on{box-shadow:none}
+.node .tsk .strip b.red{background:var(--k-block)}
+.node .tsk .strip b.cut{background:transparent;border:1px dashed var(--ink2)}
+.node .tsk .strip b.cur{background:var(--em-fill);border:1px solid var(--em-core)}
+.node .tsk .strip b.f0{width:1px!important;height:5px;background:var(--pr3)}
+.node .tsk .strip b.sel::after{content:"";position:absolute;left:0;right:0;bottom:-3px;height:1.5px;background:var(--em-core)}
+.node .tsk .strip b:hover{outline:1.5px solid var(--ink);outline-offset:1px}
+.node .tsk .strip b.slot{cursor:default;background:transparent;border:1px dashed var(--pr2)}
+.node .tsk .strip b.slot:hover{outline:none}
+/* A change: a new cell fills from the left in .22s. */
+.node .tsk .strip b.fill{animation:tsk-fill .22s ease-out}
+@keyframes tsk-fill{from{clip-path:inset(0 100% 0 0)}to{clip-path:inset(0 0 0 0)}}
+/* No turn yet: the form stands as a ghost print in the recessed well. */
+.node .tsk.ghost .ls i{border-bottom-color:var(--well-rim)}
+@media (prefers-reduced-motion:reduce){.node .tsk .seal.in,.node .tsk .strip b.fill{animation:none}}

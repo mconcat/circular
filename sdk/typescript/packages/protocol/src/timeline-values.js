@@ -1,31 +1,33 @@
+import { unexpectedResult } from './internal/read-failure.js';
 import { CircularUInt } from './value.js';
 import { actorIdentityValue } from './establishment.js';
-import { replayTargetFromCheckpoint } from './replay-values.js';
-import { TimelineMarkKind } from './internal/closed-tables.js';
+import { replayTargetFromValue } from './replay-values.js';
+import { QueryId, TimelineMarkKind, TIMELINE_MAX_BINS as MAX_BINS } from './internal/closed-tables.js';
 
 /** The registered query names. */
-export const TIMELINE_BINS_QUERY = 'timeline.bins';
-export const TIMELINE_AT_QUERY = 'timeline.at';
+export const TIMELINE_BINS_QUERY = QueryId.TimelineBins.name;
+export const TIMELINE_AT_QUERY = QueryId.TimelineAt.name;
 /** The largest bin count one answer carries. */
-export const TIMELINE_MAX_BINS = 4096n;
+export const TIMELINE_MAX_BINS = BigInt(MAX_BINS);
 /** `TimelineMarkKind` spellings in declaration order, from `@circular/protocol/tables`. */
 export const TIMELINE_MARK_KINDS = TimelineMarkKind;
 
 const UINT_MAX = 0xffff_ffff_ffff_ffffn;
 
-function fail(place) { throw new TypeError(`invalid timeline value: ${place}`); }
+function failArgument(place) { throw new TypeError(`invalid timeline value: ${place}`); }
+function fail(place) { throw unexpectedResult(`invalid timeline value: ${place}`); }
 function record(value) {
   return value !== null && typeof value === 'object' && !Array.isArray(value)
     && !(value instanceof Uint8Array) && !(value instanceof CircularUInt);
 }
-function fields(value, required, optional, place) {
+function fields(value, required, optional, place, reject = fail) {
   if (!record(value) || required.some(key => !Object.hasOwn(value, key))
-    || Object.keys(value).some(key => !required.includes(key) && !optional.includes(key))) fail(place);
+    || Object.keys(value).some(key => !required.includes(key) && !optional.includes(key))) reject(place);
 }
 /** An argument instant or count: a BigInt or the UInt wrapper, 0..2^64-1. */
 function argument(value, place) {
   const carried = value instanceof CircularUInt ? value.value : value;
-  if (typeof carried !== 'bigint' || carried < 0n || carried > UINT_MAX) fail(place);
+  if (typeof carried !== 'bigint' || carried < 0n || carried > UINT_MAX) failArgument(place);
   return carried;
 }
 /** An answered instant or count: the UInt kind only. */
@@ -43,17 +45,17 @@ export function timelineCoverage({ from_ms, to_ms, bins }) {
   const from = argument(from_ms, 'from_ms');
   const to = argument(to_ms, 'to_ms');
   const count = argument(bins, 'bins');
-  if (from >= to) fail('from_ms must precede to_ms');
-  if (count < 1n || count > TIMELINE_MAX_BINS) fail(`bins must be in 1..=${TIMELINE_MAX_BINS}`);
+  if (from >= to) failArgument('from_ms must precede to_ms');
+  if (count < 1n || count > TIMELINE_MAX_BINS) failArgument(`bins must be in 1..=${TIMELINE_MAX_BINS}`);
   const binMs = (to - from + count - 1n) / count;
   const covered = from + binMs * count;
-  if (covered > UINT_MAX) fail('the binned range exceeds the UInt width');
+  if (covered > UINT_MAX) failArgument('the binned range exceeds the UInt width');
   return { bin_ms: binMs, to_ms: covered };
 }
 
 /** `timeline.bins` arguments `{from_ms, to_ms, bins, actor?}`; refuses what the daemon refuses. */
 export function timelineBinsArgsValue(args) {
-  fields(args, ['from_ms', 'to_ms', 'bins'], ['actor'], 'timeline.bins arguments');
+  fields(args, ['from_ms', 'to_ms', 'bins'], ['actor'], 'timeline.bins arguments', failArgument);
   timelineCoverage(args);
   const value = {
     bins: new CircularUInt(argument(args.bins, 'bins')),
@@ -66,7 +68,7 @@ export function timelineBinsArgsValue(args) {
 
 /** `timeline.at` arguments `{at_ms}`. */
 export function timelineAtArgsValue(args) {
-  fields(args, ['at_ms'], [], 'timeline.at arguments');
+  fields(args, ['at_ms'], [], 'timeline.at arguments', failArgument);
   return { at_ms: new CircularUInt(argument(args.at_ms, 'at_ms')) };
 }
 
@@ -80,7 +82,7 @@ export function timelineBinsFromValue(value) {
   const to = uint(value.to_ms, 'to_ms');
   const binMs = uint(value.bin_ms, 'bin_ms');
   if (!Array.isArray(value.bins) || value.bins.length === 0) fail('bins');
-  if (binMs === 0n || from + binMs * BigInt(value.bins.length) !== to) fail('bins cover [from_ms, to_ms)');
+  if (binMs === 0n || from + binMs * BigInt(value.bins.length) !== to) fail('bins must have positive width and cover [from_ms, to_ms) exactly');
   const bins = value.bins.map(bin => {
     fields(bin, ['count', 'incidents'], [], 'bin');
     return Object.freeze({ count: uint(bin.count, 'count'), incidents: uint(bin.incidents, 'incidents') });
@@ -109,16 +111,16 @@ export function timelineBinsFromValue(value) {
 
 /**
  * Reads a `timeline.at` answer (the page anchor). `target` is the coordinate `{stream, revision_epoch,
- * cut}` exactly as the wire carries it — the spelling a `timeline` checkpoint has, so the client's
- * `replay.start({from})` · the lens's `rewind({to})` · Step pace read it through `replayTargetFromCheckpoint`
+ * cut}` exactly as the wire carries it, so the client's
+ * `replay.start({from})` · the lens's `rewind({to})` · Step pace read it through `replayTargetFromValue`
  * unchanged. One coordinate spelling; nothing is inferred.
  */
 export function timelineAtFromValue(value) {
   fields(value, ['requested_ms', 'resolved_ms', 'stream', 'revision_epoch', 'cut'], [], 'timeline.at');
   const requested = uint(value.requested_ms, 'requested_ms');
   const resolved = uint(value.resolved_ms, 'resolved_ms');
-  if (resolved > requested) fail('the cut stands after the requested instant');
+  if (resolved > requested) fail('the cut is later than the requested time');
   const target = Object.freeze({ stream: value.stream, revision_epoch: value.revision_epoch, cut: value.cut });
-  replayTargetFromCheckpoint(target);
+  replayTargetFromValue(target);
   return Object.freeze({ requested_ms: requested, resolved_ms: resolved, target });
 }

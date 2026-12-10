@@ -37,34 +37,79 @@ circular_core::closed_table! {
 
 circular_core::closed_table! {
     pub enum ActorHealthReasonCode {
-        OutcomeUnclaimed => "outcome_unclaimed",
-        DestinationGone => "destination_gone",
         Poisoned => "poisoned",
-        Declared => "declared",
-        ParameterDenied => "parameter_denied",
-        TransportTerminal => "transport_terminal",
-        ApprovalRequired => "approval_required",
-        Diverged => "diverged",
-        EndpointGone => "endpoint_gone",
-        InterpreterFault => "interpreter_fault",
-        Peer => "peer",
         SourceFailure => "source_failure",
         Capacity => "capacity",
         /// The actor factory refused this activation; other actors keep running.
         ActivationFailed => "activation_failed",
-        ActivationWitnessMissing => "activation_witness_missing",
-        ActivationRegistrationFailed => "activation_registration_failed",
         RecoveryRefused => "recovery_refused",
         KernelFault => "kernel_fault",
         HarnessUnbound => "harness_unbound",
         HarnessUnusable => "harness_unusable",
+        ConfigUnresolved => "config_unresolved",
+        /// This PTY session is opening without a previous session end while the incarnation is
+        /// not closing, and has not yet received a hook through its relay and owned socket.
+        HookChannelPending => "hook_channel_pending",
+        /// The harness refused one of this agent's turns because its usage limit is reached.
+        /// Only `waiting` carries it, and a later completed turn of that incarnation clears it.
+        /// `detail` is `Null`.
+        QuotaExhausted => "quota_exhausted",
+        /// The harness refused one of this agent's turns because it is not signed in. Only
+        /// `waiting` carries it, and a later completed turn of that incarnation clears it.
+        /// `detail` is `Null`.
+        AuthenticationRequired => "authentication_required",
+        /// Waiting for its terminal binding; detail is Null.
+        TerminalUnbound => "terminal_unbound",
+        /// Waiting for its executable; detail is {code: "agent_terminal.program_not_executable", slot: Null}.
+        TerminalUnusable => "terminal_unusable",
+        /// This agent's last session settled with harness_refused, before opening (including
+        /// working-folder or account preparation refusal) or after opening. It clears on the
+        /// next session_opened. A closing incarnation's close settlement does not leave it, and
+        /// a standing authentication_required or quota_exhausted comes first; detail is Null.
+        SessionRefused => "session_refused",
+        /// This agent's last session ended otherwise, including program exit or interruption
+        /// on daemon restart. It clears on the next session_opened. A closing incarnation's
+        /// close settlement does not leave it, and a standing authentication_required or
+        /// quota_exhausted comes first; detail is Null.
+        SessionEnded => "session_ended",
+        /// Its edit question has no recorded answer yet; detail is Null.
+        EditPending => "edit_pending",
+        /// Its open session has no turn and is not closing. A pending or unconsumed `keys`
+        /// batch or unconsumed terminal window input keeps its turn inlet closed. The reason
+        /// dates from the record that made the line dirty and clears when the line is clear,
+        /// a turn runs, or the session closes or ends. Detail is Null.
+        InputLineDirty => "input_line_dirty",
+        QuestionPending => "question_pending",
+        /// This endpoint actor's bind failed while the incarnation is not closing; it waits for a
+        /// harness rebind or daemon restart to retry binding. Detail is Null.
+        EndpointUnbound => "endpoint_unbound",
+        /// The bound harness program on disk reports a version older than its declared minimum.
+        /// Detail is Null.
+        HarnessVersionUnsupported => "harness_version_unsupported",
     }
 }
 
 impl ActorHealthReasonCode {
     #[must_use]
     pub const fn waits(self) -> bool {
-        matches!(self, Self::HarnessUnbound | Self::HarnessUnusable)
+        matches!(
+            self,
+            Self::HarnessUnbound
+                | Self::HarnessUnusable
+                | Self::ConfigUnresolved
+                | Self::HookChannelPending
+                | Self::QuotaExhausted
+                | Self::AuthenticationRequired
+                | Self::TerminalUnbound
+                | Self::TerminalUnusable
+                | Self::SessionRefused
+                | Self::SessionEnded
+                | Self::EditPending
+                | Self::InputLineDirty
+                | Self::QuestionPending
+                | Self::EndpointUnbound
+                | Self::HarnessVersionUnsupported
+        )
     }
 }
 
@@ -298,44 +343,143 @@ mod tests {
         assert_eq!(
             ActorHealthReasonCode::ALL.map(ActorHealthReasonCode::as_str),
             [
-                "outcome_unclaimed",
-                "destination_gone",
                 "poisoned",
-                "declared",
-                "parameter_denied",
-                "transport_terminal",
-                "approval_required",
-                "diverged",
-                "endpoint_gone",
-                "interpreter_fault",
-                "peer",
                 "source_failure",
                 "capacity",
                 "activation_failed",
-                "activation_witness_missing",
-                "activation_registration_failed",
                 "recovery_refused",
                 "kernel_fault",
                 "harness_unbound",
                 "harness_unusable",
+                "config_unresolved",
+                "hook_channel_pending",
+                "quota_exhausted",
+                "authentication_required",
+                "terminal_unbound",
+                "terminal_unusable",
+                "session_refused",
+                "session_ended",
+                "edit_pending",
+                "input_line_dirty",
+                "question_pending",
+                "endpoint_unbound",
+                "harness_version_unsupported",
             ]
         );
     }
 
     #[test]
-    fn health_transition_value_round_trips_through_the_protocol_decoder() {
-        let transition = ActorHealthTransition {
+    fn generated_health_transitions_round_trip_canonically() {
+        let ceilings = circular_core::Ceilings::for_boundary(circular_core::Boundary::Wire);
+        for seed in 0_u64..64 {
+            let transition = ActorHealthTransition {
+                mailbox_depths: None,
+                actor: actor(),
+                state: ActorHealthState::Failed,
+                since_ms: seed.wrapping_mul(0x9e3779b97f4a7c15) & i64::MAX as u64,
+                reason: Some(ActorHealthReason {
+                    code: ActorHealthReasonCode::KernelFault,
+                    detail: Value::Null,
+                }),
+            };
+            let context = format!("seed={seed} input={transition:?}");
+            let value = transition.to_value().expect(&context);
+            let bytes = circular_core::encode(&value, ceilings).expect(&context);
+            let decoded = decode_actor_health_transition(value)
+                .expect(&context)
+                .expect(&context);
+            assert_eq!(decoded, transition, "{context}");
+            assert_eq!(
+                circular_core::encode(&decoded.to_value().unwrap(), ceilings),
+                Ok(bytes),
+                "{context}"
+            );
+        }
+    }
+
+    /// Waiting reasons encode only in waiting, with independent literal wire expectations.
+    #[test]
+    fn waiting_carries_harness_reasons_and_no_other_state_does() {
+        let row = |state, code, detail: &Value| ActorHealthTransition {
             mailbox_depths: None,
             actor: actor(),
-            state: ActorHealthState::Failed,
+            state,
             since_ms: 42,
             reason: Some(ActorHealthReason {
-                code: ActorHealthReasonCode::Declared,
-                detail: Value::String("chosen_by_actor".to_owned()),
+                code,
+                detail: detail.clone(),
             }),
         };
-        let value = transition.to_value().expect("health value encodes");
-        assert_eq!(decode_actor_health_transition(value), Ok(Some(transition)));
+        let unusable = Value::object([
+            (
+                "code",
+                Value::string("agent_harness.program_not_executable"),
+            ),
+            ("slot", Value::Null),
+        ])
+        .unwrap();
+        for (code, spelling, detail) in [
+            (
+                ActorHealthReasonCode::HarnessUnbound,
+                "harness_unbound",
+                Value::Null,
+            ),
+            (
+                ActorHealthReasonCode::HarnessUnusable,
+                "harness_unusable",
+                unusable,
+            ),
+            (
+                ActorHealthReasonCode::HookChannelPending,
+                "hook_channel_pending",
+                Value::Null,
+            ),
+            (
+                ActorHealthReasonCode::EndpointUnbound,
+                "endpoint_unbound",
+                Value::Null,
+            ),
+            (
+                ActorHealthReasonCode::HarnessVersionUnsupported,
+                "harness_version_unsupported",
+                Value::Null,
+            ),
+        ] {
+            let waiting = row(ActorHealthState::Waiting, code, &detail);
+            let value = waiting.to_value().expect("the harness wait encodes");
+            assert_eq!(
+                value.as_object().and_then(|fields| fields.get("reason")),
+                Some(
+                    &Value::object([
+                        ("code", Value::string(spelling)),
+                        ("detail", detail.clone())
+                    ])
+                    .unwrap()
+                )
+            );
+            assert_eq!(decode_actor_health_transition(value), Ok(Some(waiting)));
+            for state in [
+                ActorHealthState::Running,
+                ActorHealthState::Stopped,
+                ActorHealthState::Failed,
+                ActorHealthState::Backpressure,
+            ] {
+                assert_eq!(
+                    row(state, code, &detail).to_value(),
+                    Err(ActorHealthTransitionRejection::UnexpectedReason),
+                    "{state:?} {code:?}"
+                );
+            }
+        }
+        assert_eq!(
+            row(
+                ActorHealthState::Waiting,
+                ActorHealthReasonCode::Poisoned,
+                &Value::Null
+            )
+            .to_value(),
+            Err(ActorHealthTransitionRejection::UnexpectedReason)
+        );
     }
 
     #[test]

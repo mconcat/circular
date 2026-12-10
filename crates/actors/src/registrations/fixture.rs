@@ -16,7 +16,7 @@ const INPUT_ASSUMPTIONS: &[FixtureAssumption] = &[
 ];
 
 pub(crate) static INPUT_MANIFEST: FixtureManifest = FixtureManifest::new(
-    "crates/engine/src/fixture.rs synthetic input boundary",
+    "engine fixture: synthetic input boundary",
     INPUT_ASSUMPTIONS,
 );
 
@@ -44,7 +44,7 @@ const MAP_ASSUMPTIONS: &[FixtureAssumption] = &[
 ];
 
 pub(crate) static MAP_MANIFEST: FixtureManifest =
-    FixtureManifest::new("crates/engine/src/fixture.rs map hook", MAP_ASSUMPTIONS);
+    FixtureManifest::new("engine fixture: map hook", MAP_ASSUMPTIONS);
 
 const FILTER_ASSUMPTIONS: &[FixtureAssumption] = &[
     FixtureAssumption::new(
@@ -69,10 +69,8 @@ const FILTER_ASSUMPTIONS: &[FixtureAssumption] = &[
     ),
 ];
 
-pub(crate) static FILTER_MANIFEST: FixtureManifest = FixtureManifest::new(
-    "crates/engine/src/fixture.rs filter hook",
-    FILTER_ASSUMPTIONS,
-);
+pub(crate) static FILTER_MANIFEST: FixtureManifest =
+    FixtureManifest::new("engine fixture: filter hook", FILTER_ASSUMPTIONS);
 
 const TAP_ASSUMPTIONS: &[FixtureAssumption] = &[
     FixtureAssumption::new(
@@ -92,10 +90,8 @@ const TAP_ASSUMPTIONS: &[FixtureAssumption] = &[
     ),
 ];
 
-pub(crate) static TAP_MANIFEST: FixtureManifest = FixtureManifest::new(
-    "crates/engine/src/fixture.rs::drive_pipeline effect fixture",
-    TAP_ASSUMPTIONS,
-);
+pub(crate) static TAP_MANIFEST: FixtureManifest =
+    FixtureManifest::new("engine fixture: effect pass-through", TAP_ASSUMPTIONS);
 
 const PROJECT_OUTPUT_ASSUMPTIONS: &[FixtureAssumption] = &[
     FixtureAssumption::new(
@@ -111,7 +107,7 @@ const PROJECT_OUTPUT_ASSUMPTIONS: &[FixtureAssumption] = &[
 ];
 
 pub(crate) static PROJECT_OUTPUT_MANIFEST: FixtureManifest = FixtureManifest::new(
-    "crates/engine/src/fixture.rs synthetic terminal",
+    "engine fixture: synthetic terminal",
     PROJECT_OUTPUT_ASSUMPTIONS,
 );
 
@@ -349,7 +345,7 @@ pub(crate) static FIXTURE_PANIC_MANIFEST: FixtureManifest = FixtureManifest::new
     FIXTURE_PANIC_ASSUMPTIONS,
 );
 
-pub(crate) fn fixture_panic_source() -> SpecSource<NoExternalEffect> {
+pub(crate) fn fixture_panic_source() -> SpecSource<NoExternalEffect, ConfigSchema> {
     fixture_effect_free_source_with_config(
         "Fixture panic",
         "Synthetic actor whose hook panics at an authored arrival ordinal.",

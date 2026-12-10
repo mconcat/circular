@@ -1,14 +1,16 @@
 
 use circular_plan::{
-    ActorDecl, Anchor, AnnotationPlacement, ContainerActorDecl, EdgeAttrs, EdgeDecl, Endpoint,
-    Name, NamedActorId, NonContainerActorDecl, PipelineActorDecl, PortId, Presentation, ScopeId,
-    ScopeRole, ScopeRoleTable, ScopeSeg, Text,
+    ActorDecl, Anchor, ContainerActorDecl, EdgeAttrs, EdgeDecl, Endpoint, Name, NamedActorId,
+    NonContainerActorDecl, PipelineActorDecl, Presentation, ScopeId, ScopeRole,
 };
 use circular_plan::{
-    Annotation, AnnotationId, DeclaredEdgeId, DeclaredScopeSeg, Export, ExportName, Mount, Role,
-    ScopeBoundary, ScopeDeclaration,
+    Annotation, AnnotationId, DeclaredEdgeId, DeclaredScopeSeg, Export, ExportName, ScopeBoundary,
+    ScopeDeclaration,
 };
-use circular_protocol::declaration_payload::PresentationOwner;
+#[cfg(test)]
+use circular_plan::{PortId, ScopeSeg};
+use circular_protocol::declaration_payload::{ActorLocal, PlanActorKey, PresentationOwner};
+use circular_runtime::product_identity::wire_scope;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
@@ -51,7 +53,7 @@ pub struct AuthoredProjection {
 #[derive(Clone, Debug)]
 pub struct RefusedDeclaration {
     pub(crate) key: circular_protocol::declaration_payload::PlanActorKey,
-    pub(crate) declaration: circular_protocol::declaration_payload::ActorDeclaration,
+    pub(crate) declaration: super::tables::DeclaredActor,
     pub(crate) generation: circular_protocol::boundary_port::BoundaryActorGeneration,
     pub(crate) rejection: super::rejection::FoldRejection,
 }
@@ -70,7 +72,23 @@ impl RefusedDeclaration {
     #[must_use]
     pub(crate) fn failure(&self) -> crate::activation_detail::RegistrationFailure {
         crate::activation_detail::RegistrationFailure::new(
-            crate::activation_detail::activation::CONFIG_ADMISSION,
+            match &self.rejection {
+                super::rejection::FoldRejection::BypassUnsupported { .. } => {
+                    crate::activation_detail::activation::BYPASS_UNSUPPORTED
+                }
+                super::rejection::FoldRejection::Registry(error) => match error.as_ref() {
+                    crate::actor_registry::PlanRegistryError::ConfigFold {
+                        actor_type,
+                        admission,
+                        ..
+                    } => crate::activation_detail::activation::config_admission(
+                        *actor_type,
+                        admission.as_deref(),
+                    ),
+                    _ => crate::activation_detail::activation::CONFIG_ADMISSION,
+                },
+                _ => crate::activation_detail::activation::CONFIG_ADMISSION,
+            },
             self.rejection.to_string(),
         )
     }
@@ -527,14 +545,24 @@ fn validate_plan(root: &AuthoredProjection, root_scope: ScopeId) -> Result<(), B
                 }
             }
         }
-        for export in plan.exports.values() {
+        for (name, export) in &plan.exports {
             for mount in export.roles().values() {
-                validate_downward_reference(&scope, &all_actors, mount.actor())?;
+                validate_downward_reference(
+                    &scope,
+                    ReferenceOwner::Export(name),
+                    &all_actors,
+                    mount.actor(),
+                )?;
             }
         }
-        for annotation in plan.annotations.values() {
+        for (id, annotation) in &plan.annotations {
             for actor in annotation.refs() {
-                validate_downward_reference(&scope, &all_actors, actor)?;
+                validate_downward_reference(
+                    &scope,
+                    ReferenceOwner::Annotation(id),
+                    &all_actors,
+                    actor,
+                )?;
             }
         }
         for (actor, presentation) in &plan.presentation {
@@ -565,21 +593,43 @@ fn validate_plan(root: &AuthoredProjection, root_scope: ScopeId) -> Result<(), B
     Ok(())
 }
 
+enum ReferenceOwner<'a> {
+    Export(&'a ExportName),
+    Annotation(&'a AnnotationId),
+}
+
 fn validate_downward_reference(
-    owner: &ScopeId,
+    scope: &ScopeId,
+    owner: ReferenceOwner<'_>,
     all_actors: &BTreeSet<NamedActorId>,
     target: &NamedActorId,
 ) -> Result<(), BuildError> {
-    if !owner.is_ancestor_of(target.scope()) || !all_actors.contains(target) {
-        Err(BuildError::InvalidDownwardReference(target.clone()))
-    } else {
-        Ok(())
+    let exists = all_actors.contains(target);
+    if exists && scope.is_ancestor_of(target.scope()) {
+        return Ok(());
     }
+    let local = match owner {
+        ReferenceOwner::Export(_) if !exists => {
+            return Err(BuildError::InvalidDownwardReference(target.clone()));
+        }
+        ReferenceOwner::Export(name) => name.name(),
+        ReferenceOwner::Annotation(id) => id.name(),
+    };
+    Err(BuildError::UnresolvedReference {
+        owner: PlanActorKey {
+            scope: wire_scope(scope),
+            local: ActorLocal::parse(local.as_str()),
+        },
+        target: target.clone(),
+    })
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum BuildError {
-    ScopeDepthExceeded { attempted: usize, limit: usize },
+    ScopeDepthExceeded {
+        attempted: usize,
+        limit: usize,
+    },
     DuplicateActor(NamedActorId),
     DuplicateEdge(DeclaredEdgeId),
     DuplicateScope(DeclaredScopeSeg),
@@ -590,7 +640,15 @@ pub enum BuildError {
     EdgeCrossesScope(DeclaredEdgeId),
     UnknownEdgeActor(NamedActorId),
     InvalidDownwardReference(NamedActorId),
+    UnresolvedReference {
+        owner: PlanActorKey,
+        target: NamedActorId,
+    },
     UnknownPresentationOwner(PresentationOwner<NamedActorId, AnnotationId>),
+    PresentationAnchorOutsideScope {
+        owner: PresentationOwner,
+        target: PlanActorKey,
+    },
     UnknownBoundaryActor(NamedActorId),
     RootScopeBoundary,
 }
@@ -612,28 +670,40 @@ impl fmt::Display for BuildError {
                 write!(formatter, "scope depth {attempted} exceeds limit {limit}")
             }
             Self::DuplicateActor(_) => formatter.write_str("duplicate actor key within a scope"),
-            Self::DuplicateEdge(_) => formatter.write_str("duplicate authored edge topology key"),
+            Self::DuplicateEdge(_) => {
+                formatter.write_str("a wire with these endpoints and this ordinal already exists")
+            }
             Self::DuplicateScope(_) => {
                 formatter.write_str("duplicate child scope key within a parent")
             }
             Self::CannotExitRoot => formatter.write_str("cannot leave the root scope"),
-            Self::UnclosedScopes(count) => write!(formatter, "{count} scopes remain unclosed"),
+            Self::UnclosedScopes(count) => {
+                write!(formatter, "number of scopes still open: {count}")
+            }
             Self::ActorInWrongScope(_) => {
                 formatter.write_str("actor key scope differs from the declaration location")
             }
             Self::EdgeKeyMismatch(_) => {
-                formatter.write_str("edge key was not derived from the value's topology")
+                formatter.write_str("wire key does not match the topology of its value")
             }
-            Self::EdgeCrossesScope(_) => formatter.write_str("edge crosses a scope boundary"),
+            Self::EdgeCrossesScope(_) => formatter.write_str("wire crosses a scope boundary"),
             Self::UnknownEdgeActor(_) => {
-                formatter.write_str("edge endpoint actor is missing from the same scope")
+                formatter.write_str("wire endpoint refers to an actor missing from this scope")
             }
-            Self::InvalidDownwardReference(_) => {
-                formatter.write_str("unresolved export or annotation reference")
+            Self::InvalidDownwardReference(target) => {
+                write!(formatter, "export refers to missing actor `{target}`")
             }
+            Self::UnresolvedReference { owner, target } => write!(
+                formatter,
+                "declaration `{owner}` cannot resolve actor `{target}` in its scope or below"
+            ),
             Self::UnknownPresentationOwner(_) => {
                 formatter.write_str("unresolved presentation owner or anchor reference")
             }
+            Self::PresentationAnchorOutsideScope { target, .. } => write!(
+                formatter,
+                "the presentation anchor points to actor `{target}` outside the owner's scope"
+            ),
             Self::UnknownBoundaryActor(_) => {
                 formatter.write_str("scope boundary inner endpoint is missing from the same scope")
             }
@@ -845,6 +915,26 @@ mod tests {
 
     fn replicator() -> ContainerActorDecl {
         ContainerActorDecl::replicator(Config::default(), ActorFlags::default(), 0)
+    }
+
+    #[test]
+    fn a_scope_declares_its_role_and_the_root_never_does() {
+        let mut builder = AuthoredProjectionBuilder::new();
+        builder
+            .enter_scope_with_container(name("cell"), replicator())
+            .unwrap();
+        builder.exit_scope().unwrap();
+        builder
+            .enter_scope(name("plain"), PipelineActorDecl::default())
+            .unwrap();
+        builder.exit_scope().unwrap();
+        let plan = builder.finish().unwrap();
+
+        assert_eq!(plan.role(), ScopeRole::Concrete);
+        let scopes = plan.graph.scopes.iter().collect::<Vec<_>>();
+        assert_eq!(scopes[0].1.role(), ScopeRole::Template);
+        assert_eq!(scopes[1].1.role(), ScopeRole::Concrete);
+        assert_eq!(plan.graph.actors.len(), 2);
     }
 
     #[test]

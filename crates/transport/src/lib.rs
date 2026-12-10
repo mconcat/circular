@@ -37,7 +37,7 @@ pub use local::{
 pub use owner_local_establishment::{OwnerLocalHelloError, exchange_owner_local_hello};
 pub use owner_local_invocation::{
     AcceptedStateDirectory, CANONICAL_STATE_OPTION, CIRCULAR_VERSION, DAEMON_OPTIONS,
-    DaemonArguments, DaemonArgumentsError, DaemonOption, OWNER_LOCAL_HELP_OPTIONS,
+    DaemonArguments, DaemonArgumentsError, DaemonOption, Exit, OWNER_LOCAL_HELP_OPTIONS,
     OWNER_LOCAL_SOCKET_NAME, OWNER_LOCAL_VERSION_OPTION, OwnerLocalInvocation,
     StateDirectoryRejection, current_effective_user, daemon_usage, owner_local_usage,
     owner_local_version,

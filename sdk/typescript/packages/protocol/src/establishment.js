@@ -1,4 +1,5 @@
 
+import { diagnosticValue } from "./internal/diagnostic-value.js";
 import { encodeValueBeta } from "./value.js";
 
 /** The transport trust grades. All three are argument-free, so `trust` is one integer. */
@@ -24,6 +25,14 @@ export const SESSION_ROLE_ARMS = Object.freeze({
 /** Scope segment arms. */
 export const SCOPE_SEGMENT_ARMS = Object.freeze({ named: 1, instance: 2 });
 
+/**
+ * Lexicographic order on two byte strings.
+ *
+ * Written out rather than borrowed from `Buffer`, so the ordering does not depend on an Actor
+ * built-in — the rule is about the encoded bytes themselves. A shorter string that is a prefix
+ * of a longer one sorts first, which is the ordinary lexicographic answer and the one
+ * applies to object keys.
+ */
 function compareBytes(left, right) {
   const shared = Math.min(left.length, right.length);
   for (let index = 0; index < shared; index += 1) {
@@ -49,7 +58,7 @@ export function canonicalValueSequence(values, resourceCeilings) {
   encoded.sort((left, right) => compareBytes(left.bytes, right.bytes));
   for (let index = 1; index < encoded.length; index += 1) {
     if (compareBytes(encoded[index - 1].bytes, encoded[index].bytes) === 0) {
-      fail("SET_DUPLICATE", "a set carries the same element twice");
+      fail("SET_DUPLICATE", "the set contains a duplicate element");
     }
   }
   return encoded.map((entry) => entry.value);
@@ -58,19 +67,19 @@ export function canonicalValueSequence(values, resourceCeilings) {
 /** The value of one session role: the tag alone, or a sequence whose head is the tag. */
 export function sessionRoleValue(role, argument) {
   const arm = SESSION_ROLE_ARMS[role];
-  if (arm === undefined) fail("ROLE_UNKNOWN", `${role} is not a declared session role`);
+  if (arm === undefined) fail("ROLE_UNKNOWN", `${diagnosticValue(role)} is not a declared session role`);
   if (arm.argument === null) {
-    if (argument !== undefined) fail("ROLE_TAKES_NO_ARGUMENT", `${role} carries no argument`);
+    if (argument !== undefined) fail("ROLE_TAKES_NO_ARGUMENT", `${diagnosticValue(role)} carries no argument`);
     return BigInt(arm.tag);
   }
-  if (argument === undefined) fail("ROLE_ARGUMENT_MISSING", `${role} carries a ${arm.argument}`);
+  if (argument === undefined) fail("ROLE_ARGUMENT_MISSING", `${diagnosticValue(role)} requires a ${arm.argument} argument`);
   return [BigInt(arm.tag), argument];
 }
 
 /** The value of one transport trust grade. All are argument-free. */
 export function transportTrustValue(grade) {
   const tag = TRANSPORT_TRUST_TAGS[grade];
-  if (tag === undefined) fail("TRUST_UNKNOWN", `${grade} is not a declared transport trust grade`);
+  if (tag === undefined) fail("TRUST_UNKNOWN", `${diagnosticValue(grade)} is not a declared transport trust grade`);
   return BigInt(tag);
 }
 
@@ -105,14 +114,27 @@ export function scopeIdentityFromValue(value) {
       return { name: args[0] };
     }
     if (tag === BigInt(SCOPE_SEGMENT_ARMS.instance)) {
-      if (typeof args[0] !== "string") fail("SEGMENT_SHAPE", "an instance segment names what it is of");
+      if (typeof args[0] !== "string") fail("SEGMENT_SHAPE", "The `of` field of an instance segment must be a string.");
       return { of: args[0], key: args[1] };
     }
-    fail("SEGMENT_ARM_UNKNOWN", `segment arm ${tag} is unassigned`);
+    fail("SEGMENT_ARM_UNKNOWN", `segment arm ${diagnosticValue(tag)} is unassigned`);
     return undefined;
   });
 }
 
+/**
+ * A plan actor key: the product of a scope and a local name.
+ *
+ * **No arm tag stands here.** This position's public constructors are limited to
+ * `Scoped { local: Named(..) }` alone, so exactly one arm is constructible, and a tag in a
+ * one-armed sum distinguishes nothing — the same economy that makes an argument-free arm the
+ * tag itself. Publishing tags for `Ephemeral` and the two `System` elements would put on the
+ * wire the constructors that invariant says cannot be built.
+ *
+ * The scope is the same segment sequence `scopeIdentityValue` builds, and for the same reason:
+ * `ActorId::Scoped` holds a `ScopeId`, so flattening it into one key would bring back the
+ * unwritable prefix comparison.
+ */
 export function actorIdentityValue(key) {
   if (key === null || typeof key !== "object" || Array.isArray(key) || key instanceof Uint8Array) {
     fail("ACTOR_KEY_SHAPE", "a plan actor key is an object of a scope and a local name");
@@ -140,24 +162,32 @@ export function actorIdentityFromValue(value) {
   return { local: value.local, scope: scopeIdentityFromValue(value.scope) };
 }
 
+function instanceScalarValue(value) {
+  if (typeof value !== "string" && typeof value !== "bigint" && typeof value !== "boolean") {
+    fail("SEGMENT_KEY_KIND", "an instance key scalar must be a String, an Int, or a Bool");
+  }
+  return value;
+}
+
+/**
+ * One scope segment: `[1, name]` for a named segment, `[2, of, key]` for an instance.
+ *
+ * An instance key's tuple order is part of the identity, so it is not sorted either. Its scalar
+ * is a string, an integer, or a boolean — floats are excluded from identity because `NaN` and
+ * signed zero have more than one normal form, and an address with two byte strings breaks encoding identity.
+ */
 export function scopeSegmentValue(segment) {
   if (segment === null || typeof segment !== "object") fail("SEGMENT_SHAPE", "a segment is an object");
   if ("name" in segment) {
     if (typeof segment.name !== "string") {
-      fail("SEGMENT_NAME_NOT_TEXT", "a segment name is text: character grammar and NFC normalization define the kind, and carrying it as bytes puts both outside the contract");
+      fail("SEGMENT_NAME_NOT_TEXT", "a segment name must be text. Its character rules and NFC normalization apply to text, not raw bytes.");
     }
     return [BigInt(SCOPE_SEGMENT_ARMS.named), segment.name];
   }
   if (typeof segment.of === "string") {
     const { key } = segment;
-    const scalar = typeof key;
-    if (scalar !== "string" && scalar !== "bigint" && scalar !== "boolean") {
-      fail(
-        "SEGMENT_KEY_KIND",
-        "an instance key is a String, an Int, or a Bool; identity excludes Float because NaN and signed zero have more than one normal form",
-      );
-    }
-    return [BigInt(SCOPE_SEGMENT_ARMS.instance), segment.of, key];
+    const value = Array.isArray(key) ? Array.from(key, instanceScalarValue) : instanceScalarValue(key);
+    return [BigInt(SCOPE_SEGMENT_ARMS.instance), segment.of, value];
   }
   fail("SEGMENT_ARM_UNKNOWN", "a segment is either named or an instance");
   return undefined;

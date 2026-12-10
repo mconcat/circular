@@ -3,14 +3,15 @@
 An actor's `.view(kind, config)` records `{ kind, config }` in
 `presentation.view` through `SetPresentation`.
 The kind is a string carried exactly as authored.
-The config holds shared presentation vocabulary alongside data owned by that view.
+The config contains both shared presentation settings and data specific to the view.
+Double-click a container or press **Enter** in its window to open its child scope. The instances view lists a replicator’s cells. The SDK exposes the recorded cell history through `instance.transitions`.
 `.label(text)` names the actor outside its body; `heading` names the body itself.
 
 `@circular/core` exports `ViewVocabulary`, `ViewVocabularyKey`, `ViewFieldRole`,
-`ViewFieldPath`, `ViewTotal`, `ViewConfig`, `ViewConfigValue`, `validateViewConfig`
-and `resolveViewConfig` from one vocabulary module.
+`ViewTone`, `ViewFieldPath`, `ViewTotal`, `ViewConfig`, `ViewConfigValue`,
+`validateViewConfig` and `resolveViewConfig` from one vocabulary module.
 
-## One vocabulary, two supply points
+## Type defaults and actor overrides
 
 Type registration supplies a default config value.
 An actor supplies overrides with `.view(kind, config)`.
@@ -25,8 +26,9 @@ Both use these keys.
 | `total` | `{ outlet: string, path: ViewFieldPath }` or `null` | Selects an already recorded value from the named outlet. Its name comes from the existing port label or id. |
 | `fields` | Partial map from `title`, `status`, `value` to `ViewFieldPath`, or `null` | Assigns semantic roles to fields within a recorded body. |
 | `side` | `"emitted"`, `"arrivals"`, `"both"` or `null` | Declares which recorded rows the view reads: this actor's emissions, its arrivals, or both. |
-| `rows` | `"latest"`, `"outlets"` or `null` | Declares whether the rows are the latest emission's entries or the actor's declared outlets. An outlet row shows that outlet's latest emission, its time and whether the outlet is wired. It does not show a count of rows in the screen window. |
+| `rows` | `"latest"`, `"outlets"` or `null` | Selects either entries from the latest emission or one row per declared outlet. Each outlet row shows its latest emission, the emission time, and whether the outlet is wired. It does not count rows visible on screen. |
 | `spark` | `"none"`, `"samples"` or `null` | Declares whether the view draws the sparkline of its inlet samples. |
+| `tones` | `{ at: ViewFieldPath, kinds: Record<string, ViewTone> }` or `null` | Colours the messages that reach this actor by their kind. `at` selects the kind within each recorded arrival's body; `kinds` pairs a kind's text with one of `"request"`, `"pass"`, `"block"`, `"change"`, `"human"`, `"signal"`. |
 
 The body role set is closed: `title`, `status`, `value`.
 `side`, `rows` and `spark` each take one of the listed strings; any other value is rejected
@@ -36,11 +38,22 @@ A feed can use `title` for its source and `value` for its content.
 Column paths bind labels to the selected values independently of object field order.
 The projection array supplies the displayed column order.
 Duplicate paths are rejected through `CIRCULAR_VIEW_CONFIG_INVALID`.
+`tones` colours the messages that reach this actor in four places: the passages on the wires into it,
+its band's ticks, a row's head in a view that lists its arrivals, and the marks on changed rows and the
+status word in a view that draws the value of its arrivals.
+For most of these elements, the view looks up the text at `at` in the arrival body and uses the matching tone from `kinds`. For the status word, it looks up the word itself.
+A row's head takes a tone only when the head shows the `kind` member of the value received.
+A title head or a port head takes no tone.
+`at` is read in each recorded arrival's body as a `fields` path is.
+Both `at` and `kinds` are required, and `kinds` may be empty.
+If `kinds` has no matching entry or the arrival has no text at `at`, the view applies no tone. Both cases are valid.
+Any other key inside `tones`, a path that is not a field path and a colour name outside the six
+are rejected through `CIRCULAR_VIEW_CONFIG_INVALID`.
 The caption does not duplicate the type's registered description.
 No key changes a config key, port label, type label or type description.
 
-A field path uses the same `ExactPayloadPath` representation as `join.at` and
-`keyed_reduce.value`: an array of String keys and nonnegative Int (`bigint`) indices.
+A field path uses the `ExactPayloadPath` representation (as in `route.at` and
+`replicator.at`): an array of String keys and nonnegative Int (`bigint`) indices.
 Indices range from `0n` through `9223372036854775807n`.
 `[]` selects the whole body.
 `["body", "rows", 0n, "value"]` selects a nested member.
@@ -51,11 +64,8 @@ Missing data stays missing.
 
 ## Resolution and removal
 
-`resolveViewConfig(actorConfig, typeDefault)` resolves each top-level key from the
-actor declaration, then the type default, then absence.
-An omitted key inherits.
-An own `null` removes the key and suppresses its type default.
-Arrays and nested objects replace as a whole; there is no deep merge.
+For each top-level key, `resolveViewConfig(actorConfig, typeDefault)` first checks the actor declaration. If the key is omitted, it uses the type default. If neither declares the key, the result omits it.
+Setting a key to `null` removes it and suppresses its type default. An array or nested object replaces the entire default for that key.
 For example, `{ fields: { value: ["body"] } }` replaces the entire default role map.
 `fields: null` removes that map.
 Omitting `columns` inherits the type default.
@@ -75,8 +85,8 @@ const resolved = resolveViewConfig(
 // resolved is { count_label: "samples" }.
 ```
 
-`validateViewConfig` checks the shared keys at either supply point.
-`.view()` and `.replacePresentation()` call the same validator.
+`validateViewConfig` checks the shared keys in both type defaults and actor overrides.
+`.view()` and `.setPresentation()` call the same validator.
 Invalid vocabulary throws a `TypeError` with code `CIRCULAR_VIEW_CONFIG_INVALID`.
 The execution host preserves that code and the offending config path in its existing
 diagnostic arguments.
@@ -162,3 +172,9 @@ response.view("response", {
 
 The same `fields` vocabulary applies to an `output` view.
 A body with its own title can also declare `title: ["title"]`.
+
+`SetPresentation` changes only supplied axes. Omitted axes keep their current values.
+Use `setPresentation({ fixed: null })` to clear a placement. Optional axes accept
+`null` to clear them; `collapsed` accepts only `true` or `false` when supplied.
+An empty patch leaves every axis unchanged. Re-declaring an actor preserves its flags;
+use `setFlags({ bypass, mute, pause })` to change all three switches explicitly.

@@ -48,6 +48,10 @@ impl ScopeRoleTable {
         self.0.get(declared).copied()
     }
 
+    pub fn iter(&self) -> impl Iterator<Item = (&crate::ScopeId, ScopeRole)> + '_ {
+        self.0.iter().map(|(scope, role)| (scope, *role))
+    }
+
     #[must_use]
     pub fn len(&self) -> usize {
         self.0.len()

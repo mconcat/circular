@@ -1,4 +1,4 @@
-/** @packageDocumentation Settled replay-control and time-machine query declarations. */
+/** @packageDocumentation Types for replay control and time-machine queries. */
 
 import type {
   CircularValue,
@@ -12,7 +12,6 @@ import type {
   Stamp,
   TimelineAt,
 } from "@circular/protocol";
-import type { TimelineItem } from "./index.js";
 
 declare const replayNominal: unique symbol;
 
@@ -71,18 +70,18 @@ export interface DisplayRequest<Args = CircularValue> {
 export interface DisplayRangeAnchor {
   /** Immutable upper record bound. */
   readonly upto: RecordBound;
-  /** Store generation in which returned cursors are interpretable. */
+  /** The store generation in which the returned cursors are valid. */
   readonly storeGeneration: StoreGeneration;
 }
 
-/** Why a requested display interval has no retained record representation. */
+/** Why no retained records represent the requested display interval. */
 export type NoDisplayRecordReason = "ScaleNeverRecorded" | "RetainedAway";
 
-/** An explicit unknown-display interval, distinct from an empty successful page. */
+/** An interval with no known display data. A successful page with no items is a separate result. */
 export interface NoDisplayRecord {
   /** The no-record discriminant. */
   readonly kind: "NoRecord";
-  /** Interval for which no display fact can be claimed. */
+  /** The interval for which the recorded data supplies no display facts. */
   readonly interval: DisplayInterval;
   /** Whether the scale never existed or retention removed the interval. */
   readonly reason: NoDisplayRecordReason;
@@ -117,30 +116,33 @@ export declare function chooseDisplayScale(
 ): PositiveTickCount;
 
 /**
- * A replay pace whose Step destination is a replay coordinate: a `timeline.at` answer's `target`,
- * or a `timeline` checkpoint (the same coordinate with its instant, which the lens drops).
+ * A replay pace. For Step, use the `target` returned by `timeline.at` as the destination.
  */
 export type ReplayCheckpointPace =
   | "Free"
   | "Paused"
-  | { readonly kind: "Step"; readonly upto: TimelineItem | TimelineAt["target"] }
+  | { readonly kind: "Step"; readonly upto: TimelineAt["target"] }
   | { readonly kind: "Realtime"; readonly num: bigint; readonly den: bigint };
 
 export interface ReplayLens {
-  /** The lens's correlation key on its connection — what a read names to go through this lens. */
+  /** The connection-local correlation key that a read uses to select this lens. */
   readonly correlation: number;
   rewind(request: {
-    readonly to?: TimelineItem | TimelineAt["target"];
+    readonly to?: TimelineAt["target"];
     readonly pace: ReplayCheckpointPace;
   }): Promise<Result<unknown>>;
   /** Closes the lens; the subscriptions naming it end with `TargetGone`. Live reads are untouched. */
   end(): Promise<Result<unknown>>;
 }
 
+/**
+ * The replay partition for a session. Use the exact `target` returned by `timeline.at` for each
+ * coordinate. A session may hold several lenses.
+ */
 export interface ReplayPartition {
-  /** Opens a lens at a coordinate with a pace, on a correlation key of its own. */
+  /** Opens a lens with its own correlation key at the specified coordinate and pace. */
   start(request: {
-    readonly from: TimelineItem | TimelineAt["target"];
+    readonly from: TimelineAt["target"];
     readonly pace: ReplayCheckpointPace;
   }): Promise<Result<ReplayLens>>;
 }

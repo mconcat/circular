@@ -1,0 +1,8 @@
+{"circular":{
+  "SessionStart":[{"type":"command","command":{hook},"timeout":{timeout}}],
+  "PreInvocation":[{"type":"command","command":{hook},"timeout":{timeout}}],
+  "PostInvocation":[{"type":"command","command":{hook},"timeout":{timeout}}],
+  "Stop":[{"type":"command","command":{hook},"timeout":{timeout}}],
+  "PreToolUse":[{"matcher":"*","hooks":[{"type":"command","command":{hook},"timeout":{timeout}}]}],
+  "PostToolUse":[{"matcher":"*","hooks":[{"type":"command","command":{hook},"timeout":{timeout}}]}]
+}}

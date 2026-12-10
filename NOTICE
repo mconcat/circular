@@ -1,0 +1,18 @@
+Circular license notices
+
+Project and daemon
+  LICENSE — Circular, MIT License.
+  vendor/cel/LICENSE — cel, MIT License (Tom Forbes and Contributors).
+
+Desktop app
+  ui/app/LICENSE-lucide — Lucide Icons, ISC License. The listed icons
+    derived from Feather carry the MIT License.
+  ui/app/LICENSE-xterm — xterm.js, MIT License.
+  ui/app/fonts/LICENSE-Geist.txt — Geist, SIL Open Font License 1.1.
+  ui/app/fonts/LICENSE-Pretendard.txt — Pretendard, SIL Open Font License 1.1.
+
+Getting-started template
+  sdk/typescript/templates/getting-started/shop/LICENSE — Apache License,
+    Version 2.0 for the OpenTelemetry Authors’ Astronomy Shop.
+  sdk/typescript/templates/getting-started/shop/NOTICE.md — upstream source,
+    credits and adaptations for the bundled shop.

@@ -54,7 +54,7 @@ impl ProductScheduleReservation {
         .map_err(|e| e.to_string())?;
         Ok(Self {
             effect,
-            birth: RevisionEpochId::new(*birth).ok_or("zero actor birth")?,
+            birth: RevisionEpochId::new(*birth),
             correlation: ScheduleCorrelation::new(*correlation),
             deadline_unix_millis: *deadline,
         })

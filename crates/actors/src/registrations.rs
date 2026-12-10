@@ -8,14 +8,14 @@ use crate::capabilities::{
     RequireRules, StandIn, StandIns,
 };
 use crate::config::{
-    ClosedTags, CompareTarget, ConfigConstraint, ConfigSchema, ConfigSlot, ConfigSpace,
-    CreateInputRelation, IntervalDomain, Required, SnippetSlot, SuppressDecl, SuppressRule,
-    TextDomain, interval_space,
+    ConfigConstraint, ConfigSchema, ConfigSlot, ConfigSpace, CreateInputRelation, FieldAnnotation,
+    IntervalDomain, Required, SealedConfigSchema, SnippetSlot, SuppressDecl, SuppressRule,
+    interval_space,
 };
 use crate::ports::{
-    Arity, AuthoredPortId, BoundaryPortRule, DynamicRule, ExpansionRule, FlowChoice, FlowCtor,
-    InletSpec, LabelRule, OutletSpec, OutletTemplate, PortId, PortRule, PortSet, PortTemplate,
-    Presence, Side, TypeRule,
+    Arity, AuthoredPortId, BoundaryPortRule, DynamicRule, ExpansionRule, FlowChoice, InletSpec,
+    LabelRule, OutletSpec, OutletTemplate, PortId, PortRule, PortSet, PortTemplate, Presence, Side,
+    TypeRule,
 };
 use crate::spec::{Description, FactoryArm, Label, SpecSource};
 use crate::table::{
@@ -25,11 +25,11 @@ use crate::table::{
 use crate::types::{BaseShape, FieldMap, Flow, Name, Shape};
 use circular_runtime::{Capability, EffectFailure, OutcomePayload};
 
-pub(crate) static JUDGMENT_11_DEFERRED: Deferral = Deferral::new(
+pub(crate) static INACTIVE_RESUME_DEFERRAL: Deferral = Deferral::new(
     "inactive registration that resume-and-continue does not reach; held outside the published catalog",
 );
 
-pub(crate) static JUDGMENT_T135_COMBINATORS: Deferral = Deferral::new(
+pub(crate) static COMBINATOR_WIRE_DEFERRAL: Deferral = Deferral::new(
     "combinator: neither a node nor an actor but logic on the wire, evaluated at the destination inlet",
 );
 
@@ -37,10 +37,35 @@ pub(crate) struct RegistrationAuthority(());
 
 static REGISTRATION_AUTHORITY: RegistrationAuthority = RegistrationAuthority(());
 
-pub(crate) fn register<E: EffectDecl>(
-    source: SpecSource<E>,
+pub(crate) struct Published;
+
+/// Keep the schema type until the registration row has selected its scope.
+pub(crate) trait ScopeFor<C> {
+    fn scope(self) -> RegistrationScope;
+}
+
+impl ScopeFor<SealedConfigSchema> for Published {
+    fn scope(self) -> RegistrationScope {
+        RegistrationScope::Published
+    }
+}
+
+impl<C> ScopeFor<C> for &'static Deferral {
+    fn scope(self) -> RegistrationScope {
+        RegistrationScope::Deferred(self)
+    }
+}
+
+impl<C> ScopeFor<C> for &'static FixtureManifest {
+    fn scope(self) -> RegistrationScope {
+        RegistrationScope::FixtureLocal(self)
+    }
+}
+
+pub(crate) fn register<E: EffectDecl, C: Into<ConfigSchema>>(
+    source: SpecSource<E, C>,
     factory: FactoryArm,
-    scope: RegistrationScope,
+    scope: impl ScopeFor<C>,
     presentation: GraphPresentationRole,
     adjudication: &'static str,
     semantics_key: &'static str,
@@ -56,26 +81,23 @@ pub(crate) fn register<E: EffectDecl>(
     )
 }
 
-mod accumulator;
 mod boundary_sink;
 mod boundary_source;
 mod control;
 mod fixture;
 mod otlp;
-mod peer;
 mod selection;
 mod structure;
 mod transform;
+mod webhook;
 
-pub(crate) use accumulator::{
-    assemble_source, counter_source, ema_source, join_source, keyed_reduce_source,
-    token_cost_meter_source, windowed_reduce_source,
-};
+pub use boundary_sink::AGENT_SESSION_INLET;
+
 pub(crate) use boundary_sink::{
-    agent_source, cli_source, file_source, notify_source, request_source, tool_executor_source,
+    agent_source, file_source, notify_source, request_source, tool_executor_source,
 };
-pub(crate) use boundary_source::{form_source, json_source, listener_source, timer_source};
-pub(crate) use control::{alert_source, debounce_source, throttle_source};
+pub(crate) use boundary_source::{form_source, text_source, timer_source};
+pub(crate) use control::{alert_source, debounce_source};
 pub(crate) use fixture::{
     EDITABLE_AUX_MANIFEST, EDITABLE_COUNTER_MANIFEST, EDITABLE_SCOPE_PROBE_MANIFEST,
     FILTER_MANIFEST, FIXTURE_PANIC_MANIFEST, INPUT_MANIFEST, MAP_MANIFEST, PROJECT_OUTPUT_MANIFEST,
@@ -84,17 +106,17 @@ pub(crate) use fixture::{
     fixture_project_output_source, fixture_tap_source,
 };
 pub(crate) use otlp::otlp_source;
-pub(crate) use peer::peer_source;
-pub(crate) use selection::{dedup_source, filter_source, match_source, route_source};
+pub(crate) use selection::{match_source, route_source};
 pub(crate) use structure::{input_source, output_source, pipeline_actor_source, replicator_source};
-pub(crate) use transform::{bang_source, map_source, parse_source, tap_source};
+pub(crate) use transform::tap_source;
+pub(crate) use webhook::webhook_source;
 
-fn published_effect_free_source(
+fn published_effect_free_source<C>(
     label: Label,
     description: Description,
     ports: PortRule,
-    config: ConfigSchema,
-) -> SpecSource<NoExternalEffect> {
+    config: C,
+) -> SpecSource<NoExternalEffect, C> {
     SpecSource::new(
         &REGISTRATION_AUTHORITY,
         label,
@@ -110,14 +132,14 @@ fn published_effect_free_source(
     clippy::too_many_arguments,
     reason = "the arguments mirror the exhaustive SpecSource fields after fixed Live lifecycle"
 )]
-fn published_external_source(
+fn published_external_source<C>(
     label: Label,
     description: Description,
     ports: PortRule,
     requires: RequireRules<ExternalEffect>,
     effect: ExternalEffect,
-    config: ConfigSchema,
-) -> SpecSource<ExternalEffect> {
+    config: C,
+) -> SpecSource<ExternalEffect, C> {
     SpecSource::new(
         &REGISTRATION_AUTHORITY,
         label,
@@ -230,7 +252,7 @@ fn open_object_shape() -> Shape {
 }
 
 fn config_schema<const N: usize>(entries: [(ConfigPath, ConfigSlot); N]) -> ConfigSchema {
-    ConfigSchema::try_from_parts(entries, None).expect("published config paths are distinct")
+    ConfigSchema::try_from_parts(entries, None).expect("unsealed config paths are distinct")
 }
 
 fn blocked_config_schema<const N: usize>(
@@ -240,26 +262,31 @@ fn blocked_config_schema<const N: usize>(
     config_schema(entries).with_create_input_stop_line(stop_line)
 }
 
-fn create_config_schema<const N: usize>(entries: [(ConfigPath, ConfigSlot); N]) -> ConfigSchema {
-    ConfigSchema::try_from_create_parts(entries, [], None)
+fn create_config_schema<const N: usize>(
+    entries: [(ConfigPath, ConfigSlot); N],
+) -> SealedConfigSchema {
+    ConfigSchema::try_from_create_parts(entries, [], [], None)
         .expect("published create inputs have a complete top-level admission contract")
 }
 
 fn preprocess_create_config_schema(
     kind: PreprocessKind,
     suppress: Option<SuppressDecl>,
-) -> ConfigSchema {
-    ConfigSchema::try_from_create_parts(crate::preprocess_schema::config_slots(kind), [], suppress)
-        .expect(
-            "each preprocess field is one top-level key, so the create-input contract is complete",
-        )
+) -> SealedConfigSchema {
+    ConfigSchema::try_from_create_parts(
+        crate::preprocess_schema::config_slots(kind),
+        [],
+        [],
+        suppress,
+    )
+    .expect("each preprocess field is one top-level key, so the create-input contract is complete")
 }
 
 fn suppressed_create_config_schema<const N: usize>(
     entries: [(ConfigPath, ConfigSlot); N],
     suppress: SuppressDecl,
-) -> ConfigSchema {
-    ConfigSchema::try_from_create_parts(entries, [], Some(suppress)).expect(
+) -> SealedConfigSchema {
+    ConfigSchema::try_from_create_parts(entries, [], [], Some(suppress)).expect(
         "published create inputs and suppression metadata have a complete admission contract",
     )
 }
@@ -302,33 +329,15 @@ fn capabilities_slot(
     )
 }
 
-/// Whether the actor's effect waits for approval. `description` is this actor's sentence for it.
-fn approval_slot(description: &str) -> (ConfigPath, ConfigSlot) {
-    (
-        config_path(crate::approval_config::APPROVAL_FIELD),
-        optional_slot_in(
-            crate::approval_config::approval_space(),
-            Value::String(crate::approval_config::APPROVAL_VALUES[0].into()),
-            None,
-        )
-        .preserving_omission()
-        .with_text("Require approval", description)
-        .in_group(EFFECT_POLICY),
-    )
-}
-
 fn retry_slot(description: &str) -> (ConfigPath, ConfigSlot) {
     (
         config_path(crate::retry_config::RETRY_FIELD),
-        optional_slot_in(
+        ConfigSlot::try_new(
             crate::config::interval_list_space(IntervalDomain::NonZeroMilliseconds),
-            Value::array(
-                crate::retry_config::CREATOR_DEFAULT_MS
-                    .map(|ms| Value::Int(i64::try_from(ms).expect("small milliseconds"))),
-            ),
+            Required::Omittable { absent: None },
             None,
         )
-        .preserving_omission()
+        .expect("an inherited retry schedule has no explicit default")
         .with_text("Retry waits", description)
         .in_group(EFFECT_POLICY),
     )
@@ -342,10 +351,17 @@ fn described(
     (path, slot.with_text(label, description))
 }
 
-/// A mandatory slot entry with the value a create form opens it at. The slot stays
-/// mandatory; the value is the registration's suggestion, published in the create draft.
+/// A mandatory or omittable slot entry with the value a create form opens it at. The
+/// slot's requirement does not change; the value is the registration's suggestion, carried
+/// in the slot projection's start and the create draft, except that a `StartsWhen`
+/// target carries it in the relation instead of the slot projection's start and leaves
+/// it out of the draft.
 fn starting((path, slot): (ConfigPath, ConfigSlot), value: Value) -> (ConfigPath, ConfigSlot) {
-    (path, slot.starting_at(value))
+    (
+        path,
+        slot.starting_at(value)
+            .expect("a mandatory or omittable slot starts within its space"),
+    )
 }
 
 /// The same for a millisecond interval slot, drawn under the timing group.
@@ -429,16 +445,16 @@ fn fixture_effect_free_source(
         PortRule::new(fixed, Box::new([])),
         RequireRules::none(),
         NoExternalEffect,
-        ConfigSchema::empty(),
+        SealedConfigSchema::empty(),
     )
 }
 
-fn fixture_effect_free_source_with_config(
+fn fixture_effect_free_source_with_config<C>(
     label: &'static str,
     description: &'static str,
     fixed: PortSet,
-    config: ConfigSchema,
-) -> SpecSource<NoExternalEffect> {
+    config: C,
+) -> SpecSource<NoExternalEffect, C> {
     SpecSource::new(
         &REGISTRATION_AUTHORITY,
         actor_label(label),
@@ -484,28 +500,24 @@ fn actor_label(value: &'static str) -> Label {
 }
 
 mod support {
-    pub(super) use super::PreprocessKind;
-    pub(super) use super::approval_slot;
     pub(super) use super::retry_slot;
     pub(super) use super::{
-        ActorType, Arity, BaseShape, BoundaryPortRule, Capability, ClosedTags, CompareTarget,
-        Condition, ConfigConstraint, ConfigPath, ConfigSchema, ConfigSlot, ConfigSpace,
-        CreateInputRelation, Description, Durability, DynamicRule, EffectCtor, EffectFailure,
-        EvalMode, ExpansionRule, ExternalEffect, FieldMap, FixtureAssumption, FixtureManifest,
-        Flow, FlowChoice, FlowCtor, InletSpec, IntervalDomain, LabelRule, Name, NoExternalEffect,
-        OutcomePayload, OutletSpec, OutletTemplate, PortRule, PortSet, PortTemplate, Presence,
-        RequireRule, RequireRules, Required, Shape, Side, SpecSource, StandIn, StandIns,
-        SuppressDecl, SuppressRule, TextDomain, TypeRule, Value, actor_label,
-        alert_transition_shape, authored_port_id, blocked_config_schema, capabilities_slot,
-        config_path, config_schema, constrained_space, create_config_schema, decision_suppression,
-        described, event_passthrough_rule, failed_stand_ins, fixture_effect_free_source,
-        fixture_effect_free_source_with_config, fixture_external_source, interval_space,
-        mandatory_slot, mandatory_slot_in, mandatory_typed, open_object_shape, optional_slot,
-        optional_slot_in, optional_typed, outlet, polymorphic_event_flow, port_label,
-        port_reference, predicate_snippet, preprocess_create_config_schema, primary_outlet,
+        ActorType, Arity, BaseShape, BoundaryPortRule, Capability, Condition, ConfigConstraint,
+        ConfigPath, ConfigSchema, ConfigSlot, ConfigSpace, CreateInputRelation, Description,
+        Durability, DynamicRule, EffectCtor, ExpansionRule, ExternalEffect, FieldMap,
+        FixtureAssumption, FixtureManifest, Flow, FlowChoice, InletSpec, IntervalDomain, LabelRule,
+        Name, NoExternalEffect, OutcomePayload, OutletSpec, OutletTemplate, PortRule, PortSet,
+        PortTemplate, Presence, RequireRule, RequireRules, Required, SealedConfigSchema, Shape,
+        Side, SpecSource, StandIn, StandIns, TypeRule, Value, actor_label, alert_transition_shape,
+        authored_port_id, capabilities_slot, config_path, config_schema, constrained_space,
+        create_config_schema, decision_suppression, described, event_passthrough_rule,
+        failed_stand_ins, fixture_effect_free_source, fixture_effect_free_source_with_config,
+        fixture_external_source, interval_space, mandatory_slot, mandatory_slot_in,
+        mandatory_typed, open_object_shape, optional_slot, optional_slot_in, outlet,
+        polymorphic_event_flow, port_label, predicate_snippet, primary_outlet,
         published_effect_free_source, published_external_source, required_inlet,
-        required_primary_inlet, single_input_snippet, single_request_result_ports,
-        single_sink_inlet, starting, suppressed_create_config_schema, timed, view_defaults,
+        required_primary_inlet, single_request_result_ports, single_sink_inlet, starting,
+        suppressed_create_config_schema, timed, view_defaults,
     };
     pub(super) use crate::capability_config::PolicyDemand;
 }

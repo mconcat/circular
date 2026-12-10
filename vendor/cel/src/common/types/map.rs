@@ -378,6 +378,8 @@ pub struct MapKeyIterator<'a> {
 
 impl<'a> MapKeyIterator<'a> {
     fn new(keys: Keys<'a, Key, Box<dyn Val>>) -> Self {
+        // Object iteration observes canonical UTF-8 key order,
+        // never the randomized bucket order of the lookup table.
         let mut keys: Vec<_> = keys.collect();
         keys.sort_unstable();
         Self {

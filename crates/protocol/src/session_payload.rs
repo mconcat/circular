@@ -1,19 +1,8 @@
 
 use circular_core::{Ceilings, CodecError, ObjectValue, Value, encode};
 
+pub use crate::SessionTarget;
 use crate::wire_value::{arm, unit_arm};
-
-const PARTITION_SPELLINGS: [&str; 9] = [
-    "SessionMechanics",
-    "Declaration",
-    "Query",
-    "Subscription",
-    "EventInjection",
-    "LedgerTransition",
-    "ReplayControl",
-    "Experimental",
-    "Lifecycle",
-];
 
 use crate::declaration_payload::scope_identity_value as scope_value;
 pub use crate::declaration_payload::{InstanceKey, ScalarKey, ScopeSegment};
@@ -51,6 +40,31 @@ circular_core::closed_table! {
     }
 }
 
+impl SessionTarget {
+    pub fn to_value(self) -> Value {
+        match self {
+            Self::Daemon => unit_arm(1),
+            Self::Pipeline(project) => arm(2, Value::Bytes(project.to_vec())),
+        }
+    }
+    pub fn from_value(value: Value) -> Result<Self, crate::wire_value::PayloadRejection> {
+        use crate::wire_value::{PayloadRejection as R, decode_arm};
+        let (tag, mut args) = decode_arm(value, "target")?;
+        match (tag, args.len()) {
+            (1, 0) => Ok(Self::Daemon),
+            (2, 1) => match args.remove(0) {
+                Value::Bytes(bytes) => bytes
+                    .try_into()
+                    .map(Self::Pipeline)
+                    .map_err(|_| R::BeyondWidth { key: "target" }),
+                _ => Err(R::WrongCarrier { key: "target" }),
+            },
+            (1 | 2, _) => Err(R::WrongCarrier { key: "target" }),
+            _ => Err(R::UnknownArm { tag }),
+        }
+    }
+}
+
 fn role_array(roles: &[SessionRole], ceilings: Ceilings) -> Result<Value, CodecError> {
     let mut encoded = roles
         .iter()
@@ -64,6 +78,7 @@ fn role_array(roles: &[SessionRole], ceilings: Ceilings) -> Result<Value, CodecE
 }
 
 pub fn hello(
+    target: SessionTarget,
     protocol_version: u16,
     minor: u8,
     roles: &[SessionRole],
@@ -76,8 +91,9 @@ pub fn hello(
             Value::Int(i64::from(protocol_version)),
         ),
         ("requested_roles".to_owned(), role_array(roles, ceilings)?),
+        ("target".to_owned(), target.to_value()),
     ])
-    .expect("the three keys differ");
+    .expect("the four keys differ");
 
     encode(&Value::Object(hello), ceilings)
 }
@@ -85,6 +101,7 @@ pub fn hello(
 /// The published Hello fields after decoding, before policy or negotiation.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct DecodedHello {
+    pub target: SessionTarget,
     pub protocol_version: u16,
     pub features: crate::FeatureSet<u8>,
     pub requested_roles: Vec<SessionRole>,
@@ -108,8 +125,8 @@ pub fn decode_hello(
     })?;
     let mut feature_fields = object_fields(take(&mut fields, "features")?, "features")?;
     let mut features = Vec::new();
-    for (name, partition) in PARTITION_SPELLINGS.into_iter().zip(crate::Partition::ALL) {
-        if let Some(value) = optional(&mut feature_fields, name) {
+    for partition in crate::Partition::ALL {
+        if let Some(value) = optional(&mut feature_fields, partition.as_str()) {
             let minor = u8::try_from(int_of(value, "features")?)
                 .map_err(|_| Rejection::BeyondWidth { key: "features" })?;
             features.push((partition, minor));
@@ -152,8 +169,10 @@ pub fn decode_hello(
         };
         requested_roles.push(role);
     }
+    let target = SessionTarget::from_value(take(&mut fields, "target")?)?;
     exhausted(fields)?;
     Ok(DecodedHello {
+        target,
         protocol_version,
         features,
         requested_roles,
@@ -161,6 +180,7 @@ pub fn decode_hello(
 }
 
 pub fn established(
+    target: SessionTarget,
     protocol_version: u16,
     features: &crate::FeatureSet<u8>,
     roles: &[SessionRole],
@@ -172,16 +192,13 @@ pub fn established(
         (
             "features".to_owned(),
             Value::Object(
-                ObjectValue::try_from_entries(
-                    crate::Partition::ALL
-                        .into_iter()
-                        .zip(PARTITION_SPELLINGS)
-                        .filter_map(|(partition, name)| {
-                            features
-                                .get(partition)
-                                .map(|minor| (name.to_owned(), Value::Int(i64::from(*minor))))
-                        }),
-                )
+                ObjectValue::try_from_entries(crate::Partition::ALL.into_iter().filter_map(
+                    |partition| {
+                        features.get(partition).map(|minor| {
+                            (partition.as_str().to_owned(), Value::Int(i64::from(*minor)))
+                        })
+                    },
+                ))
                 .expect("unique feature partitions"),
             ),
         ),
@@ -190,19 +207,20 @@ pub fn established(
             Value::Int(i64::from(protocol_version)),
         ),
         ("roles".to_owned(), role_array(roles, ceilings)?),
+        ("target".to_owned(), target.to_value()),
         ("token".to_owned(), Value::bytes(token.as_bytes().to_vec())),
         ("trust".to_owned(), unit_arm(trust.tag())),
     ])
-    .expect("the five keys differ");
+    .expect("the six keys differ");
 
     encode(&Value::Object(established), ceilings)
 }
 
 fn feature_set(minor: u8) -> ObjectValue {
     ObjectValue::try_from_entries(
-        PARTITION_SPELLINGS
-            .iter()
-            .map(|spelling| ((*spelling).to_owned(), Value::Int(i64::from(minor)))),
+        crate::Partition::ALL
+            .into_iter()
+            .map(|partition| (partition.as_str().to_owned(), Value::Int(i64::from(minor)))),
     )
     .expect("the column spellings differ")
 }
@@ -224,24 +242,24 @@ mod tests {
 
     #[test]
     fn the_body_carries_exactly_the_published_keys() {
-        let body = hello(1, 0, &[], CEILINGS).expect("encodes");
+        let body = hello(SessionTarget::Pipeline([1; 32]), 1, 0, &[], CEILINGS).expect("encodes");
         let keys = decoded(&body).into_map().into_keys().collect::<Vec<_>>();
         assert_eq!(
             keys,
-            ["features", "protocol_version", "requested_roles"],
+            ["features", "protocol_version", "requested_roles", "target"],
             "differs from the published key set and order"
         );
     }
 
     #[test]
     fn the_feature_set_names_all_nine_partitions() {
-        let body = hello(1, 3, &[], CEILINGS).expect("encodes");
+        let body = hello(SessionTarget::Pipeline([1; 32]), 1, 3, &[], CEILINGS).expect("encodes");
         let Some(Value::Object(features)) = decoded(&body).into_map().remove("features") else {
             panic!("features is not an object");
         };
         let map = features.into_map();
         assert_eq!(map.len(), 9, "all nine partitions");
-        for spelling in PARTITION_SPELLINGS {
+        for spelling in crate::Partition::ALL.map(crate::Partition::as_str) {
             assert_eq!(
                 map.get(spelling),
                 Some(&Value::Int(3)),
@@ -252,8 +270,8 @@ mod tests {
 
     #[test]
     fn the_body_has_no_freedom_left() {
-        let first = hello(1, 0, &[], CEILINGS).expect("encodes");
-        let second = hello(1, 0, &[], CEILINGS).expect("encodes");
+        let first = hello(SessionTarget::Pipeline([1; 32]), 1, 0, &[], CEILINGS).expect("encodes");
+        let second = hello(SessionTarget::Pipeline([1; 32]), 1, 0, &[], CEILINGS).expect("encodes");
         assert_eq!(first, second);
     }
 }
@@ -283,7 +301,14 @@ mod arm_with_argument_tests {
 
     #[test]
     fn an_arm_with_an_argument_is_an_array_led_by_its_tag() {
-        let body = hello(1, 0, &[writer("root")], CEILINGS).expect("encodes");
+        let body = hello(
+            SessionTarget::Pipeline([1; 32]),
+            1,
+            0,
+            &[writer("root")],
+            CEILINGS,
+        )
+        .expect("encodes");
         let items = roles(&body);
         assert_eq!(items.len(), 1);
         let Value::Array(arm) = &items[0] else {
@@ -310,7 +335,8 @@ mod arm_with_argument_tests {
                 ScopeSegment::Child("alpha".to_owned()),
             ],
         };
-        let body = hello(1, 0, &[deep], CEILINGS).expect("encodes");
+        let body =
+            hello(SessionTarget::Pipeline([1; 32]), 1, 0, &[deep], CEILINGS).expect("encodes");
         let Value::Array(arm) = &roles(&body)[0] else {
             panic!("it is a sequence");
         };
@@ -342,7 +368,8 @@ mod arm_with_argument_tests {
                 key: InstanceKey::Scalar(ScalarKey::Int(7)),
             }],
         };
-        let body = hello(1, 0, &[role], CEILINGS).expect("encodes");
+        let body =
+            hello(SessionTarget::Pipeline([1; 32]), 1, 0, &[role], CEILINGS).expect("encodes");
         let Value::Array(arm) = &roles(&body)[0] else {
             panic!("it is a sequence");
         };
@@ -360,7 +387,7 @@ mod arm_with_argument_tests {
     #[test]
     fn all_three_roles_encode() {
         let all = [SessionRole::Reader, writer("w"), SessionRole::Operator];
-        let body = hello(1, 0, &all, CEILINGS).expect("encodes");
+        let body = hello(SessionTarget::Pipeline([1; 32]), 1, 0, &all, CEILINGS).expect("encodes");
         assert_eq!(roles(&body).len(), 3, "all three are carried");
     }
 }
@@ -376,6 +403,7 @@ mod hello_decode_tests {
 
     fn body_with(roles: Vec<Value>, extra: Vec<(&'static str, Value)>) -> Vec<u8> {
         let mut fields = vec![
+            ("target", SessionTarget::Pipeline([1; 32]).to_value()),
             ("protocol_version", Value::Int(1)),
             (
                 "features",

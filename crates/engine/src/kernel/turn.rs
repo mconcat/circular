@@ -2,9 +2,9 @@
 use super::ProductEvent;
 use super::inlet::Recorded;
 use super::share::InletWire;
-use crate::inlet_preprocess::{Element, InletVerdict};
+use crate::inlet_preprocess::Element;
 use circular_actors::ProductPayload;
-use circular_core::{ActorType, Emission, EventId};
+use circular_core::{ActorType, ArrivalIndex, Emission, EventId, RecordedInstant};
 use circular_plan::{ActorId, Config, Incarnation, PortId};
 use circular_runtime::{
     ActorContext, ActorEffect, ActorInput, ArrivalOrigin, EffectId, EmittingActor, EnvelopeResult,
@@ -32,28 +32,25 @@ pub(crate) type Grants = crate::tap_pilot::TapPilotGrantBundle;
 pub(crate) type InputOrigin = ArrivalOrigin<ActorId, std::convert::Infallible, EffectId>;
 
 pub(crate) struct Behavior {
+    pub(crate) execution: Option<std::sync::Arc<crate::execution_profile::ProductExecutionProfile>>,
     pub(crate) id: ActorId,
     pub(crate) actor_type: ActorType,
     pub(crate) incarnation: Incarnation<StreamId>,
     pub(crate) config: Config,
-    pub(crate) grants: Grants,
-    pub(crate) actor: ProductActor,
-    pub(crate) effects: Option<super::effect::EffectPort>,
+    pub(crate) folded: Option<circular_runtime::FoldedConfig>,
+    pub(crate) grants: Option<Grants>,
+    pub(crate) actor: Option<ProductActor>,
+    pub(crate) effects: Option<Box<super::effect::EffectPort>>,
     pub(crate) timers: super::effect::Timers,
     pub(crate) approval: crate::actor_approval::ApprovalDemand,
     pub(crate) source: Option<super::source::Plan>,
 }
 
-pub(crate) fn preprocess(
-    wire: &InletWire,
-    arrival: &Recorded,
-    actor_type: ActorType,
-) -> InletVerdict<Element<ProductPayload>> {
+pub(crate) fn preprocess(wire: &InletWire, arrival: &Recorded) -> Vec<Element<ProductPayload>> {
     wire.shape.program.apply_result_to_inlet(
         arrival.event.payload(),
         &arrival.result,
-        actor_type,
-        &arrival.inlet,
+        wire.accepts_result,
     )
 }
 
@@ -63,12 +60,42 @@ pub(crate) enum Hooked {
 }
 
 impl Behavior {
+    pub(crate) fn waiting(
+        &self,
+    ) -> Option<(
+        circular_protocol::actor_events::ActorHealthReason,
+        RecordedInstant,
+    )> {
+        circular_runtime::EditableActor::waiting(self.actor.as_ref()?)
+    }
+
+    pub(crate) fn born_at(&mut self, sequence: u64) {
+        let mut generations = self.incarnation.generations().to_vec();
+        *generations.last_mut().expect("an actor generation") =
+            circular_plan::Generation::new(sequence);
+        self.incarnation = Incarnation::new(
+            *self.incarnation.stream(),
+            self.incarnation.actor().clone(),
+            circular_plan::GenerationVector::for_actor(self.incarnation.actor(), generations)
+                .expect("unchanged generation vector length"),
+        );
+    }
+
+    pub(crate) fn owns_pending_reply(&self, inlet: &PortId, payload: &ProductPayload) -> bool {
+        self.actor
+            .as_ref()
+            .is_some_and(|actor| actor.owns_pending_reply(inlet, payload))
+    }
+
     pub(crate) fn on_arrival(
         &mut self,
         arrival: &Recorded,
         origin: &InputOrigin,
         inputs: Vec<(ProductPayload, EnvelopeResult)>,
     ) -> Hooked {
+        if self.actor.is_none() {
+            return Hooked::Effects(Vec::new());
+        }
         let stream = self.incarnation.stream().clone();
         let inputs: Vec<ActorInput<ProductEvent>> = inputs
             .into_iter()
@@ -80,8 +107,15 @@ impl Behavior {
                     .with_result(result)
             })
             .collect();
-        let context = ActorContext::new(&self.id, &self.incarnation, &self.config, &self.grants);
-        let actor = &mut self.actor;
+        let context = ActorContext::new(
+            &self.id,
+            &self.incarnation,
+            &self.config,
+            self.grants.as_ref().expect("standing grants"),
+        );
+        let Some(actor) = self.actor.as_mut() else {
+            return Hooked::Effects(Vec::new());
+        };
         match catch_unwind(AssertUnwindSafe(|| {
             inputs
                 .iter()
@@ -101,9 +135,29 @@ impl Behavior {
     pub(crate) fn on_outcome(
         &mut self,
         outcome: &circular_runtime::EffectOutcome<EffectId>,
+        index: ArrivalIndex,
+        observed_at: RecordedInstant,
     ) -> Hooked {
-        let context = ActorContext::new(&self.id, &self.incarnation, &self.config, &self.grants);
-        let actor = &mut self.actor;
+        if self.actor.is_none() {
+            return Hooked::Effects(Vec::new());
+        }
+        let term = self
+            .effects
+            .as_ref()
+            .and_then(|p| p.recorded(outcome.correlation()))
+            .and_then(|(_, t)| t);
+        let context = ActorContext::new(
+            &self.id,
+            &self.incarnation,
+            &self.config,
+            self.grants.as_ref().expect("standing grants"),
+        )
+        .with_effect(term.as_ref())
+        .with_effect_identity(outcome.correlation())
+        .with_arrival(index, observed_at);
+        let Some(actor) = self.actor.as_mut() else {
+            return Hooked::Effects(Vec::new());
+        };
         match catch_unwind(AssertUnwindSafe(|| {
             <ProductActor as EmittingActor<ProductTypes, ProductPayload>>::on_outcome(
                 actor, outcome, &context,
@@ -116,9 +170,31 @@ impl Behavior {
         }
     }
 
-    pub(crate) fn on_lifecycle(&mut self, life: circular_runtime::ActorLifecycle) -> Hooked {
-        let context = ActorContext::new(&self.id, &self.incarnation, &self.config, &self.grants);
-        let actor = &mut self.actor;
+    pub(crate) fn note_issued(&mut self, id: &EffectId) {
+        if let Some(actor) = self.actor.as_mut() {
+            <ProductActor as EmittingActor<ProductTypes, ProductPayload>>::on_issued(actor, id);
+        }
+    }
+
+    pub(crate) fn on_lifecycle(
+        &mut self,
+        life: circular_runtime::ActorLifecycle,
+        index: ArrivalIndex,
+        observed_at: RecordedInstant,
+    ) -> Hooked {
+        if self.actor.is_none() {
+            return Hooked::Effects(Vec::new());
+        }
+        let context = ActorContext::new(
+            &self.id,
+            &self.incarnation,
+            &self.config,
+            self.grants.as_ref().expect("standing grants"),
+        )
+        .with_arrival(index, observed_at);
+        let Some(actor) = self.actor.as_mut() else {
+            return Hooked::Effects(Vec::new());
+        };
         match catch_unwind(AssertUnwindSafe(|| {
             <ProductActor as EmittingActor<ProductTypes, ProductPayload>>::on_lifecycle(
                 actor, life, &context,
@@ -131,31 +207,92 @@ impl Behavior {
         }
     }
 
-    pub(crate) fn absorbs(&mut self, config: &Config) -> bool {
-        let Ok(folded) = crate::activation_config::fold_config(self.actor_type, config) else {
-            return false;
+    pub(crate) fn on_answer(
+        &mut self,
+        question: &[u8],
+        result: &circular_protocol::declaration_payload::CommandResult,
+        index: ArrivalIndex,
+        observed_at: RecordedInstant,
+    ) -> Hooked {
+        if self.actor.is_none() {
+            return Hooked::Effects(Vec::new());
+        }
+        let context = ActorContext::new(
+            &self.id,
+            &self.incarnation,
+            &self.config,
+            self.grants.as_ref().expect("standing grants"),
+        )
+        .with_arrival(index, observed_at);
+        let Some(actor) = self.actor.as_mut() else {
+            return Hooked::Effects(Vec::new());
         };
-        <ProductActor as circular_runtime::EditableActor>::on_config_change(
-            &mut self.actor,
-            &folded,
-        ) == circular_runtime::ConfigChangeOutcome::Absorbed
+        match catch_unwind(AssertUnwindSafe(|| {
+            <ProductActor as EmittingActor<ProductTypes, ProductPayload>>::on_answer(
+                actor, question, result, &context,
+            )
+            .into_iter()
+            .collect::<Vec<_>>()
+        })) {
+            Ok(effects) => Hooked::Effects(effects),
+            Err(_) => Hooked::Panicked,
+        }
     }
 
-    pub(crate) fn hand_over(&self, next: &mut Self) -> Result<(), String> {
-        let Some(state) =
-            <ProductActor as circular_runtime::EditableActor>::checkpoint(&self.actor)
-        else {
-            return Ok(());
+    pub(crate) fn hand_over(&mut self, to: &mut Behavior) -> bool {
+        match (self.actor.as_mut(), to.actor.as_mut()) {
+            (Some(from), Some(to)) => {
+                <ProductActor as circular_runtime::EditableActor>::hand_over(from, to)
+            }
+            _ => false,
+        }
+    }
+
+    pub(crate) fn on_adopted(
+        &mut self,
+        index: ArrivalIndex,
+        observed_at: RecordedInstant,
+    ) -> Hooked {
+        if self.actor.is_none() {
+            return Hooked::Effects(Vec::new());
+        }
+        let context = ActorContext::new(
+            &self.id,
+            &self.incarnation,
+            &self.config,
+            self.grants.as_ref().expect("standing grants"),
+        )
+        .with_arrival(index, observed_at);
+        let Some(actor) = self.actor.as_mut() else {
+            return Hooked::Effects(Vec::new());
         };
-        next.restore_state(state)
+        match catch_unwind(AssertUnwindSafe(|| {
+            <ProductActor as EmittingActor<ProductTypes, ProductPayload>>::on_adopted(
+                actor, &context,
+            )
+            .into_iter()
+            .collect::<Vec<_>>()
+        })) {
+            Ok(effects) => Hooked::Effects(effects),
+            Err(_) => Hooked::Panicked,
+        }
+    }
+
+    pub(crate) fn absorbs(&mut self, folded: Option<&circular_runtime::FoldedConfig>) -> bool {
+        let (Some(actor), Some(folded)) = (self.actor.as_mut(), folded) else {
+            return false;
+        };
+        <ProductActor as circular_runtime::EditableActor>::on_config_change(actor, folded)
+            == circular_runtime::ConfigChangeOutcome::Absorbed
     }
 
     pub(crate) fn state(&self) -> Result<Option<circular_runtime::ActorState<u16>>, &'static str> {
-        let state = <ProductActor as circular_runtime::EditableActor>::try_checkpoint(&self.actor)
+        let Some(actor) = self.actor.as_ref() else {
+            return Err("config_unresolved");
+        };
+        let state = <ProductActor as circular_runtime::EditableActor>::try_checkpoint(actor)
             .map_err(|_| "hook_state_encode_failed")?;
-        if state.is_none()
-            && !<ProductActor as circular_runtime::EditableActor>::stateless(&self.actor)
-        {
+        if state.is_none() && !<ProductActor as circular_runtime::EditableActor>::stateless(actor) {
             return Err("hook_state_unavailable");
         }
         Ok(state)
@@ -165,12 +302,17 @@ impl Behavior {
         &mut self,
         state: circular_runtime::ActorState<u16>,
     ) -> Result<(), String> {
-        <ProductActor as circular_runtime::EditableActor>::restore(&mut self.actor, state)
-            .map_err(|error| format!("{error:?}"))
+        <ProductActor as circular_runtime::EditableActor>::restore(
+            self.actor.as_mut().ok_or("config_unresolved")?,
+            state,
+        )
+        .map_err(|error| format!("{error:?}"))
     }
 
     pub(crate) fn observed_slots(&self) -> Box<[circular_core::Value]> {
-        <ProductActor as EmittingActor<ProductTypes, ProductPayload>>::observe(&self.actor)
+        self.actor
+            .as_ref()
+            .and_then(<ProductActor as EmittingActor<ProductTypes, ProductPayload>>::observe)
             .map_or_else(
                 || Box::new([]) as Box<[circular_core::Value]>,
                 |observed| observed.slots(),
@@ -183,18 +325,17 @@ impl Behavior {
         disposition: circular_runtime::InstanceDisposition,
     ) -> Option<circular_runtime::ScheduleSpec> {
         <ProductActor as circular_runtime::EditableActor>::on_instance_disposition(
-            &mut self.actor,
+            self.actor.as_mut()?,
             intent,
             disposition,
         )
     }
 
     pub(crate) fn accepts(&self, inlet: &PortId) -> bool {
-        <ProductActor as EmittingActor<ProductTypes, ProductPayload>>::accepts(&self.actor, inlet)
-    }
-
-    pub(crate) fn inlet_type(&self) -> ActorType {
-        self.actor_type
+        inlet.as_str() == "_config"
+            || self.actor.as_ref().is_some_and(|actor| {
+                <ProductActor as EmittingActor<ProductTypes, ProductPayload>>::accepts(actor, inlet)
+            })
     }
 }
 
@@ -286,6 +427,8 @@ pub(crate) fn lifecycle_payload(life: &super::actor::Life) -> ProductPayload {
             vec![V::UInt(3), V::Bool(*force), V::UInt(consumed.get())]
         }
         Life::Resume => vec![V::UInt(4)],
+        Life::Close => vec![V::UInt(5)],
+        Life::Reopen => vec![V::UInt(6)],
     };
     ProductPayload::new(
         circular_actors::GroundShape::try_new(circular_actors::Shape::Any)
@@ -315,6 +458,8 @@ pub(crate) fn lifecycle(
             consumed: circular_core::ArrivalIndex::new(*consumed),
         },
         [V::UInt(4)] => Life::Resume,
+        [V::UInt(5)] => Life::Close,
+        [V::UInt(6)] => Life::Reopen,
         _ => return Err("lifecycle arrival has an unknown kind or invalid fields".into()),
     };
     Ok(Some(life))

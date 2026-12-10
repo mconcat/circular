@@ -22,7 +22,7 @@ pub(crate) fn route_source() -> SpecSource<NoExternalEffect> {
             unmatched,
             polymorphic.clone(),
             Arity::Many,
-            false,
+            true,
             port_label("Unmatched"),
         )],
     )
@@ -78,6 +78,7 @@ pub(crate) fn route_source() -> SpecSource<NoExternalEffect> {
                 ),
             ),
         ],
+        [],
         [CreateInputRelation::UniqueObjectValues {
             at: cases_path.clone(),
         }],
@@ -97,56 +98,10 @@ pub(crate) fn route_source() -> SpecSource<NoExternalEffect> {
     ]))
 }
 
-pub(crate) fn filter_source() -> SpecSource<NoExternalEffect> {
-    published_effect_free_source(
-        actor_label("Filter"),
-        Description::from_static("Pass events whose predicate evaluates true."),
-        event_passthrough_rule(Shape::Var(Name::from_static("T"))),
-        preprocess_create_config_schema(
-            PreprocessKind::Filter,
-            Some(decision_suppression("filtered_out")),
-        ),
-    )
-}
-
-pub(crate) fn dedup_source() -> SpecSource<NoExternalEffect> {
-    let at = config_path("at");
-    published_effect_free_source(
-        actor_label("Dedup"),
-        Description::from_static("Pass the first event for a key within a logical-time window."),
-        event_passthrough_rule(Shape::Var(Name::from_static("T"))),
-        suppressed_create_config_schema(
-            [
-                (
-                    at.clone(),
-                    optional_slot_in(
-                        ConfigSpace::try_new(
-                            Shape::Array(Box::new(Shape::Any)),
-                            ConfigConstraint::ExactPayloadPath,
-                        )
-                        .expect("dedup selector preserves the exact payload-path domain"),
-                        Value::Array(Vec::new()),
-                        None,
-                    ),
-                ),
-                (
-                    config_path("window"),
-                    mandatory_slot_in(interval_space(IntervalDomain::Milliseconds), None),
-                ),
-            ],
-            SuppressDecl::try_from_entries([(
-                Name::from_static("duplicate"),
-                SuppressRule::Equal(CompareTarget::FromConfig(at)),
-            )])
-            .expect("dedup declares one unique suppression reason"),
-        ),
-    )
-}
-
 pub(crate) fn match_source() -> SpecSource<NoExternalEffect> {
     let flow = Flow::Stream(Shape::Var(Name::from_static("T")));
     let ports = PortSet::try_new(
-        vec![required_primary_inlet("event", flow.clone(), "Event")],
+        vec![required_primary_inlet("event", flow.clone(), "Event").with_result()],
         vec![
             primary_outlet("ok", flow, "Ok"),
             OutletSpec::new(
@@ -163,7 +118,7 @@ pub(crate) fn match_source() -> SpecSource<NoExternalEffect> {
         actor_label("Match"),
         Description::from_static("Split results into successes and failures."),
         PortRule::new(ports, Box::new([])),
-        ConfigSchema::empty(),
+        SealedConfigSchema::empty(),
     )
     .with_view_config(view_defaults([
         ("heading", Value::string("Outcome")),

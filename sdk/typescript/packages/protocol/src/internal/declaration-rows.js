@@ -2,7 +2,7 @@
  * The fold row each keyed content verb writes, and the field that names the row: the daemon's own
  * keys (crates/engine/src/authoring_assembly/delta_rows.rs `place`). One table for every SDK reader;
  * readers keep no copy. SetFlags writes its actor's row (fold.rs), not a table of its own. A verb that
- * writes no keyed row (the epoch verbs, MoveToScope) has none: null.
+ * writes no keyed row (the Edit request, MoveToScope) has none: null.
  */
 const ROWS = Object.freeze({
   UpsertActor: ['Actor', 'actor'], RetireActor: ['Actor', 'actor'], SetFlags: ['Actor', 'actor'],

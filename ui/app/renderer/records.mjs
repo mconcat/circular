@@ -1,11 +1,11 @@
-import { fault } from './query.mjs';
-import { inSpace } from './reasons.mjs';
+import { openSubscription } from '@circular/client/subscription';
+import { pipelineRootsSubscription } from '@circular/client';
+import { fault, hex } from './query.mjs';
+import { inSpace, readFailureCode } from './reasons.mjs';
 import { openRecords } from './session.mjs';
 
 export async function closed(subscription) {
-  let answer;
-  try { answer = await subscription.close(); }
-  catch (error) { subscription.release(); throw error; }
+  const answer = await subscription.close();
   if (answer !== null) accepted(answer);
 }
 
@@ -18,7 +18,38 @@ export async function credited(subscription, frames) {
   if (ack !== null) accepted(ack, true);
 }
 
-export function followRecords(session, scope, onRecord, onStatus, onObserving, { target, credit = 1n, liveOnly = false, lens } = {}) {
+export const rootSite = row => row.project === null ? row.site : hex(row.project);
+
+export function followRoots(daemon, show) {
+  let subscription, left = false;
+  const { promise: opened, resolve } = Promise.withResolvers();
+  void (async () => {
+    try {
+      subscription = await openSubscription(daemon, { target: pipelineRootsSubscription.name, args: null, initialCredit: 1n });
+      resolve();
+      accepted(subscription.ack);
+      const rows = new Map();
+      let complete = false;
+      while (!left) {
+        const frame = await subscription.receive(Infinity);
+        if (left) break;
+        if (frame === null) throw { code: inSpace('Subscription', subscription.ended?.code) };
+        if (frame.arm === 'RetentionComplete') complete = true;
+        else rows.set(rootSite(frame.payload), frame.payload);
+        if (complete) show({ items: [...rows.values()] });
+        if (!left) await credited(subscription, 1n);
+      }
+    } catch (error) {
+      if (!left) show({ code: readFailureCode(error) });
+    } finally {
+      resolve();
+      if (!subscription?.ended) subscription?.release();
+    }
+  })();
+  return { opened, leave() { left = true; subscription?.release(); } };
+}
+
+export function followRecords(session, scope, onRecord, onStatus, onObserving, { target, credit = 1n, liveOnly = false, lens, live, onWallClock } = {}) {
   let stopping = false, observing = false;
   const done = (async () => {
     let subscription, opened = false, ended = false, faulted = false, pass, failure, terminal, why, draining = false, past = false;
@@ -35,7 +66,7 @@ export function followRecords(session, scope, onRecord, onStatus, onObserving, {
     };
     const start = () => { if (!draining) pass = drain().catch(error => { failure = error; }); };
     try {
-      subscription = await openRecords(session, scope, credit, target, lens);
+      subscription = await openRecords(session, scope, credit, target, lens, live);
       accepted(subscription.ack);
       opened = true; observing = !stopping;
       if (observing) onObserving?.();
@@ -61,6 +92,7 @@ export function followRecords(session, scope, onRecord, onStatus, onObserving, {
           continue;
         }
         if (stopping) break;
+        if (result.frame.payload.wallClock) onWallClock?.(result.frame.payload.wallClock);
         const held = liveOnly && result.frame.origin === 'Retained' && !past;
         if (!held) woken.push(result.frame.payload);
         if (failure) throw failure;
@@ -74,15 +106,15 @@ export function followRecords(session, scope, onRecord, onStatus, onObserving, {
       if (terminal !== undefined && !stopping) onStatus(terminal, 'SubscriptionEnded', why);
     } catch (error) {
       observing = false; faulted = true;
-      if (!stopping && !ended) onStatus(error.code ?? 'READ_UNAVAILABLE');
+      if (!stopping && !ended) onStatus(readFailureCode(error));
     } finally {
       observing = false;
       try { await pass; } catch {   }
       if (subscription !== undefined) {
         try {
           if (opened && !ended && !faulted) await closed(subscription);
-          else subscription.release();
-        } catch (error) { if (!stopping) onStatus(error.code ?? 'READ_UNAVAILABLE'); }
+        } catch (error) { if (!stopping) onStatus(readFailureCode(error)); }
+        finally { subscription.release(); }
       }
     }
   })();

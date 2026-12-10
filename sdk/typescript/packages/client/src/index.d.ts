@@ -1,7 +1,7 @@
-/** @packageDocumentation Established-session client surface for Circular's stable RPC partitions. */
+/** @packageDocumentation Client APIs for Circular's stable RPC partitions after session establishment. */
 
 /** Published by circular_transport::OWNER_LOCAL_SOCKET_NAME. */
-export declare const OWNER_LOCAL_SOCKET_NAME: 'daemon.sock';
+export declare const OWNER_LOCAL_SOCKET_NAME: typeof import("@circular/protocol/tables").OWNER_LOCAL_SOCKET_NAME;
 export declare const OWNER_LOCAL_RESOURCE_CEILINGS: Readonly<{
   maximumBytes: 1048576; maximumDepth: 64;
   maximumContainerEntries: 65535; maximumStringBytes: 1048576;
@@ -9,21 +9,20 @@ export declare const OWNER_LOCAL_RESOURCE_CEILINGS: Readonly<{
 
 import type {
   AbsoluteAddressDomain,
+  ActorCreateInputPath,
   Accepted,
   AuthoringCommitArguments,
   AuthoringCommitFrame,
   AuthoringEnvironment,
   AuthoringSnapshotAnchor,
-  CommitEpochCommand,
-  DeclarationAccepted,
   DeclarationContentCommand,
   Diagnostic,
-  EpochContentRequest,
-  EpochAddressDomain,
   ExportName,
   FeatureSet,
   Goodbye,
   InjectRequest,
+  TypeKeysRequest,
+  ResizeTerminalRequest,
   InjectionAccepted,
   LedgerTransitionAccepted,
   LosslessFrame,
@@ -41,6 +40,7 @@ import type {
   Result,
   RetentionComplete,
   SessionId,
+  SessionTarget,
   SessionRole,
   SessionToken,
   SetObservationControlRequest,
@@ -50,90 +50,51 @@ import type {
   SubscriptionOpened,
   TransportTrust,
   AcceptedCommitMetadata,
+  EditAnswerMetadata,
   StructureCursor,
   TargetName,
   CorrelationId,
-  EpochId,
-  BeginEpochCommand,
-  ValidateEpochCommand,
-  AbortEpochCommand,
   CurrentAuthoringRevision,
-  EpochOpened,
-  CandidateApplied,
-  EpochValidated,
-  EpochCommitted,
-  EpochAborted,
   NonNegativeInteger,
 } from "@circular/protocol";
-import type { ActorHealthReasonCode, ActorHealthState } from "@circular/protocol/tables";
+import type { ActorHealthReasonCode, ActorHealthState, LifecycleWord, RejectionReason } from "@circular/protocol/tables";
 import type { ReplayPartition } from "./replay.js";
-import type { OwnerLocalSession } from "./owner-local-session.js";
+import type { OwnerLocalSession, PipelineSession, DaemonSession } from "./owner-local-session.js";
 
 /** Session-establishment options for Circular's owner-local byte wire. */
 export interface EstablishOptions {
-  /** The value codec ceilings have no default; the caller must choose them. */
+  /** Choose the value codec limits explicitly. There is no default. */
   readonly resourceCeilings: unknown;
   /** Optional protocol version, feature minor, and requested roles encoded as `Hello`. */
-  readonly hello?: {
+  readonly hello: {
+    readonly target: SessionTarget;
     readonly protocolVersion?: number;
     readonly minor?: number;
     readonly requestedRoles?: readonly unknown[];
-    readonly resume?: Uint8Array;
   };
-  /** Optional upper bound on simultaneously live request correlations. */
+  /**
+   * Maximum number of request correlations that can be active at once. Defaults to
+   * `MAXIMUM_LIVE_CORRELATIONS` from `@circular/client/correlation`. Set a lower limit to narrow
+   * the pool.
+   */
   readonly maxInFlight?: PositiveInteger;
-  /** Optional request wait bound. Omission deliberately means no timeout. */
+  /** Maximum time to wait for a response. Omit this option to wait without a timeout. */
   readonly requestTimeoutMs?: number;
 }
 
-/** Visible finite default used when `EstablishOptions.maxInFlight` is omitted. */
-export declare const DEFAULT_MAX_IN_FLIGHT: 256;
-
 /** Establishes one session over the byte wire, including its Hello/HelloAck exchange. */
-export declare function establish(
+export declare function establish<T extends SessionTarget>(
   transport: unknown,
-  options: EstablishOptions,
-): Promise<OwnerLocalSession>;
+  options: EstablishOptions & { readonly hello: { readonly target: T } },
+): Promise<T extends { kind: 'Daemon' } ? DaemonSession : PipelineSession>;
 
 /** The established byte-wire session returned by `establish`. */
-export type { OwnerLocalSession } from "./owner-local-session.js";
-
-/** One immediately identifiable client request and its eventual structured protocol result. */
-export interface CorrelatedRequest<AcceptedValue> {
-  /** The session-local request correlation allocated before transport submission. */
-  readonly correlation: CorrelationId;
-  /** The eventual accepted-or-rejected result; normal rejection does not reject this promise. */
-  readonly completion: Promise<Result<AcceptedValue>>;
-}
-
-/** A request accepted by the declaration partition. */
-export type DeclarationRequest =
-  | BeginEpochCommand<EpochAddressDomain>
-  | EpochContentRequest
-  | ValidateEpochCommand
-  | CommitEpochCommand
-  | AbortEpochCommand;
-
-/** Low-level access to the existing declaration epoch RPCs. */
-export interface DeclarationPartition {
-  /** Opens an isolated candidate at an explicit revision and environment baseline. */
-  begin(command: BeginEpochCommand<EpochAddressDomain>): CorrelatedRequest<EpochOpened>;
-  /** Applies one existing declaration content command to an open candidate. */
-  apply(request: EpochContentRequest): CorrelatedRequest<CandidateApplied>;
-  /** Validates an open candidate without closing it. */
-  validate(command: ValidateEpochCommand): CorrelatedRequest<EpochValidated>;
-  /** Attempts one atomic declaration commit. */
-  commit(command: CommitEpochCommand): CorrelatedRequest<EpochCommitted>;
-  /** Explicitly discards an open candidate. */
-  abort(command: AbortEpochCommand): CorrelatedRequest<EpochAborted>;
-  /** Sends a same-partition batch and preserves one ordered result per request. */
-  batch(requests: NonEmptyReadonlyArray<DeclarationRequest>): Promise<readonly Result<DeclarationAccepted>[]>;
-}
+export type { OwnerLocalSession, DaemonSession, PipelineSession, Established } from "./owner-local-session.js";
 
 /** A complete, anchored query outcome. */
 export interface CompletePageResult<Item, Anchor> {
-  readonly cut?: readonly unknown[];
-  readonly folded_from?: readonly unknown[];
+  readonly cut?: ObservationCut;
+  readonly folded_from?: ObservationCut;
   /** The normal-completion discriminant. */
   readonly kind: "Complete";
   /** The immutable consistency anchor shared by every consumed page. */
@@ -142,17 +103,17 @@ export interface CompletePageResult<Item, Anchor> {
   readonly items: readonly Item[];
 }
 
-/** A diagnostic query outcome that preserves but does not promote partial items. */
+/** A query that ended with a diagnostic. The result includes the items received so far and is incomplete. */
 export interface PartialPageResult<Item, Anchor> {
-  readonly cut?: readonly unknown[];
-  readonly folded_from?: readonly unknown[];
+  readonly cut?: ObservationCut;
+  readonly folded_from?: ObservationCut;
   /** The diagnostic-completion discriminant. */
   readonly kind: "Partial";
   /** The immutable consistency anchor shared by every accepted page. */
   readonly anchor: Anchor;
   /** Ordered items received before diagnostic termination. */
   readonly items: readonly Item[];
-  /** The terminal diagnostic; callers must issue a fresh query to obtain completeness. */
+  /** The diagnostic that ended the query. To obtain a complete result, issue a new query. */
   readonly diagnostic: Diagnostic;
 }
 
@@ -165,20 +126,20 @@ export interface PageStream<Item, Anchor> extends AsyncIterable<QueryPage<Item, 
   readonly correlation: CorrelationId;
   /** The first page's anchor, shared by the entire stream. */
   readonly anchor: Anchor;
-  /** Consumes through the explicit terminal page without converting partial output into complete output. */
+  /** Reads through the terminal page and reports whether the result is complete or partial. */
   collect(): Promise<PageOutcome<Item, Anchor>>;
 }
 
-/** A typed query call; cursor-paged registrations require an explicit positive page bound. */
+/** A typed query call. For cursor paging, supply a positive page limit. */
 export type QueryCall<Args, Item, Anchor, Paging extends QueryPaging> = Paging extends "cursor"
   ? {
       /** The feature-owned typed registration descriptor. */
       readonly descriptor: QueryDescriptor<Args, Item, Anchor, Paging>;
       /** First-order registered arguments. */
       readonly args: Args;
-      readonly since?: readonly unknown[];
-      readonly upto?: readonly unknown[];
-      /** Explicit page bound; no fixed client-side default is hidden here. */
+      readonly since?: ObservationCut;
+      readonly upto?: ObservationCut;
+      /** Required page limit. The client has no default. */
       readonly limit: PositiveInteger;
     }
   : {
@@ -186,16 +147,16 @@ export type QueryCall<Args, Item, Anchor, Paging extends QueryPaging> = Paging e
       readonly descriptor: QueryDescriptor<Args, Item, Anchor, Paging>;
       /** First-order registered arguments. */
       readonly args: Args;
-      readonly since?: readonly unknown[];
-      readonly upto?: readonly unknown[];
+      readonly since?: ObservationCut;
+      readonly upto?: ObservationCut;
     };
 
-/** Extracts the accepted stream type produced by a typed query call. */
+/** The `Result` for a `QueryCall` carries its page stream or a rejection. Other inputs yield `never`. */
 export type QueryCallResult<C> = C extends QueryCall<infer _Args, infer Item, infer Anchor, infer _Paging>
   ? Result<PageStream<Item, Anchor>>
   : never;
 
-/** Query-partition access that never hides anchors, page bounds, or terminal markers. */
+/** Query operations that expose anchors, page limits, and terminal markers. */
 export interface QueryPartition {
   /** Opens one finite query stream from a feature-owned descriptor. */
   open<Args, Item, Anchor, Paging extends QueryPaging>(
@@ -239,23 +200,23 @@ export interface SubscriptionHandle<Anchor> {
   unsubscribe(): Promise<Result<{ readonly subscription: CorrelationId }>>;
 }
 
-/** An accepted lossless subscription; it intentionally exposes no credit operation. */
+/** An accepted lossless subscription. Its handle has no credit operation. */
 export interface LosslessSubscription<Payload, Anchor> extends SubscriptionHandle<Anchor>, AsyncIterable<LosslessSubscriptionEvent<Payload, Anchor>> {
   /** The server-selected delivery discipline. */
   readonly discipline: "lossless";
 }
 
-/** An accepted conflated subscription with visible folded-frame accounting. */
+/** An accepted conflated subscription. Each data frame reports how many pending values it replaced in its slot. */
 export interface ConflatedSubscription<Payload, Anchor> extends SubscriptionHandle<Anchor>, AsyncIterable<ConflatedSubscriptionEvent<Payload, Anchor>> {
   /** The server-selected delivery discipline. */
   readonly discipline: "conflated";
 }
 
-/** An accepted credit subscription whose consumer explicitly grants processed capacity. */
+/** An accepted credit subscription. The consumer grants credit as it processes frames. */
 export interface CreditSubscription<Payload, Anchor> extends SubscriptionHandle<Anchor>, AsyncIterable<CreditSubscriptionEvent<Payload, Anchor>> {
   /** The server-selected delivery discipline. */
   readonly discipline: "credit";
-  /** Adds a positive frame count without enabling hidden automatic replenishment. */
+  /** Grants credit for a positive number of frames. The consumer must replenish credit explicitly. */
   grant(amount: PositiveInteger): Promise<Result<{ readonly pending_after: import("@circular/protocol/actor-query").CircularUInt }>>;
 }
 
@@ -274,7 +235,7 @@ export interface SubscriptionCall<Args, Payload, Anchor, Discipline extends "los
   readonly args: Args;
 }
 
-/** Extracts the accepted handle type produced by a typed subscription call. */
+/** The `Result` for a `SubscriptionCall` carries its discipline-specific handle or a rejection. Other inputs yield `never`. */
 export type SubscriptionCallResult<C> = C extends SubscriptionCall<
   infer _Args,
   infer Payload,
@@ -305,6 +266,8 @@ export interface SubscriptionPartition {
 export interface InteractionPartitions {
   /** Injects one event through a declared export request role. */
   inject(request: InjectRequest): Promise<Result<InjectionAccepted>>;
+  typeKeys(request: TypeKeysRequest): Promise<Result<InjectionAccepted>>;
+  resizeTerminal(request: ResizeTerminalRequest): Promise<Result<InjectionAccepted>>;
   /** Sends only event-injection envelopes and preserves one result per request. */
   batchInjections(requests: NonEmptyReadonlyArray<InjectRequest>): Promise<readonly Result<InjectionAccepted>[]>;
   /** Commits one terminal decision for a pending durable approval item. */
@@ -319,11 +282,12 @@ export interface InteractionPartitions {
 
 /** The accepted authoring-snapshot query arguments. */
 export interface AuthoringSnapshotArguments {
+  readonly declaration_revision?: import("@circular/protocol").CircularUInt;
   /** User canvas or authored descendant scope to reconstruct. */
   readonly scope: import("@circular/protocol").ScopeId;
 }
 
-/** The protocol-owned typed descriptor for compacted current-state reconstruction. */
+/** The protocol's typed query descriptor for reconstructing the current authored state from compacted declarations. */
 export declare const authoringSnapshot: QueryDescriptor<
   AuthoringSnapshotArguments,
   ReconstructiveDeclarationCommand<RelativeAddressDomain>,
@@ -331,7 +295,7 @@ export declare const authoringSnapshot: QueryDescriptor<
   "cursor"
 >;
 
-/** The protocol-owned credit-controlled target that continues accepted commits after a snapshot cursor. */
+/** The protocol's credit-controlled subscription to accepted commits after a snapshot cursor. */
 export declare const authoringCommits: SubscriptionDescriptor<
   AuthoringCommitArguments,
   AuthoringCommitFrame,
@@ -341,24 +305,23 @@ export declare const authoringCommits: SubscriptionDescriptor<
 
 /** An established session whose properties are the server-confirmed values, never the requested proposal. */
 export interface Session {
+  readonly target: SessionTarget;
   /** Engine-issued identity used only where records or payloads need to name this session. */
   readonly id: SessionId;
   /** Roles actually established by the server. */
   readonly roles: ReadonlySet<SessionRole>;
   /** Trust actually established from the transport channel. */
   readonly trust: TransportTrust;
-  /** Per-partition feature meet fixed for this session's lifetime. */
+  /** The features negotiated for each partition. They stay fixed for the session. */
   readonly features: FeatureSet;
   readonly token: SessionToken;
-  /** Existing declaration epoch messages. */
-  readonly declarations: DeclarationPartition;
   /** Registered finite state and record queries. */
   readonly queries: QueryPartition;
   /** Registered live target subscriptions. */
   readonly subscriptions: SubscriptionPartition;
   /** Export injection and durable ledger transitions. */
   readonly interactions: InteractionPartitions;
-  /** Settled replay-control operations and descriptors. */
+  /** Replay-control operations and descriptors. */
   readonly replay: ReplayPartition;
   /** Gracefully closes this session and resolves every live request and subscription. */
   close(command?: Goodbye): Promise<void>;
@@ -370,49 +333,57 @@ export type { Accepted };
 /** Re-exports the normal structured rejection value for client-only consumers. */
 export type { Rejected };
 
-export declare const reasons: Readonly<{ RevisionConflict: 26 }>;
+export declare const reasons: Readonly<{ RevisionConflict: Extract<(typeof RejectionReason)[number], { name: "RevisionConflict" }>["codes"]["Declaration"] }>;
 
 /** Re-exports the normal result channel for client-only consumers. */
 export type { Result };
 
-/** Re-exports authoring commit metadata used by optimistic commit-cursor absorption. */
-export type { AcceptedCommitMetadata };
+/** Metadata for accepted commits in the authoring feed and in session edit replies. */
+export type { AcceptedCommitMetadata, EditAnswerMetadata };
 
-/** Re-exports current authoring revision values used as mandatory mutation baselines. */
+/** The authoring revision an edit can supply as a precondition. */
 export type { CurrentAuthoringRevision };
 
-/** Re-exports the pinned environment used as the second mandatory mutation baseline. */
+/** The environment the daemon checks for every edit. */
 export type { AuthoringEnvironment };
 
 /** Re-exports the accepted absolute command type used by commit feeds. */
 export type AcceptedDeclarationCommand = DeclarationContentCommand<AbsoluteAddressDomain>;
 
-export { adaptAuthoringSession, actorCatalog, actorCreateAdmission, actorCreateInputs, authoringActorPorts } from './authoring-adapter.js';
+export { actorCatalog, actorCreateAdmission, actorCreateInputs, authoringActorPorts, authoringEditAdmission } from './authoring-adapter.js';
 
 export declare const actorEvents: typeof import('../../protocol/src/internal/record-values.js').recordRegistrations['actor.events']['query'];
+/** Last recorded emission per actor, sharing actor.events rows, anchor and cut. */
+export declare const actorLatestEmissions: typeof import('../../protocol/src/internal/record-values.js').recordRegistrations['actor.latest-emissions']['query'];
+export { actorLatestEmissionsPageFromValue } from '../../protocol/src/internal/record-values.js';
 export declare const actorEventsSubscription: typeof import('../../protocol/src/internal/record-values.js').recordRegistrations['actor.events']['subscription'];
 export declare const records: typeof import('../../protocol/src/internal/record-values.js').recordRegistrations['records']['query'];
 export declare const recordsSubscription: typeof import('../../protocol/src/internal/record-values.js').recordRegistrations['records']['subscription'];
 
 /**
- * Reads retained and live records until the first System ActivationOutcome,
- * RevisionAdoptionOutcome or RecoveryOutcome whose revision is at or after `revision`, the
- * accepted commit's metadata.cursor (not its authoringAfter digest). `adopted` means that
- * outcome's revision stands; `failed` carries its code and is not retried. Both return the
- * outcome's own revision. No polling or runtime deadline. Session failure or subscription
- * termination returns `closed` with its existing code and reason and the requested revision;
- * every exit releases the subscription.
+ * Pass the accepted edit's `value.metadata` or the authoring host's `result.commit`.
+ * The records subscription starts just after the edit's acceptance record.
+ * The first ActivationOutcome, RevisionAdoptionOutcome or RecoveryOutcome at or after `commit.cursor` supplies the result.
+ * A recorded outcome carries its own revision.
+ * A failed outcome also carries its failure code.
+ * Root failure codes 23 and 38 return `failed` with the requested revision.
+ * Other session failures and subscription endings return `closed` with the code, reason and requested revision.
+ * If the cursor position is no longer retained, the subscription ends with `ResetRequired` and the result is `closed`.
+ * The wait uses no polling or deadline.
+ * It releases its subscription when it returns.
  */
-export declare function waitForAdoption(session: Pick<OwnerLocalSession, 'hold'>, revision: bigint): Promise<
+export declare function waitForAdoption(session: Pick<PipelineSession, 'established' | 'hold'>, commit: EditAnswerMetadata): Promise<
   | { readonly status: 'adopted'; readonly revision: bigint; readonly code: null }
-  | { readonly status: 'failed'; readonly revision: bigint; readonly code: 22 | 24 | 30 }
+  | { readonly status: 'failed'; readonly revision: bigint; readonly code:
+      | NonNullable<Extract<RecordsItem['system'], { revision: ObservationUInt; code: unknown }>['code']>
+      | Extract<(typeof RejectionReason)[number], { name: "ArrivalRecorderStopped" | "PipelineUnavailable" }>["codes"]["Subscription"] }
   | { readonly status: 'closed'; readonly revision: bigint; readonly code: string | number; readonly reason: string }
 >;
 
 export type ObservationUInt = import('@circular/protocol/actor-query').CircularUInt;
 export type ObservationScope = readonly unknown[];
 export type ObservationActor = { readonly scope: ObservationScope; readonly local: string };
-export type ObservationCut = readonly { readonly actor: unknown; readonly index: bigint }[];
+export type ObservationCut = import("@circular/protocol").ReplayCut;
 export interface ObservationPage<Item, Anchor = unknown> {
   readonly anchor: Anchor;
   readonly items: readonly Item[];
@@ -421,21 +392,44 @@ export interface ObservationPage<Item, Anchor = unknown> {
   readonly folded_from?: ObservationCut;
   readonly reached?: { readonly revision_epoch: ObservationUInt; readonly cut: ObservationCut };
 }
+/** Daemon operating defaults; this page contains no actor rows. */
 export interface DaemonHealthAnchor {
   readonly version: ObservationUInt;
-  readonly lifecycle: 'running' | 'stopped' | 'activation_failed' | 'revision_adoption_failed'
-    | 'recovery_failed' | null;
+  readonly config_defaults: readonly { readonly key: string; readonly value: ObservationUInt }[];
+}
+export type DaemonHealthItem = never;
+export type DaemonHealthPage = ObservationPage<DaemonHealthItem, DaemonHealthAnchor>;
+export declare function daemonHealthPageFromValue(value: unknown): DaemonHealthPage;
+export declare const daemonHealth: QueryDescriptor<null, DaemonHealthItem, DaemonHealthAnchor, 'none'>;
+
+export interface PipelineHealthAnchor {
+  readonly project: Uint8Array;
+  readonly execution: 'standing' | 'failed' | 'retiring' | 'retired';
+  readonly version: ObservationUInt;
+  readonly lifecycle: (typeof LifecycleWord)[number]["as_str"] | null;
+  /** The plan revision applied by the live System.
+   * It is null for a bounded read or when no live System has an applied revision. */
+  readonly plan_revision: ObservationUInt | null;
+  readonly pause: { readonly force: boolean } | null;
   readonly storage: ObservationUInt | null;
+  /** The root owner's unrecorded failure cause, in family.arm form. It has no associated configuration slot. */
+  readonly storage_detail: { readonly code: string; readonly slot: null } | null;
   readonly dead_letter: import('../../protocol/src/internal/record-values.js').RecordStamp | null;
   /**
-   * The latest recorded stream start or restart's wall clock (`wall_ms`, Unix ms) and the
-   * run-clock coordinate of that record (`at_ms`, the axis `observed_at_ms`·`at_ms`·`since_ms`
-   * use). A run-clock time `t >= at_ms` is at wall time `wall_ms + (t - at_ms)`; an earlier time
-   * belongs to an earlier lifetime this pair cannot place. The lifetime that opened the stream
-   * has its start record's pair; `null` before the stream exists.
+   * One clock pair for each recorded stream start or restart, in ascending `at_ms` order. `wall_ms`
+   * is Unix time in milliseconds. `at_ms` is the same instant on the run clock used by
+   * `observed_at_ms`, `at_ms`, and `since_ms`. From this pair's `at_ms` up to but excluding the
+   * next pair's, run-clock time `t` corresponds to wall time `wall_ms + (t - at_ms)`. The first
+   * pair comes from the record that opened the stream. A lens or bounded read includes only pairs
+   * within its bound. The list is empty before the stream exists.
    */
-  readonly wall_clock: { readonly at_ms: ObservationUInt; readonly wall_ms: ObservationUInt } | null;
-  readonly config_defaults: readonly { readonly key: string; readonly value: ObservationUInt }[];
+  readonly wall_clocks: readonly { readonly at_ms: ObservationUInt; readonly wall_ms: ObservationUInt }[];
+  /** The arrival journal records crossings of its storage ceilings without refusing input. `ceiling` is
+   * `null` when the recorded health state shows no active crossing, including after usage returns within
+   * the limits. Otherwise, `code` names every ceiling crossed as `journal.<arm>`, and `record` is the
+   * one-based record ordinal. `usage` reports the daemon's current journal measurements. The configured
+   * limits are `arrivals_max_mib` for `bytes`, `arrivals_max_records` for `records`, and `total_max_mib`
+   * for `file_bytes`. It is `null` if the daemon holds no arrival journal. */
   readonly journal: {
     readonly ceiling: { readonly code: string; readonly record: ObservationUInt; readonly since_ms: ObservationUInt } | null;
     readonly usage: Readonly<Record<
@@ -443,62 +437,88 @@ export interface DaemonHealthAnchor {
       ObservationUInt>> | null;
   };
 }
-export type DaemonHealthItem = {
+export type PipelineHealthItem = {
   readonly actor: ObservationActor;
-  readonly reason: (typeof ActorHealthReasonCode)[number] | null;
+  readonly reason: (typeof ActorHealthReasonCode)[number]["as_str"] | null;
   /** One-based arrival-journal record ordinal, not a commit or a time coordinate. */
   readonly record: ObservationUInt;
   readonly since_ms: ObservationUInt;
+  /** Inlet depths sampled at this recorded health transition. An absent field means there was no
+   * sample. An empty array means there were no wires to measure, and a depth of zero means the
+   * inlet was empty. Replay does not interpolate these samples to a later cut. Each wire uses the
+   * existing EdgeId representation. */
+  readonly mailbox_depths?: ReadonlyArray<{ readonly edge: unknown; readonly depth: ObservationUInt }>;
+  /** The code names the recorded problem as `<family>.<arm>`. The slot identifies the affected
+   * field or position, or is null when the code applies to the whole value. A row with no reason has no detail. */
   readonly detail: { readonly code: string; readonly slot: string | null } | null;
 } & (
   | { readonly state: (typeof ActorHealthState)[number]; readonly recorded?: undefined }
   | { readonly state: 'not_standing'; readonly recorded: (typeof ActorHealthState)[number] }
 );
-export type DaemonHealthPage = ObservationPage<DaemonHealthItem, DaemonHealthAnchor>;
-/** Reads a `daemon.health` answer: its anchor and rows as recorded, each row read against the anchor's
- * `lifecycle` word (see `DaemonHealthItem`). This is the one place that reading is made; the canvas reads
- * health through it. */
-export declare function daemonHealthPageFromValue(value: unknown): DaemonHealthPage;
-export declare const daemonHealth: QueryDescriptor<null, DaemonHealthItem, DaemonHealthAnchor, 'none'>;
+export type PipelineHealthPage = ObservationPage<PipelineHealthItem, PipelineHealthAnchor>;
+/** Reads the recorded anchor and rows from a `pipeline.health` response. It interprets each row
+ * using the anchor's `lifecycle` word (see `PipelineHealthItem`). The canvas uses this same reader. */
+export declare function pipelineHealthPageFromValue(value: unknown): PipelineHealthPage;
+export declare const pipelineHealth: QueryDescriptor<null, PipelineHealthItem, PipelineHealthAnchor, 'none'>;
 
-export interface TimelineItem {
-  readonly at_ms: bigint;
-  readonly stream: bigint;
-  readonly cut: ObservationCut;
-  readonly revision_epoch: ObservationUInt;
+export interface PipelineRootItem {
+  readonly project: Uint8Array | null;
+  /** The site's directory name, 64 lowercase hex digits, when `project` is `null`. */
+  readonly site: string | null;
+  /** The pipeline's last recorded name (`renamePipeline`), or `null` for none. Names need not be
+   * unique. A row without `project` has no name. */
+  readonly name: string | null;
+  readonly lifecycle: PipelineHealthAnchor['lifecycle'];
+  readonly pause: PipelineHealthAnchor['pause'];
+  readonly execution: 'opening' | PipelineHealthAnchor['execution'];
+  /** System lists the actors it knows are not standing. An empty list means it knows of none.
+   * A null value means System has supplied no list for this root. */
+  readonly unstood: readonly ObservationActor[] | null;
+  readonly failure: ObservationUInt | null;
+  readonly failure_detail: PipelineHealthAnchor['storage_detail'];
 }
-export interface TimelineAnchor {
-  readonly epoch_plans: readonly [1n, {
-    readonly latest_revision_epoch: ObservationUInt; readonly source_checkpoints: ObservationUInt;
-  }] | readonly [2n, { readonly reason: string }];
-}
-export type TimelinePage = ObservationPage<TimelineItem, TimelineAnchor>;
-export declare function timelinePageFromValue(value: unknown): TimelinePage;
-export declare const timeline: QueryDescriptor<null, TimelineItem, TimelineAnchor, 'cursor'>;
+export type PipelineRootsPage = ObservationPage<PipelineRootItem, null>;
+export declare const pipelineRoots: QueryDescriptor<null, PipelineRootItem, null, 'none'>;
+export declare const pipelineRootsSubscription: SubscriptionDescriptor<null, PipelineRootItem, null, 'credit'>;
+export declare function pipelineRootsPageFromValue(value: unknown): PipelineRootsPage;
 
 export type RecordsCursor = import('../../protocol/src/internal/record-values.js').RecordsCursor;
 export interface RecordsItem {
+  /** The actor event carries the same body or unreadable detail as its `actor.events` row. */
+  readonly actor_event?: ActorEventsItem;
   readonly cursor: RecordsCursor;
   /** Recorded observation bucket in milliseconds, present only on observation records.
    * UInt values beyond Number.MAX_SAFE_INTEGER are rejected rather than rounded. */
   readonly observationBucket?: number;
+  /** Present only on a stream start or restart. `atMs` is the time on that lifetime's run clock,
+   * which `observed_at_ms` also uses. `wallMs` is Unix time in milliseconds at the same instant.
+   * Within that lifetime, a run-clock time `t >= atMs` corresponds to wall time
+   * `wallMs + (t - atMs)`. Values beyond Number.MAX_SAFE_INTEGER are rejected to avoid rounding. */
+  readonly wallClock?: { readonly atMs: number; readonly wallMs: number };
   readonly reached?: ObservationPage<never>['reached'];
-  /** ProductRecordCodec bytes, including Pipeline System observations 41–45. */
-  readonly fact: Uint8Array;
-  /** Kernel-decoded System observation, also present on records subscription items. */
+  /** ProductRecordCodec bytes, including System and Edit records. */
+  readonly fact?: Uint8Array;
+  readonly approval?: Pick<RuntimeApprovalItem, 'item' | 'emitter' | 'target_effect' | 'cause'>;
+  /** Daemon-decoded Pipeline observations and questions, and Edit requests, answers and
+   * dispositions, also present on records subscription items. */
   readonly system?: import('../../protocol/src/internal/record-values.js').RecordsItem['system'];
 }
 export type RecordsPage = ObservationPage<RecordsItem>;
-/** Inherits the recorded `at` and `causal_parents` stamps with their wire spelling, and on effect
- * outcome rows the recorded `approval` decision and `ticket` use. A ticket use shows
- * only after the target's result is recorded. */
-export interface ActorEventsItem extends WireActorEventsItem {
+/** The scan preserves the recorded origin kind and external-origin bytes.
+ * Each arrival carries its body or the reason its body could not be read. */
+export type ArrivalScanItem = ReturnType<typeof import('../../protocol/src/internal/record-values.js').arrivalScanItemFromValue>;
+/** Includes the recorded envelope `result` and the `at` and `causal_parents` stamps. A readable effect
+ * outcome can include an approval decision or ticket use. Ticket use appears after the target's
+ * result has been recorded. An arrival or emission with an unreadable body carries the error in `body_unreadable`. */
+export type ActorEventsItem = WireActorEventsItem & {
   readonly actor: ObservationActor;
   readonly index: bigint;
   readonly observed_at_ms: bigint;
-  readonly body: unknown;
   readonly edge?: unknown;
-}
+} & (
+  | { readonly body: Exclude<WireActorEventsItem['body'], undefined> }
+  | Extract<WireActorEventsItem, { readonly body_unreadable: NonNullable<PipelineHealthItem['detail']> }>
+);
 import type { ActorEventsItem as WireActorEventsItem, RecordStamp } from '../../protocol/src/internal/record-values.js';
 export type ActorEventsPage = ObservationPage<ActorEventsItem>;
 export declare function recordsPageFromValue(value: unknown): RecordsPage;
@@ -507,8 +527,8 @@ export declare function actorEventsPageFromValue(value: unknown): ActorEventsPag
 export type ActorEventParent =
   /** The one given row that carried the event this stamp names. */
   | { readonly stamp: RecordStamp; readonly status: 'found'; readonly row: ActorEventsItem }
-  /** No given row carried it. The answer is over the rows given; this function reads nothing more.
-   * A `_lifecycle` row's parent is the record that minted its cell, which is no actor.events row. */
+  /** None of the supplied rows carries the event. The lookup uses only those rows. The parent of a
+   * `_lifecycle` row is the record that created its cell. That record is outside actor.events. */
   | { readonly stamp: RecordStamp; readonly status: 'absent'; readonly code: 'not_in_rows' }
   /** Recorded fields do not pick one row, so none is named; `candidates` are the given rows they allow.
    * `emission_arrived_twice`: the sending actor recorded two arrivals of the emission
@@ -517,8 +537,9 @@ export type ActorEventParent =
    * emission, so nothing recorded says which arrival of it is meant.
    * `stamp_shared`: a given row's `at` is the stamp and another given row also carries
    * it, or a given row carries a `_lifecycle` row's parent (a record, never a row), so two events
-   * were issued the same stamp. `candidates` are every given row that carries it; the event the
-   * stamp names may be none of them. */
+   * were issued the same stamp.
+   * For `stamp_shared`, `candidates` includes the supplied rows that carry the stamp, restricted to the
+   * sending actor when it is known. The event named by the stamp may be absent from those rows. */
   | {
       readonly stamp: RecordStamp; readonly status: 'undecidable';
       readonly code: 'emission_arrived_twice' | 'no_sending_end' | 'stamp_shared';
@@ -529,17 +550,26 @@ export declare function actorEventParents(row: ActorEventsItem, rows: readonly A
   | { readonly status: 'unknown' };
 
 /** Four-component effect key owned by approval_payload.rs, retained without reinterpretation. */
-export type ApprovalEffectKey = readonly [unknown, unknown, unknown, unknown];
-export interface RuntimeApprovalItem {
-  readonly item: ApprovalEffectKey;
-  readonly emitter: 3n | 4n | readonly [1n, ObservationScope, string] | readonly [2n, ObservationScope, Uint8Array];
-  readonly target_effect: ApprovalEffectKey;
+import type { ApprovalOpening } from '../../protocol/src/internal/record-values.js';
+export type ApprovalEffectKey = ApprovalOpening['item'];
+import type { ApprovalSummary, ApprovalUnavailable } from '../../protocol/src/internal/approval-summary.js';
+export type { ApprovalEffect, ApprovalToolOutcome, ApprovalSummary } from '../../protocol/src/internal/approval-summary.js';
+export interface RuntimeApprovalItem extends ApprovalOpening {
+  readonly project: Uint8Array;
   readonly state: 1n | readonly [2n, ApprovalEffectKey, ApprovalEffectKey];
-  readonly summary: readonly [2n, 1n];
-  /** The recorded arrival that called this request: the emitter's own `actor.events` row
-   * `{actor, index}` (also a `since` cut component for that actor). Its body is the call.
-   * `null` when the queue records no arrivals. */
-  readonly cause: { readonly actor: ObservationActor; readonly index: bigint } | null;
+  readonly summary: ApprovalSummary;
+  /** Edit approvals carry the recorded widenings or their unavailability reason. Effect approvals carry null. */
+  readonly widenings: null | ApprovalUnavailable | readonly [4n, readonly {
+    readonly command: ObservationUInt;
+    readonly actor: string;
+    readonly template: string | null;
+    readonly capability: string;
+    readonly at: ActorCreateInputPath;
+    readonly range: null | string | readonly string[] | ApprovalUnavailable
+      | { readonly targets: readonly string[]; readonly egress: readonly string[] };
+  }[]];
+  /** The requesting agent's Edit approval path when its policy requires approval, otherwise null. */
+  readonly approval_path: ActorCreateInputPath | null;
 }
 export interface RuntimeApprovalsAnchor {
   readonly producer: 1n | readonly [2n, 1n];
@@ -547,15 +577,16 @@ export interface RuntimeApprovalsAnchor {
 }
 export type RuntimeApprovalsPage = ObservationPage<RuntimeApprovalItem, RuntimeApprovalsAnchor>;
 export declare function runtimeApprovalsPageFromValue(value: unknown): RuntimeApprovalsPage;
-export declare const runtimeApprovals: QueryDescriptor<null, RuntimeApprovalItem, RuntimeApprovalsAnchor, 'none'>;
+export declare const runtimeApprovals: QueryDescriptor<null, RuntimeApprovalItem, RuntimeApprovalsAnchor, 'cursor'>;
 export interface QueryCatalogAnchor {
   readonly preprocess: readonly {
     readonly kind: import('@circular/protocol').PreprocessStep['kind'];
+    readonly draft: import('@circular/protocol').CircularRecord;
     readonly slots: readonly import('@circular/protocol').CircularValue[];
   }[];
   readonly queries: readonly string[];
 }
-/** Items are the per-registration descriptors; the canon does not spell their fields. */
+/** Each item describes one registration. The canonical format leaves the descriptor fields unspecified. */
 export type QueryCatalogPage = ObservationPage<unknown, QueryCatalogAnchor>;
 export declare function queryCatalogPageFromValue(value: unknown): QueryCatalogPage;
 export declare const deadLetters: QueryDescriptor<null, import('@circular/protocol').DeadLetterItem, null, 'cursor'>;
@@ -565,71 +596,268 @@ export declare const instanceTransitions: QueryDescriptor<null, unknown, null, '
 export type InstanceTransitionsPage = ObservationPage<unknown, null>;
 export declare function instanceTransitionsPageFromValue(value: unknown): InstanceTransitionsPage;
 export declare const queryCatalog: QueryDescriptor<null, unknown, QueryCatalogAnchor, 'none'>;
-/** `agent.harness-candidates` row: one declared harness adapter and where the daemon found its
- * program. `found` is the first of that adapter's declared install candidates a bind would accept
- * when the query was answered (an absolute path), or `null` when none is. */
+export interface HarnessLoginItem {
+  /** Shell command for this program and authentication home, when available. */
+  readonly sign_in: string | null;
+  readonly account: string | null;
+  readonly home: string | null;
+  readonly status: (typeof import('@circular/protocol/tables').HarnessLoginStatus)[number];
+  readonly reason: (typeof import('@circular/protocol/tables').HarnessLoginReason)[number];
+}
+/** Arguments for the three harness queries. Pass `null` to list entries without running sign-in
+ * checks. Each login row then shows `not_checked`. Pass `{login: {budget_ms}}` to run each
+ * adapter's declared check within the turn's environment and boundary. The check may write the
+ * harness's own files in its authentication home. The budget runs from the time of the request. The
+ * query responds when the checks finish, up to `budget_ms` later. If you set `requestTimeoutMs` or
+ * a page-reader timeout, allow more than `budget_ms`. */
+export type HarnessLoginRead = null | { readonly login: { readonly budget_ms: ObservationUInt } };
+/** One `agent.harness-candidates` row describes a declared adapter and where the daemon found its
+ * program. `found` is the absolute path of the first declared install candidate a binding would
+ * accept at query time, or `null` if there is none. `login` reports the sign-in check for that
+ * program with the adapter's default settings. */
 export interface AgentHarnessCandidateItem {
   readonly name: string;
   readonly found: string | null;
+  readonly transports: readonly string[];
+  /** Harness-specific agent config keys this declaration accepts. The daemon uses the same check at commit. */
+  readonly config_keys: readonly string[];
+  readonly settings: readonly {
+    readonly name: string;
+    readonly default: string;
+    readonly choices: readonly { readonly value: string; readonly path: string | null }[];
+  }[];
+  readonly login: readonly HarnessLoginItem[];
+  readonly version?: import("@circular/protocol").HarnessVersion;
 }
-/** `agent.harness-candidates` — Null args, Null anchor, one complete page; one row per declared
- * harness adapter in the daemon's declaration order. The daemon measures its own home and
- * filesystem at the query and does not read PATH. The answer binds nothing: a binding is one
- * `SetAgentHarness` command (`setAgentHarness`), and `agent.harnesses` lists the bindings. */
-export declare const agentHarnessCandidates: QueryDescriptor<null, AgentHarnessCandidateItem, null, 'none'>;
+/** `agent.harness-candidates` returns a single complete page with a Null anchor and one row per
+ * declared adapter, in daemon declaration order. The daemon checks declared locations first, then absolute folders
+ * in the saved harness PATH. The query does not bind a harness. Use `SetAgentHarness`
+ * (`setAgentHarness`) to create a binding and `agent.harnesses` to list bindings. */
+export declare const agentHarnessCandidates: QueryDescriptor<HarnessLoginRead, AgentHarnessCandidateItem, null, 'none'>;
 export type AgentHarnessCandidatesPage = ObservationPage<AgentHarnessCandidateItem, null>;
 export declare function agentHarnessCandidatesPageFromValue(value: unknown): AgentHarnessCandidatesPage;
+/** The selected root's active binding, saved settings, and result of applying a change
+ * asynchronously. An unbound row can still report the result of removing its binding.
+ * `application.request` identifies the saved request for that result. It is `null` for the binding
+ * read when the root opened. Immediately after a save is accepted, both the active binding and the
+ * application result can still refer to an earlier binding. */
 export interface AgentHarnessItem {
+  readonly application: null | {
+    readonly state: 'pending' | 'applied' | 'failed' | 'unavailable';
+    readonly reason: ObservationUInt | null;
+    readonly detail: { readonly code: string; readonly slot: null } | null;
+    readonly request: null | {
+      readonly correlation: ObservationUInt;
+      readonly program: string | null;
+      readonly settings: Readonly<Record<string, string>>;
+      readonly pool: import("@circular/protocol").HarnessPool | null;
+    };
+  };
+  readonly pool: import("@circular/protocol").HarnessPool | null;
+  readonly saved_pool: import("@circular/protocol").HarnessPool | null;
+  readonly settings: Readonly<Record<string, string>>;
+  readonly saved_settings: Readonly<Record<string, string>>;
   readonly name: string;
   readonly program: string | null;
   readonly saved: string | null;
+  /** Sign-in check results for the active binding, or `null` if there is no active binding. */
+  readonly login: readonly HarnessLoginItem[] | null;
+  /** Sign-in check results for the saved binding, or `null` if there is no saved binding. */
+  readonly saved_login: readonly HarnessLoginItem[] | null;
+  readonly version?: import("@circular/protocol").HarnessVersion;
 }
-/** `agent.harnesses` — Null args, one complete page in name order; the anchor is the same rows.
- * The two columns are read separately at the query and are not merged. They differ when a
- * binding was saved before a pipeline stood, when the document was edited by hand while the
- * daemon runs (the daemon reads the document when a pipeline stands), or when the standing System
- * did not take a command's binding. */
-export declare const agentHarnesses: QueryDescriptor<null, AgentHarnessItem, readonly AgentHarnessItem[], 'none'>;
+/** Root-only query: one complete page in name order, with the same rows in the anchor. */
+export declare const agentHarnesses: QueryDescriptor<HarnessLoginRead, AgentHarnessItem, readonly AgentHarnessItem[], 'none'>;
 export type AgentHarnessesPage = ObservationPage<AgentHarnessItem, readonly AgentHarnessItem[]>;
 export declare function agentHarnessesPageFromValue(value: unknown): AgentHarnessesPage;
+
+type ActorAccessDecisionName = (typeof import('@circular/protocol/tables').ProductCapabilityDecision)[number]['name'];
+type ActorAccessDecision = {
+  [Kind in ActorAccessDecisionName]: Kind extends 'Denied'
+    ? { readonly kind: Kind; readonly reason: string }
+    : { readonly kind: Kind };
+}[ActorAccessDecisionName];
+interface ActorAccessItem {
+  readonly actor: { readonly arm: 'absolute'; readonly value: ObservationActor };
+  readonly requirements: readonly {
+    readonly capability: string;
+    readonly condition: (typeof import('@circular/protocol/tables').ProductCapabilityCondition)[number]['name'];
+    readonly authority: (typeof import('@circular/protocol/tables').ProductCapabilityAuthority)[number]['name'];
+    readonly decision: ActorAccessDecision;
+    readonly subject: null | {
+      readonly kind: (typeof import('@circular/protocol/tables').ProductCapabilitySubject)[number]['name'];
+      readonly harness: string;
+    };
+    readonly rule_index: ObservationUInt;
+  }[];
+}
+/** One complete page for an authored scope, anchored by its current authoring revision carrier. */
+export declare const authoringActorAccess: QueryDescriptor<
+  Pick<AuthoringSnapshotArguments, 'scope'>, ActorAccessItem, unknown,
+  Lowercase<(typeof import('@circular/protocol/tables').QueryId)['AuthoringActorAccess']['paging']>
+>;
+/** Reads absolute actor addresses and named capability variants and preserves the validated wire anchor. */
+export declare function authoringActorAccessPageFromValue(value: unknown): ObservationPage<ActorAccessItem> & { readonly terminal: 2n };
+
+/** Daemon settings saved independently of any root's application. */
+export interface DaemonHarnessItem {
+  readonly name: string;
+  readonly saved: string;
+  readonly saved_settings: Readonly<Record<string, string>>;
+  readonly saved_pool: import("@circular/protocol").HarnessPool | null;
+  /** Sign-in check results for the saved binding. */
+  readonly saved_login: readonly HarnessLoginItem[];
+  readonly version?: import("@circular/protocol").HarnessVersion;
+}
+export type DaemonHarnessesPage = ObservationPage<DaemonHarnessItem, { readonly harness_path: string | null }>;
+export declare const daemonHarnesses: QueryDescriptor<HarnessLoginRead, DaemonHarnessItem, DaemonHarnessesPage['anchor'], 'none'>;
+export declare function daemonHarnessesPageFromValue(value: unknown): DaemonHarnessesPage;
+export type AgentTerminalItem = import('@circular/protocol').AgentTerminalItem;
+/** Saved terminal bindings, read on a daemon session with Null args and no paging. */
+export declare const agentTerminals: QueryDescriptor<null, AgentTerminalItem, readonly AgentTerminalItem[], 'none'>;
+export type AgentTerminalsPage = ObservationPage<AgentTerminalItem, readonly AgentTerminalItem[]>;
+export declare function agentTerminalsPageFromValue(value: unknown): AgentTerminalsPage;
 export type SetAgentHarnessResult =
   | readonly [1n, import('@circular/protocol').SetAgentHarnessAccepted]
   | readonly [2n, { readonly code: bigint; readonly message: string; readonly hint?: string; readonly at?: unknown }];
-/** Writes one harness binding into the daemon's settings document, or erases it (`program: null`),
- * and hands it to the standing pipeline: an agent that declares the name takes the new executor
- * between turns. The binding is not a declaration and is not recorded in the journal. Requires the
- * Operator role on an owner-local session. */
+/** With `harnessPath`, asks the daemon to refresh the saved PATH for subsequent harness children.
+ * With `name` and `program`, saves one harness binding in the daemon's settings, or removes it when `program: null`. A
+ * standing pipeline receives the change, and an agent that declares that harness name switches
+ * executors between turns. The binding is separate from declarations and has no journal record.
+ * Requires the Operator role on a daemon owner-local session. An accepted result confirms storage
+ * only. Its `changed` field reports whether the requested setting changed. To see whether
+ * a root applied the change, read agentHarnesses. */
 export declare function setAgentHarness(
-  session: Pick<OwnerLocalSession, 'exchange'>,
+  session: Pick<DaemonSession, 'established' | 'exchange'>,
   request: import('@circular/protocol').SetAgentHarnessRequest,
 ): Promise<SetAgentHarnessResult>;
-/** `edge.depths` row: one edge into a standing actor, as that receiving actor measured its own inlet
- * when the daemon asked. `edge` is the edge identity carrier `actor.events` rows use (sending actor and
- * outlet, receiving actor and inlet, ordinal). `depth` counts inputs received on the edge and not yet
- * arrivals — held at the inlet (a declared delay, a closed inlet: pause, a busy effect actor) or waiting
- * to be recorded; it is the same measure an actor-health transition's `mailbox_depths` carries.
- * `queued` counts arrivals of the edge recorded into the actor's mailbox and not yet consumed.
- * `capacity` is the wire's declared capacity, or `null` when the wire declares none. */
+/** Saves or removes a terminal binding on a daemon owner-local Operator session without writing a
+ * journal record. Read the saved bindings with `agent.terminals`. Refusals are returned in
+ * SetAgentHarnessResult. The terminal codes are 6402 for an invalid program path, 6403 for a
+ * program that is not executable, 6412 for a refused declaration, and 1 for an unknown setting.
+ * Transport failures throw. Both declaration and settings require a program. On acceptance,
+ * `changed` reports whether this terminal's row in `[agent]` changed. */
+export declare function setAgentTerminal(
+  session: Pick<DaemonSession, 'established' | 'exchange'>,
+  request: { readonly name: string } & (
+    | { readonly program: string; readonly declaration?: string; readonly settings?: Readonly<Record<string, string>> }
+    | { readonly program: null; readonly declaration?: never; readonly settings?: never }
+  ),
+): Promise<SetAgentHarnessResult>;
+/** `CreatePipeline` returned code 40. The pipeline may have been created. Before retrying, look for
+ * `site` in `pipeline.roots`. Match it against either the row's `site` or the lowercase hexadecimal
+ * representation of its `project`. */
+export interface CreatePipelineUnknown {
+  readonly status: 'unknown';
+  readonly code: bigint;
+  /** The site's name: the issued ProjectId as 64 lowercase hex digits. */
+  readonly site: string;
+  readonly message: string;
+}
+export type CreatePipelineResult =
+  | readonly [1n, import('@circular/protocol').CreatePipelineAccepted]
+  | readonly [2n, { readonly code: bigint; readonly message: string; readonly hint?: string; readonly at?: unknown }]
+  | CreatePipelineUnknown;
+/** Creates a top-level pipeline in this daemon. Requires the Operator role on a daemon owner-local
+ * session. The request has no value. After the send, a TypeError means the response was unreadable,
+ * and a session error means it was lost. In either case the pipeline may have been created. Before
+ * retrying, compare the current `pipeline.roots` list with the one you read before the call. */
+export declare function createPipeline(
+  session: Pick<DaemonSession, 'established' | 'exchange'>,
+): Promise<CreatePipelineResult>;
+export type PipelineTransitionResult =
+  | readonly [1n, import('@circular/protocol').PipelineTransitionAccepted]
+  | readonly [2n, { readonly code: bigint; readonly message: string; readonly hint?: string; readonly at?: unknown }];
+/** Records a name for the session's pipeline. Pass `null` to clear it. Names need not be unique.
+ * Requires the pipeline's root Writer (`[2n, []]`) on a pipeline owner-local session. Code 38 means
+ * the pipeline is retired or unavailable. If the response is lost after sending, the name may
+ * already be recorded. Read `pipeline.roots` before retrying. */
+export declare function renamePipeline(
+  session: Pick<PipelineSession, 'established' | 'exchange'>,
+  name: string | null,
+): Promise<PipelineTransitionResult>;
+/** Retires the session's pipeline, ending execution permanently and retaining its journal. Requires
+ * the pipeline's root Writer on a pipeline owner-local session. After retirement, new sessions have
+ * only the Reader role. Commands are refused with 38 `pipeline.retired` after clean reclamation. If
+ * reclamation failed, they are refused with the failure's own code, 23 or 38 `system.stopped`. If
+ * the response is lost after sending, the pipeline may already be retired. Read `pipeline.roots`
+ * before retrying. */
+export declare function retirePipeline(
+  session: Pick<PipelineSession, 'established' | 'exchange'>,
+): Promise<PipelineTransitionResult>;
+/**
+ * The result of `edit` is either acceptance with commit metadata, a refusal from the daemon, or
+ * `unknown`. The outcome is unknown if the response is not the Edit's `CommandResult`. It is also
+ * unknown if the first response was lost and a single retry with the same `commitId` produced no
+ * readable response. The retry may have lost its response, failed before sending, or had no session
+ * available. For a refusal, `diagnostics[].at` uses the same `{command?, at?}` format as
+ * `authoringEditAdmission`. It gives the refused command's bigint index in `commands` and the
+ * location the daemon reported, or `null` if neither is available. An unknown edit may have
+ * committed or been refused. Its single diagnostic describes what happened to the requests. Before
+ * retrying, look for `commitId` in the authoring-commits feed or check the authoring snapshot for a
+ * revision change.
+ */
+export type EditResult =
+  | Result<{ readonly metadata: EditAnswerMetadata }>
+  | {
+    readonly status: 'unknown';
+    readonly commitId: import('@circular/protocol').CommitId;
+    readonly diagnostics: NonEmptyReadonlyArray<Diagnostic>;
+  };
+/** How `edit` resends an edit whose answer was lost. */
+export interface EditOptions {
+  /**
+   * Opens a fresh session for the single retry when a response is lost because the session ended or
+   * its transport failed. A request timeout does not use this callback. The caller owns and closes
+   * every session the callback opens. Without this callback, a lost response for a reason other
+   * than a timeout leaves the edit `unknown`.
+   */
+  readonly openSession?: () => Promise<PipelineSession>;
+}
+/**
+ * Sends one edit of the authored state under `request.scope` as one `Edit` message and returns the
+ * daemon's answer as a value. When the answer is lost, the same body is sent once more under the same
+ * `commitId` — after the request timer on the same session, after any other loss on the one
+ * `options.openSession` opens; the daemon answers a key it already committed with that commit's first
+ * answer. Resending a rejected edit with the same body and `commitId` returns the same rejection.
+ * Reusing a `commitId` with different content is rejected with code 43 (`IdempotencyConflict`).
+ * A malformed request, or a value the codec or the slot pool refuses, throws before anything is
+ * sent; a refusal of the resend is `unknown`, as the first Edit may have left.
+ * Before injecting, pass the accepted reply's `value.metadata` to `waitForAdoption`.
+ * The daemon checks the environment on every edit. It checks the revision only when the caller supplies `expectedRevision`.
+ */
+export declare function edit(
+  session: PipelineSession,
+  request: import('@circular/protocol').EditRequest,
+  options?: EditOptions,
+): Promise<EditResult>;
+/** One `edge.depths` row reports a standing actor's measurement of an incoming wire at its inlet
+ * when the daemon asked. The `edge` field uses the same identity as `actor.events` rows, with the
+ * sending actor and outlet, receiving actor and inlet, and ordinal. `depth` counts inputs received
+ * on the wire that have not been recorded as arrivals. They may be held at the inlet by a declared
+ * delay, a pause, or a busy effect actor, or they may be waiting to be recorded. An actor-health
+ * transition uses the same measure for `mailbox_depths`. `queued` counts recorded arrivals from
+ * this wire still waiting in the actor's mailbox. `capacity` is the wire's effective capacity. */
 export interface EdgeDepthItem {
   readonly edge: unknown;
   readonly depth: ObservationUInt;
   readonly queued: ObservationUInt;
-  readonly capacity: ObservationUInt | null;
+  readonly capacity: ObservationUInt;
 }
-/** `edge.depths` row for an asked actor that ended before it answered: its name and the daemon's
- * `EndedBeforeAnswering` code. The answer is not silently short of that actor. */
+/** An `edge.depths` row with the name of an actor that ended before it could answer and the daemon's
+ * `EndedBeforeAnswering` code. */
 export interface EdgeDepthEndedItem {
   readonly actor: { readonly local: string; readonly scope: unknown };
   readonly code: ObservationUInt;
 }
-/** `edge.depths` — a credit subscription with Null args. Opening asks every standing actor
- * once; each frame carries one row as an actor answers, so a fast actor's rows arrive while a slow one
- * is still in its turn. The stream ends with reason `Complete` once every asked actor answered or
- * ended; an actor that never answers yields no row and the stream stays open until closed. The
- * answer is the value now and is not recorded: a past cut shows depths only where an actor-health
- * transition recorded them. Opens through `openSubscription`. */
+/** Open `edge.depths` with `openSubscription` using credit and Null args. Opening the subscription
+ * asks each standing actor once. Each frame carries one row as an actor responds, without waiting
+ * for slower actors to finish their turns. The stream ends with `Complete` when all those actors
+ * have answered or ended. An actor that never answers produces no row and keeps the stream open
+ * until it is closed. These measurements are current and are not recorded. A past cut shows depths
+ * only where an actor-health transition recorded them. */
 export declare const edgeDepths: typeof import('../../protocol/src/internal/record-values.js').recordRegistrations['edge.depths']['subscription'];
-/** Reads one `edge.depths` frame payload: an edge row or an ended-actor row. */
+/** Reads the payload of an `edge.depths` frame as either a wire measurement or a row for an actor that ended. */
 export declare function edgeDepthsItemFromValue(value: unknown): EdgeDepthItem | EdgeDepthEndedItem;
 export interface ApprovalDecisionReceipt {
   readonly item: ApprovalEffectKey;
@@ -639,7 +867,13 @@ export interface ApprovalDecisionReceipt {
 export type ApprovalDecisionResult = readonly [1n, ApprovalDecisionReceipt] | readonly [2n, {
   readonly code: bigint; readonly message: string; readonly hint?: string; readonly at?: unknown;
 }];
-export declare function decideApproval(session: Pick<OwnerLocalSession, 'exchange'>, request: {
+export declare function decideApproval(session: Pick<PipelineSession, 'established' | 'exchange'>, request: {
   readonly item: ApprovalEffectKey;
+  /** The row's own `project`. */
+  readonly project: Uint8Array;
   readonly decision: import('@circular/protocol').ApprovalDecision;
 }): Promise<ApprovalDecisionResult>;
+
+/** Read what the actor received from one recorded arrival: its inlet outcomes, or the recorded body itself when the arrival has no preprocessing steps. */
+export declare function arrivalPreprocess(session: PipelineSession, actor: unknown, index: bigint): Promise<import('@circular/protocol').Result<readonly import('@circular/protocol').PreprocessElement[]>>;
+export declare function actorLatestReceived(session: PipelineSession, actor: unknown): Promise<import('@circular/protocol').Result<(import('@circular/protocol').ActorLatestReceivedItem | { readonly arrival: null; readonly elements: readonly [] }) & { readonly edge_arrivals: readonly (readonly [edge: unknown, index: bigint])[] }>>;

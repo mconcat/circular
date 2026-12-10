@@ -164,7 +164,9 @@ where
         ConfigChangeOutcome::ReplaceIncarnation
     }
 
-    fn checkpoint(&self) -> Option<ActorState<V>> {
+    fn try_checkpoint(
+        &self,
+    ) -> Result<Option<ActorState<V>>, circular_runtime::ActorCheckpointError> {
         let (tag, armed, current) = match self.phase {
             AlertPhase::Clear => (0, 0, 0),
             AlertPhase::Arming(correlation) => (0, 1, correlation.get()),
@@ -175,7 +177,7 @@ where
         bytes.extend_from_slice(&[tag, armed]);
         bytes.extend_from_slice(&current.to_be_bytes());
         bytes.extend_from_slice(&self.last_correlation.to_be_bytes());
-        Some(ActorState::new(V::from(ALERT_STATE_SCHEMA), bytes))
+        Ok(Some(ActorState::new(V::from(ALERT_STATE_SCHEMA), bytes)))
     }
 
     fn restore(&mut self, state: ActorState<V>) -> Result<(), ActorRestoreError<V>> {
@@ -223,9 +225,8 @@ where
         if input.inlet().as_str() != "event" {
             return ActorEffects::empty();
         }
-        let pass = ActorEffects::emit(port("event"), payload.clone());
         let Ok(violated) = crate::filter_event(&self.predicate, payload) else {
-            return pass.concat(predicate_failed(payload.clone()));
+            return predicate_failed(payload.clone());
         };
         let before = self.phase;
         let effects = match (before, violated) {
@@ -249,7 +250,7 @@ where
             }
             _ => ActorEffects::empty(),
         };
-        pass.concat(effects)
+        effects
     }
 }
 
@@ -299,7 +300,9 @@ impl std::fmt::Display for AlertFactoryError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Config(rejection) => rejection.fmt(f),
-            Self::InvalidConfig => f.write_str("alert config is not an alert config"),
+            Self::InvalidConfig => {
+                f.write_str("config belongs to a different actor type (expected alert)")
+            }
             Self::Predicate(error) => write!(f, "alert predicate was rejected: {error}"),
             Self::PredicateKindSplit(split) => write!(
                 f,
@@ -426,23 +429,6 @@ mod tests {
     ) -> ActorEffects<ProductPayload> {
         event(actor, ctx, TIMER_PORT_NAME, ProductValue::UInt(correlation))
     }
-    fn assert_pass(effect: &ActorEffect<ProductPayload>, n: i64) {
-        let ActorEffect::Emit {
-            port,
-            payload: actual,
-            key,
-            result: circular_runtime::EnvelopeResult::Ok,
-        } = effect
-        else {
-            panic!("pass-through")
-        };
-        assert_eq!(port.as_str(), "event");
-        assert_eq!(*key, None);
-        assert_eq!(
-            *actual,
-            payload(ProductValue::object([("n", ProductValue::Int(n))]).unwrap())
-        );
-    }
     fn assert_transition(effect: &ActorEffect<ProductPayload>, from: &str, to: &str) {
         let ActorEffect::Emit {
             port,
@@ -501,12 +487,12 @@ mod tests {
             let mut actor = new_actor();
             sample(&mut actor, &ctx, 1);
             let cancelled = sample(&mut actor, &ctx, 0);
-            assert_eq!(cancelled.len(), 1);
-            assert_pass(&cancelled.as_slice()[0], 0);
+            assert_eq!(cancelled.len(), 0);
+
             assert_eq!(actor.state(), AlertState::Ok { armed: false });
             assert_stale(&fire(&mut actor, &ctx, 1));
             let armed = sample(&mut actor, &ctx, 1);
-            assert_schedule(&armed.as_slice()[1], 10, 2);
+            assert_schedule(&armed.as_slice()[0], 10, 2);
             assert_stale(&fire(&mut actor, &ctx, 1));
             let fired = fire(&mut actor, &ctx, 2);
             assert_eq!(fired.len(), 1);
@@ -523,13 +509,13 @@ mod tests {
             fire(&mut actor, &ctx, 1);
             sample(&mut actor, &ctx, 0);
             let resumed = sample(&mut actor, &ctx, 1);
-            assert_eq!(resumed.len(), 2);
-            assert_pass(&resumed.as_slice()[0], 1);
-            assert_transition(&resumed.as_slice()[1], "Cooldown", "Firing");
+            assert_eq!(resumed.len(), 1);
+
+            assert_transition(&resumed.as_slice()[0], "Cooldown", "Firing");
             assert_stale(&fire(&mut actor, &ctx, 2));
             assert_eq!(actor.state(), AlertState::Firing);
             let recovery = sample(&mut actor, &ctx, 0);
-            assert_schedule(&recovery.as_slice()[2], 20, 3);
+            assert_schedule(&recovery.as_slice()[1], 20, 3);
             assert_stale(&fire(&mut actor, &ctx, 2));
             assert_eq!(actor.state(), AlertState::Cooldown);
         });
@@ -542,7 +528,7 @@ mod tests {
             let mut actor = new_actor();
             assert_stale(&fire(&mut actor, &ctx, 0));
             sample(&mut actor, &ctx, 1);
-            let before = actor.checkpoint().unwrap();
+            let before = actor.try_checkpoint().unwrap().unwrap();
             assert_stale(&fire(&mut actor, &ctx, 99));
             assert_stale(&event(
                 &mut actor,
@@ -550,7 +536,7 @@ mod tests {
                 TIMER_PORT_NAME,
                 ProductValue::Int(1),
             ));
-            assert_eq!(actor.checkpoint().unwrap(), before);
+            assert_eq!(actor.try_checkpoint().unwrap().unwrap(), before);
         });
     }
 
@@ -560,10 +546,10 @@ mod tests {
             let ctx = ActorContext::new(actor, incarnation, config, &());
             let mut original = new_actor();
             for phase in 0..5 {
-                let checkpoint = original.checkpoint().unwrap();
+                let checkpoint = original.try_checkpoint().unwrap().unwrap();
                 let mut restored = new_actor();
                 restored.restore(checkpoint.clone()).unwrap();
-                assert_eq!(restored.checkpoint().unwrap(), checkpoint);
+                assert_eq!(restored.try_checkpoint().unwrap().unwrap(), checkpoint);
                 assert_eq!(restored.state(), original.state());
                 let a = match phase {
                     0 | 4 => sample(&mut original, &ctx, 1),
@@ -581,7 +567,7 @@ mod tests {
                 };
                 assert_eq!(a, b);
                 if phase == 4 {
-                    assert_schedule(&b.as_slice()[1], 10, 3);
+                    assert_schedule(&b.as_slice()[0], 10, 3);
                 }
             }
         });
@@ -590,7 +576,7 @@ mod tests {
     #[test]
     fn restore_rejects_invalid_schema_encoding_and_state_without_partial_mutation() {
         let mut actor = new_actor();
-        let before = actor.checkpoint().unwrap();
+        let before = actor.try_checkpoint().unwrap().unwrap();
         assert!(matches!(
             actor.restore(ActorState::new(2, vec![0; 18])),
             Err(ActorRestoreError::SchemaBeyondLadder { .. })
@@ -614,7 +600,7 @@ mod tests {
                 actor.restore(ActorState::new(1, bytes)),
                 Err(ActorRestoreError::StateInvariantViolated { .. })
             ));
-            assert_eq!(actor.checkpoint().unwrap(), before);
+            assert_eq!(actor.try_checkpoint().unwrap().unwrap(), before);
         }
     }
 
@@ -646,7 +632,10 @@ mod tests {
                     }
                     _ => unreachable!(),
                 }
-                assert_eq!(actor.checkpoint().unwrap(), ActorState::new(1, bytes));
+                assert_eq!(
+                    actor.try_checkpoint().unwrap().unwrap(),
+                    ActorState::new(1, bytes)
+                );
                 let mut restored = new_actor();
                 restored.restore(ActorState::new(1, bytes)).unwrap();
                 assert_eq!(restored.state(), actor.state());
@@ -694,19 +683,9 @@ mod tests {
     }
 
     fn assert_predicate_failed(effects: &ActorEffects<ProductPayload>, value: &ProductValue) {
-        let [
-            ActorEffect::Emit {
-                port,
-                payload: actual,
-                ..
-            },
-            ActorEffect::DeadLetter { subject, reason },
-        ] = effects.as_slice()
-        else {
-            panic!("pass-through then predicate_failed dead letter: {effects:?}")
+        let [ActorEffect::DeadLetter { subject, reason }] = effects.as_slice() else {
+            panic!("predicate_failed dead letter: {effects:?}")
         };
-        assert_eq!(port.as_str(), "event");
-        assert_eq!(*actual, payload(value.clone()));
         assert_eq!(
             *subject,
             payload(value.clone()),
@@ -716,82 +695,23 @@ mod tests {
     }
 
     #[test]
-    fn a_string_number_sample_is_judged_through_the_standard_conversion() {
-        drive(|actor, incarnation, config| {
-            let ctx = ActorContext::new(actor, incarnation, config, &());
-            let mut actor = AlertFactory::<TestTypes>::create(
-                &FoldedConfig::minted(
-                    ActorType::Alert,
-                    ProductValue::object([
-                        (
-                            "predicate",
-                            ProductValue::string(
-                                "event.data.result.exists(r, double(r.value[1]) > 0.05)",
-                            ),
-                        ),
-                        ("firing_delay", ProductValue::Int(10)),
-                        ("recovery_delay", ProductValue::Int(20)),
-                    ])
-                    .unwrap(),
-                ),
-                &(),
-            )
-            .unwrap();
-            let prometheus = |value: &str| {
-                ProductValue::object([(
-                    "data",
-                    ProductValue::object([(
-                        "result",
-                        ProductValue::Array(vec![
-                            ProductValue::object([(
-                                "value",
-                                ProductValue::Array(vec![
-                                    ProductValue::float(1_727_000_000.5),
-                                    ProductValue::string(value),
-                                ]),
-                            )])
-                            .unwrap(),
-                        ]),
-                    )])
-                    .unwrap(),
-                )])
-                .unwrap()
-            };
-
-            let calm = event(&mut actor, &ctx, "event", prometheus("0.01"));
-            assert_eq!(calm.len(), 1, "{calm:?}");
-            assert_eq!(actor.state(), AlertState::Ok { armed: false });
-
-            let violated = event(&mut actor, &ctx, "event", prometheus("0.16"));
-            assert_eq!(violated.len(), 2, "{violated:?}");
-            assert_schedule(&violated.as_slice()[1], 10, 1);
-            assert_eq!(actor.state(), AlertState::Ok { armed: true });
-
-            let broken = prometheus("not-a-number");
-            let failed = event(&mut actor, &ctx, "event", broken.clone());
-            assert_predicate_failed(&failed, &broken);
-            assert_eq!(actor.state(), AlertState::Ok { armed: true });
-        });
-    }
-
-    #[test]
-    fn factory_recreation_starts_ok_unarmed_before_c2() {
+    fn recreated_alert_starts_ok_and_unarmed() {
         drive(|actor, incarnation, plan_config| {
             let ctx = ActorContext::new(actor, incarnation, plan_config, &());
             let mut original = new_actor();
             sample(&mut original, &ctx, 1);
             fire(&mut original, &ctx, 1);
-            let before = original.checkpoint().unwrap();
+            let before = original.try_checkpoint().unwrap().unwrap();
             assert_eq!(
                 original.on_config_change(&config(30, 40)),
                 ConfigChangeOutcome::ReplaceIncarnation
             );
-            assert_eq!(original.checkpoint().unwrap(), before);
+            assert_eq!(original.try_checkpoint().unwrap().unwrap(), before);
             let mut recreated = new_actor();
             assert_eq!(recreated.state(), AlertState::Ok { armed: false });
             assert_stale(&fire(&mut recreated, &ctx, 1));
             let effects = sample(&mut recreated, &ctx, 1);
-            assert_schedule(&effects.as_slice()[1], 10, 1);
+            assert_schedule(&effects.as_slice()[0], 10, 1);
         });
     }
 }

@@ -1,20 +1,21 @@
-/** Explicit normalized structural authoring. The surrounding host owns the epoch. */
-import { emitDeclaration } from "./internal.js";
+/** Explicit normalized structural authoring. The surrounding host sends the collected edit. */
+import { circularError, emitDeclaration } from "./internal.js";
 
 /** Authors an exact, already normalized actor value using an SDK constructor's provenance. */
 export function declareActor(constructor, actor, config, flags, actorType) {
   if (typeof constructor !== "function" || typeof actorType !== "string") {
-    throw new TypeError("declareActor requires a resolved catalog constructor and its canonical type");
+    throw circularError("authoring.constructor.arguments-invalid", "declareActor requires a resolved catalog constructor and its canonical type");
   }
-  emitDeclaration({ kind: "UpsertActor", actor, declaration: { actorType, config, flags } });
+  emitDeclaration({ kind: "UpsertActor", actor, declaration: { actorType, config } });
+  setFlags(actor, flags);
 }
 
 export function declareEdge(edge, from, to, ordinal, attrs) {
   emitDeclaration({ kind: "UpsertEdge", edge, declaration: { from, to, ordinal, attrs } });
 }
 
-export function declareScope(scope, role, boundary) {
-  emitDeclaration({ kind: "UpsertScope", scope, declaration: { role, boundary } });
+export function declareScope(scope, role) {
+  emitDeclaration({ kind: "UpsertScope", scope, declaration: { role } });
 }
 
 export function moveToScope(actors, target) {

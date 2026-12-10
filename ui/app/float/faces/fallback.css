@@ -1,0 +1,10 @@
+@import url('./_glyph.css');
+svg.fbk .ring{stroke:var(--panel);opacity:.82}
+svg.fbk .core{fill:var(--panel)}
+svg.fbk[data-live] .core{fill:var(--em-core)}
+svg.fbk[data-failed] .core{fill:var(--k-block)}
+svg.fbk.lod-b .ring,svg.fbk.lod-c .ring,svg.fbk.lod-dot .ring,
+svg.fbk.lod-c .core,svg.fbk.lod-dot .core{display:none}
+.node[data-standing="sunken"] svg.fbk .core{fill:var(--k-block)}
+.node[data-standing="outline"] svg.fbk .ring{stroke:var(--ink2);stroke-dasharray:1.8 1.6;opacity:.65}
+.node[data-standing="outline"] svg.fbk .core{fill:none;stroke:var(--ink2);stroke-width:1px}

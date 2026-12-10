@@ -55,6 +55,7 @@ impl ActorDomain {
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ActorDecl {
+    config_refs: Vec<circular_protocol::declaration_payload::ConfigReference<NamedActorId>>,
     domain: ActorDomain,
     flags: ActorFlags,
     authored_generation: u64,
@@ -73,10 +74,30 @@ impl ActorDecl {
         authored_generation: u64,
     ) -> Self {
         Self {
+            config_refs: Vec::new(),
             domain,
             flags,
             authored_generation,
         }
+    }
+
+    pub fn with_config(mut self, config: Config) -> Self {
+        self.domain.config = config;
+        self
+    }
+
+    pub fn with_config_refs(
+        mut self,
+        references: Vec<circular_protocol::declaration_payload::ConfigReference<NamedActorId>>,
+    ) -> Self {
+        self.config_refs = references;
+        self
+    }
+
+    pub fn config_refs(
+        &self,
+    ) -> &[circular_protocol::declaration_payload::ConfigReference<NamedActorId>] {
+        &self.config_refs
     }
 
     #[must_use]
@@ -123,6 +144,14 @@ impl NonContainerActorDecl {
                 authored_generation,
             )))
         }
+    }
+
+    pub fn with_config_refs(
+        mut self,
+        references: Vec<circular_protocol::declaration_payload::ConfigReference<NamedActorId>>,
+    ) -> Self {
+        self.0 = self.0.with_config_refs(references);
+        self
     }
 
     #[must_use]
@@ -212,6 +241,15 @@ pub struct ContainerActorDecl(ActorDecl);
 
 impl ContainerActorDecl {
     #[must_use]
+    pub fn with_config_refs(
+        mut self,
+        references: Vec<circular_protocol::declaration_payload::ConfigReference<NamedActorId>>,
+    ) -> Self {
+        self.0 = self.0.with_config_refs(references);
+        self
+    }
+
+    #[must_use]
     pub fn pipeline_actor(flags: ActorFlags, generation: u64) -> Self {
         PipelineActorDecl::new_at_generation(flags, generation).into()
     }
@@ -272,6 +310,13 @@ impl Endpoint {
 
 #[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub enum EdgeId {
+    ConfigReference {
+        from: Endpoint,
+        target: NamedActorId,
+        slot: circular_core::FieldPath,
+        /// Producer-local arrival that installed this sender. Assembly uses zero.
+        installed: u64,
+    },
     Declared {
         from: Endpoint,
         to: Endpoint,
@@ -283,6 +328,30 @@ pub enum EdgeId {
 }
 
 impl EdgeId {
+    pub fn config_reference(
+        target: &NamedActorId,
+        reference: &circular_protocol::declaration_payload::ConfigReference<NamedActorId>,
+    ) -> Self {
+        Self::ConfigReference {
+            from: Endpoint::new(
+                reference.from.0.clone(),
+                PortId::try_new(reference.from.1.clone()).expect("admitted reference outlet"),
+            ),
+            target: target.clone(),
+            slot: reference.slot.clone(),
+            installed: 0,
+        }
+    }
+
+    /// The declaration's reference address, before its producer binds the sender.
+    pub fn reference_declaration(&self) -> Self {
+        let mut edge = self.clone();
+        if let Self::ConfigReference { installed, .. } = &mut edge {
+            *installed = 0;
+        }
+        edge
+    }
+
     #[must_use]
     pub fn declared(from: Endpoint, to: Endpoint, ordinal: u16) -> Self {
         Self::Declared { from, to, ordinal }

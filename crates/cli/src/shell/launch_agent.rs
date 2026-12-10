@@ -1121,7 +1121,7 @@ fn validate_owned_regular_file(
         return Err(LaunchAgentIoError::Io {
             operation: LaunchAgentIoOperation::Inspect,
             path: path.to_path_buf(),
-            source: io::Error::new(io::ErrorKind::NotFound, "expected registration file"),
+            source: io::Error::new(io::ErrorKind::NotFound, "registration file is missing"),
         });
     };
     validate_owned_regular_metadata(path, &metadata, user, exact_mode)

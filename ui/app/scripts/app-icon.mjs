@@ -35,6 +35,7 @@ ${markup(`<img alt="Circular" src="data:image/svg+xml;base64,${mark.toString('ba
     ...(transparent ? ['--default-background-color=00000000'] : []),
     '--hide-scrollbars', '--no-first-run', '--no-default-browser-check',
     '--disable-background-networking', `--user-data-dir=${path.join(temporary, `${name}-profile`)}`,
+    '--disable-features=MacAppCodeSignClone',
     pathToFileURL(page).href,
   ], { stdio: 'ignore' });
   const exited = new Promise(resolve => child.once('exit', resolve));

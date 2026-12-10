@@ -11,6 +11,7 @@ pub(crate) fn reason_shape() -> Shape {
         fields: FieldMap::try_new(vec![
             (Name::from_static("code"), Shape::Base(BaseShape::String)),
             (Name::from_static("detail"), Shape::Any),
+            (Name::from_static("body"), Shape::Any),
         ])
         .expect("existing reason fields are distinct"),
         open: false,
@@ -51,7 +52,23 @@ impl<T: ActorTypes<Payload = ProductPayload>> EmittingActor<T, ProductPayload>
                 "err",
                 ProductPayload::new(
                     GroundShape::try_new(reason_shape()).expect("reason shape is ground"),
-                    crate::dead_letter_reason_with_failure_point(reason, failure_point.as_ref()),
+                    {
+                        let value = crate::dead_letter_reason_with_failure_point(
+                            reason,
+                            failure_point.as_ref(),
+                        );
+                        let fields = value.as_object().expect("reason is an object");
+                        circular_core::Value::object(
+                            fields
+                                .iter()
+                                .map(|(key, value)| (key, value.clone()))
+                                .chain(std::iter::once((
+                                    "body",
+                                    input.payload::<T>().value().clone(),
+                                ))),
+                        )
+                        .expect("body is distinct from the reason fields")
+                    },
                 ),
             ),
         };
@@ -84,7 +101,7 @@ impl<T: ActorTypes<Payload = ProductPayload>> circular_runtime::EmittingActorFac
 #[cfg(test)]
 mod tests {
     use super::*;
-    use circular_core::{StreamIdentity, Tick, Value};
+    use circular_core::{StreamIdentity, Value};
     use circular_plan::{
         Config, Generation, GenerationVector, Incarnation, LocalKey, ScopeId, ScopedActorId,
     };
@@ -133,7 +150,11 @@ mod tests {
                 "err",
                 Value::object([
                     ("code", Value::string("processing")),
-                    ("detail", Value::array([Value::uint(3)])),
+                    (
+                        "detail",
+                        Value::array([Value::string("input_out_of_domain")]),
+                    ),
+                    ("body", payload.value().clone()),
                 ])
                 .unwrap(),
             ),
@@ -146,6 +167,7 @@ mod tests {
                 Value::object([
                     ("code", Value::string("destination_gone")),
                     ("detail", Value::Null),
+                    ("body", payload.value().clone()),
                 ])
                 .unwrap(),
             ),
@@ -172,7 +194,7 @@ mod tests {
             };
             assert_eq!(port.as_str(), port_name);
             assert_eq!(output.value(), &expected);
-            assert!(actor.checkpoint().is_none());
+            assert!(actor.try_checkpoint().unwrap().is_none());
         }
     }
 }

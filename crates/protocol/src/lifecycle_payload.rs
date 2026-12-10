@@ -8,18 +8,10 @@ use circular_core::{Ceilings, CodecError, Value, decode, encode};
 
 use crate::declaration_payload::Rejected;
 use crate::wire_value::{arm, decode_arm, unit_arm};
-use crate::{Lifecycle, LifecycleAccepted, LifecycleDomain, PauseMode};
-
-/// Concrete wire-domain identities for lifecycle requests.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct WireLifecycleDomain;
-
-impl LifecycleDomain for WireLifecycleDomain {
-    type AuthoringRevision = Vec<u8>;
-}
+use crate::{Lifecycle, LifecycleAccepted, PauseMode};
 
 /// A decoded stable lifecycle request.
-pub type LifecycleRequest = Lifecycle<WireLifecycleDomain>;
+pub type LifecycleRequest = Lifecycle;
 
 /// A complete lifecycle response.
 #[derive(Clone, Debug, PartialEq)]
@@ -33,9 +25,7 @@ pub enum LifecycleResult {
 pub enum LifecyclePayloadRejection {
     MalformedValue,
     NotObject,
-    MissingField(&'static str),
     UnknownField(String),
-    InvalidAuthoringRevision,
     InvalidResult,
 }
 
@@ -43,23 +33,11 @@ impl LifecycleRequest {
     /// Encodes only the fields owned by the request's envelope verb.
     pub fn encode(&self, ceilings: Ceilings) -> Result<Vec<u8>, CodecError> {
         let value = match self {
-            Self::Resume {
-                expected_authoring_revision,
-            } => Value::object([(
-                "expected_authoring_revision",
-                Value::Bytes(expected_authoring_revision.clone()),
-            )])
-            .expect("one canonical field"),
+            Self::Resume => Value::object([] as [(&str, Value); 0]).expect("empty object"),
             Self::Pause { mode } => {
                 let mut fields = vec![];
                 if let Some(mode) = mode {
-                    fields.push((
-                        "mode",
-                        unit_arm(match mode {
-                            PauseMode::Pause => 1,
-                            PauseMode::ForcePause => 2,
-                        }),
-                    ));
+                    fields.push(("mode", unit_arm(mode.tag())));
                 }
                 Value::object(fields).expect("distinct canonical fields")
             }
@@ -68,25 +46,13 @@ impl LifecycleRequest {
     }
 }
 
-/// Decodes a `Resume` payload. The expected revision is exactly 32 bytes.
+/// Decodes the empty `Resume` payload.
 pub fn decode_resume(
     bytes: &[u8],
     ceilings: Ceilings,
 ) -> Result<LifecycleRequest, LifecyclePayloadRejection> {
-    let mut fields = object(bytes, ceilings)?;
-    let revision = match fields.remove("expected_authoring_revision") {
-        Some(Value::Bytes(revision)) if revision.len() == 32 => revision,
-        Some(_) => return Err(LifecyclePayloadRejection::InvalidAuthoringRevision),
-        None => {
-            return Err(LifecyclePayloadRejection::MissingField(
-                "expected_authoring_revision",
-            ));
-        }
-    };
-    exhausted(fields)?;
-    Ok(Lifecycle::Resume {
-        expected_authoring_revision: revision,
-    })
+    exhausted(object(bytes, ceilings)?)?;
+    Ok(Lifecycle::Resume)
 }
 
 /// Decodes a `Pause` payload for the pipeline served by this state.
@@ -103,11 +69,7 @@ pub fn decode_pause(
             if !arguments.is_empty() {
                 return Err(LifecyclePayloadRejection::MalformedValue);
             }
-            match tag {
-                1 => Ok(PauseMode::Pause),
-                2 => Ok(PauseMode::ForcePause),
-                _ => Err(LifecyclePayloadRejection::MalformedValue),
-            }
+            PauseMode::from_tag(tag).ok_or(LifecyclePayloadRejection::MalformedValue)
         })
         .transpose()?;
     exhausted(fields)?;
@@ -118,8 +80,7 @@ impl LifecycleResult {
     #[must_use]
     pub fn to_value(&self) -> Value {
         match self {
-            Self::Accepted(LifecycleAccepted::Resumed) => arm(1, unit_arm(1)),
-            Self::Accepted(LifecycleAccepted::Paused) => arm(1, unit_arm(2)),
+            Self::Accepted(accepted) => arm(1, unit_arm(accepted.tag())),
             Self::Rejected(rejection) => {
                 crate::declaration_payload::CommandResult::Rejected(rejection.clone()).to_value()
             }
@@ -153,11 +114,9 @@ fn decode_accepted(value: Value) -> Result<LifecycleResult, LifecyclePayloadReje
     if !arguments.is_empty() {
         return Err(LifecyclePayloadRejection::InvalidResult);
     }
-    match tag {
-        1 => Ok(LifecycleResult::Accepted(LifecycleAccepted::Resumed)),
-        2 => Ok(LifecycleResult::Accepted(LifecycleAccepted::Paused)),
-        _ => Err(LifecyclePayloadRejection::InvalidResult),
-    }
+    LifecycleAccepted::from_tag(tag)
+        .map(LifecycleResult::Accepted)
+        .ok_or(LifecyclePayloadRejection::InvalidResult)
 }
 
 fn decode_rejected(value: Value) -> Result<Rejected, LifecyclePayloadRejection> {
@@ -256,6 +215,27 @@ mod tests {
     }
 
     #[test]
+    fn resume_wire_is_empty_and_rejects_authoring_revision() {
+        let bytes = [8, 0, 0, 0, 0];
+        assert_eq!(LifecycleRequest::Resume.encode(CEILINGS).unwrap(), bytes);
+        assert_eq!(
+            decode_resume(&bytes, CEILINGS).unwrap(),
+            LifecycleRequest::Resume
+        );
+        let old = encode(
+            &Value::object([("expected_authoring_revision", Value::Bytes(vec![7; 32]))]).unwrap(),
+            CEILINGS,
+        )
+        .unwrap();
+        assert_eq!(
+            decode_resume(&old, CEILINGS),
+            Err(LifecyclePayloadRejection::UnknownField(
+                "expected_authoring_revision".into()
+            ))
+        );
+    }
+
+    #[test]
     fn lifecycle_result_uses_unit_arms_and_rejects_old_run_results() {
         for (tag, accepted) in [
             (1, LifecycleAccepted::Resumed),
@@ -285,10 +265,7 @@ mod tests {
     #[test]
     fn request_variant_owns_the_matching_stable_verb() {
         assert_eq!(
-            LifecycleRequest::Resume {
-                expected_authoring_revision: vec![1; 32],
-            }
-            .verb(),
+            LifecycleRequest::Resume.verb(),
             crate::LifecycleVerb::Resume
         );
         assert_eq!(

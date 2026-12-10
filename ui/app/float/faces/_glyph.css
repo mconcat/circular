@@ -1,0 +1,12 @@
+svg.gl{display:block;overflow:visible}
+svg.gl .body,svg.gl .dot{fill:var(--ink)}
+svg.gl .dot{display:none}
+/* The bloom ring shows only while a record's motion lasts (transparent at rest). */
+svg.gl .bloom{opacity:0}
+svg.gl.lod-dot .body,svg.gl.lod-dot .tongue{display:none}
+svg.gl.lod-dot .dot{display:inline}
+/* Sunken: the ink falls back one step. Not observed: a dashed ring with no fill (what it holds is not known). */
+.node[data-standing="sunken"] svg.gl .body,.node[data-standing="sunken"] svg.gl .dot{fill:var(--ink3)}
+.node[data-standing="outline"] svg.gl .body{fill:none;stroke:var(--ink2);stroke-width:1.4px;stroke-dasharray:2.4 2}
+.node[data-standing="outline"] svg.gl .dot{fill:none;stroke:var(--ink2);stroke-width:1px}
+.fbk-tip{position:absolute;pointer-events:none;white-space:pre;font:400 var(--fs-term)/1.55 var(--mono);color:var(--ink);background:var(--panel);box-shadow:0 0 0 1px var(--line),0 6px 16px -8px var(--shadow-c);border-radius:3px;padding:6px 8px;z-index:2}

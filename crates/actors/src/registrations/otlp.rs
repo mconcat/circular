@@ -5,7 +5,7 @@ pub(crate) fn otlp_source() -> SpecSource<NoExternalEffect> {
     let fixed = PortSet::try_new(
         Vec::new(),
         vec![
-            outlet("logs", Flow::Stream(open_object_shape()), false, "Logs"),
+            primary_outlet("logs", Flow::Stream(open_object_shape()), "Logs"),
             outlet(
                 "metrics",
                 Flow::Stream(open_object_shape()),
@@ -18,7 +18,7 @@ pub(crate) fn otlp_source() -> SpecSource<NoExternalEffect> {
     published_effect_free_source(
         actor_label("OTLP"),
         Description::from_static(
-            "Receive OpenTelemetry logs and metrics sent over HTTP to an address on this computer.",
+            "Receive OpenTelemetry logs and metrics over HTTP on this computer.",
         ),
         PortRule::new(fixed, Box::new([])),
         create_config_schema([described(
@@ -27,7 +27,7 @@ pub(crate) fn otlp_source() -> SpecSource<NoExternalEffect> {
                 mandatory_slot(Shape::Base(BaseShape::String), None),
             ),
             "Listen address",
-            "The loopback address and port to receive telemetry on, in numeric form such as 127.0.0.1:4318.",
+            "Numeric loopback address and port for telemetry, such as 127.0.0.1:4318.",
         )]),
     )
     .with_view_config(view_defaults([

@@ -1,6 +1,7 @@
 {
   "name": "@circular/protocol",
   "version": "0.1.0",
+  "license": "MIT",
   "files": [
     "src"
   ],

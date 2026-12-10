@@ -2,31 +2,15 @@
 use circular_core::Value;
 use circular_runtime::{AgentPayload, AgentProgressRecord};
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum HarnessEventKind {
-    BoundaryDenied,
-}
-
-impl HarnessEventKind {
-    #[must_use]
-    pub(crate) const fn as_str(self) -> &'static str {
-        match self {
-            Self::BoundaryDenied => "boundary_denied",
-        }
+circular_core::closed_table! {
+    pub(crate) enum HarnessEventKind {
+        BoundaryDenied => "boundary_denied",
     }
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum HarnessBoundaryKind {
-    Egress,
-}
-
-impl HarnessBoundaryKind {
-    #[must_use]
-    pub(crate) const fn as_str(self) -> &'static str {
-        match self {
-            Self::Egress => "egress",
-        }
+circular_core::closed_table! {
+    pub(crate) enum HarnessBoundaryKind {
+        Egress => "egress",
     }
 }
 

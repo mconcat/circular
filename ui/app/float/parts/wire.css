@@ -1,0 +1,87 @@
+/* The band keeps only the current arrival rows; a passing row lands after its recording head. */
+.node .band.wb {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  padding: 0 4px 0 5px;
+  box-sizing: border-box;
+  background: var(--paper2);
+  box-shadow: inset 0 0 0 1px var(--line);
+  border-top: 1px solid color-mix(in srgb, var(--ink) 45%, transparent);
+  border-radius: 0 0 2px 2px;
+  overflow: hidden;
+  color: var(--ink2);
+}
+.wb .wb-tk {
+  flex: 1;
+  min-width: 0;
+  height: 100%;
+  display: flex;
+  justify-content: flex-end;
+  align-items: center;
+  overflow: hidden;
+}
+.wb .wb-tk i {
+  flex: none;
+  display: block;
+  width: 7px;
+  height: 1.6px;
+  margin-left: 2.5px;
+  border-radius: 1px;
+}
+.wb .wb-tk i.n { animation: wb-land .22s cubic-bezier(.2, .8, .2, 1); }
+@keyframes wb-land { from { transform: translateY(-5px); opacity: 0; } }
+.wb .wb-n {
+  flex: none;
+  font: 400 var(--fs-grain)/var(--lh-grain) var(--mono);
+  font-variant-numeric: tabular-nums;
+}
+.wb .wb-end {
+  flex: none;
+  font: 400 var(--fs-grain)/var(--lh-grain) var(--mono);
+}
+.wb .wb-n:empty, .wb .wb-end:empty { display: none; }
+.node[data-material="screen"] .band.wb {
+  padding: 0 6px;
+  gap: 8px;
+  border: 1px solid var(--ink);
+  border-top: 0;
+  border-radius: 0 0 3px 3px;
+  box-shadow: none;
+}
+.node[data-material="screen"] .band.wb::before {
+  content: "";
+  position: absolute;
+  left: 0;
+  right: 0;
+  top: 0;
+  height: 1px;
+  background: var(--ink);
+}
+.node[data-material="screen"] .band.wb:hover { background: var(--panel); }
+.node[data-material="screen"] .wb-tk { padding-top: 1px; }
+.node[data-material="screen"] .wb-tk i { width: 10px; height: 2px; margin-left: 3px; }
+.node[data-material="screen"] .wb-tk i.n { animation-name: wb-screen-land; }
+@keyframes wb-screen-land { from { transform: translateY(-7px); opacity: 0; } }
+.node[data-material="screen"] .wb-n,
+.node[data-material="screen"] .wb-end { font: 400 var(--fs-term)/var(--lh-term) var(--mono); }
+@media (prefers-reduced-motion: reduce) { .wb .wb-tk i.n { animation: none; } }
+.wsteps { position: absolute; inset: 0; z-index: 3; overflow: hidden; pointer-events: none; }
+.wsteps .wstep { position: absolute; left: 0; top: 0; transform-origin: 0 0; box-sizing: border-box; height: 15px; max-width: 168px;
+  padding: 0 6px; background: var(--panel); box-shadow: inset 0 0 0 1px rgb(from var(--ink) r g b / .45);
+  font: 400 calc(var(--fs-term) * .9)/15px var(--mono); color: var(--ink2); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.wsteps .wstep[hidden] { display: none; }
+.wsteps .wstep[data-wire] { pointer-events: auto; cursor: pointer; user-select: none; -webkit-user-select: none; }
+.wsteps .wstep.moving { z-index: 1; box-shadow: inset 0 0 0 1px var(--ink), 0 2px 6px var(--shadow-c); cursor: grabbing; }
+.wsteps .wstep b { font-weight: 400; color: var(--ink); }
+.wsteps .wstep b + span { margin-left: .6em; font-variant-ligatures: none; }
+.wsteps .wstep.short b + span { display: none; }
+.wsteps .wstep.lit { box-shadow: inset 0 0 0 1px var(--ink); }
+.wsteps .wstep.busy { box-shadow: inset 0 0 0 1.6px var(--wstep-rim); }
+/* What the inlet did with the newest arrival (parts/wire.mjs `judge`): a step that failed, or a failure that names no
+   step, has the block role's rim; a value held back or not calculated is a quiet chip in the faces' word, before the
+   steps. */
+.wsteps .wstep.failed { box-shadow: inset 0 0 0 1.4px var(--k-block); }
+.wsteps .wstep.wjudged { color: var(--ink2); }
+.wsteps.away .wstep { box-shadow: none; outline: 1px dashed rgb(from var(--ink) r g b / .42); outline-offset: -1px; }
+.wsteps.away .wstep b { color: var(--ink2); }

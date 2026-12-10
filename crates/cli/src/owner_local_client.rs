@@ -41,6 +41,7 @@ pub fn endpoint_of(state_directory: &Path) -> Result<OwnerLocalSocketSpec, Owner
 }
 
 pub fn establish(
+    target: circular_protocol::SessionTarget,
     spec: &OwnerLocalSocketSpec,
     protocol_version: u16,
     minor: u8,
@@ -51,6 +52,7 @@ pub fn establish(
     let bytes = exchange_owner_local_hello(
         &mut stream,
         OwnerLocalChannelId::new(1),
+        target,
         protocol_version,
         minor,
         roles,

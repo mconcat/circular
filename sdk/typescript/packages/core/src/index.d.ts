@@ -1,11 +1,12 @@
 /** @packageDocumentation Upstream-first v2 pipeline authoring declarations. */
 
+export { ref } from "./config.js";
+
 export type {
   AuthoringConfigFor,
   BoundaryInterface,
   BoundaryTypeExpression,
   CanonicalActorTypeFor,
-  EmaConfig,
   GeneratedConfigFor,
   InputConfig,
   PipelineActorConfig,
@@ -15,8 +16,8 @@ export type {
   PublicActorSpelling,
   ReplacementConfig,
   ReplicatorConfig,
-  JsonConfig,
   TemplateReferenceMap,
+  TextConfig,
   TransformExpression,
 } from "./config.js";
 
@@ -42,6 +43,7 @@ export { flow } from "./presentation.js";
 export type {
   ViewFieldPath,
   ViewFieldRole,
+  ViewTone,
   ViewTotal,
   ViewVocabulary,
   ViewVocabularyKey,
@@ -100,7 +102,7 @@ export type {
 } from "./handles.js";
 
 export type { DownstreamActorMethods } from "./catalog.js";
-export { route, pipelineActor, debounce, alert, tap, input, output, replicator, agent, counter, ema, windowedReduce, timer, toolExecutor, notify, peer, listener, keyedReduce, request, file, json, otlp, match, assemble, join, form, projectInput, projectOutput, merge } from "./catalog.js";
+export { route, pipelineActor, debounce, alert, tap, input, output, replicator, agent, timer, toolExecutor, notify, request, file, otlp, match, form, webhook, text, projectInput, projectOutput, primaryOutput, merge } from "./catalog.js";
 
 /** An authored note uses the same presentation verbs as actors. */
 export declare function note(config: { readonly id?: string; readonly refs?: readonly import("./presentation.js").LayoutActorReference[]; readonly text: string }): Omit<import("./presentation.js").ActorAuthoringSurface, "setFlags">;

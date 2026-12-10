@@ -1,7 +1,9 @@
-import { viewRegistry, liveViewers } from './view-registry.mjs';
-import { viewer } from './viewer.mjs';
+import { viewRegistry } from './view-registry.mjs';
+import { outputsFromScene } from './outputs.mjs';
+import { surfaceInlets } from './surface.mjs';
 import prompt from './view-prompt.mjs';
 import agent from './view-agent.mjs';
+import terminal from './view-terminal.mjs';
 import tools from './view-tools.mjs';
 import transcript from './view-transcript.mjs';
 import notebook from './view-notebook.mjs';
@@ -17,6 +19,7 @@ import table from './view-table.mjs';
 import response from './view-response.mjs';
 import output from './view-output.mjs';
 import value from './view-value.mjs';
+import markdown from './view-markdown.mjs';
 import feed from './view-feed.mjs';
 import notification from './view-notification.mjs';
 import peer from './view-peer.mjs';
@@ -25,12 +28,17 @@ import instances from './view-instances.mjs';
 import scope from './view-scope.mjs';
 import form from './view-form.mjs';
 
-export const views = viewRegistry([prompt, agent, tools, transcript, notebook, boundary, basic, task, number,
-  trend, timing, routing, alerting, table, response, output, value, feed, notification, peer, assembly,
-  instances, scope, form]);
+const registry = viewRegistry([prompt, agent, terminal, tools, transcript, notebook, boundary, basic, task, number,
+  trend, timing, routing, alerting, table, response, output, value, markdown, feed, notification, peer, assembly,
+  instances, scope, form], (graph, page, registry) => outputsFromScene(graph, id => id).surfaces
+    .flatMap(surface => surfaceInlets(surface, page, registry)));
 
-export function installViewers(win = globalThis.window) {
-  win.LiveViewers = liveViewers(views, win);
-  win.StudyViewer = viewer;
-  return win.LiveViewers;
-}
+export const views = Object.freeze({
+  ...registry,
+  streamContext(surface) {
+    const { session, live, code, inject, ensureMount, look } = surface;
+    return { session, live, code, inject, ensureMount, look, historical: surface.historical,
+      approvals: live ? surface.approvalCount : undefined,
+      approvalCode: live ? surface.approvalCode : undefined };
+  },
+});

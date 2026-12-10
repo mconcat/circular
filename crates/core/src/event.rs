@@ -97,7 +97,7 @@ pub enum GroundShapeError {
 
 impl fmt::Display for GroundShapeError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str("the shape of an accepted payload cannot keep an unsubstituted Var")
+        formatter.write_str("an accepted payload shape cannot contain an unsubstituted Var")
     }
 }
 

@@ -1,7 +1,7 @@
 
 use crate::record::{
-    ArrivalOrigin, BoundaryFact, Class, ClassKey, ObservationBucket, ObservationFact,
-    OperationCoordinate, Record, RecordOrigin, RecordPosition, StoreSchema,
+    ArrivalOrigin, BoundaryFact, Class, ClassKey, ObservationBucket, ObservationFact, Record,
+    RecordOrigin, StoreSchema,
 };
 use circular_core::{
     ArrivalIndex, BigEndian, ByteReadError, ByteReader, RecordedInstant, RevisionEpochId, Stamp,
@@ -10,16 +10,31 @@ use std::fmt;
 
 pub const RECORD_VERSION: u8 = circular_core::compatibility::RECORD_FORMAT_VERSION;
 
-const CLASS_BOUNDARY: u8 = 1;
-const CLASS_STRUCTURE: u8 = 2;
-const CLASS_DISPLAY: u8 = 4;
-const CLASS_OBSERVATION: u8 = 5;
+pub const CLASS_BOUNDARY: u8 = 1;
+pub(crate) const CLASS_STRUCTURE: u8 = 2;
+pub(crate) const CLASS_DISPLAY: u8 = 4;
+pub const CLASS_OBSERVATION: u8 = 5;
+pub const APPROVAL_OPENING_POSITION: u8 = 6;
 
-const ORIGIN_ACTOR: u8 = 1;
-const ORIGIN_STREAM: u8 = 2;
+pub(crate) const ORIGIN_ACTOR: u8 = 1;
+pub(crate) const ORIGIN_STREAM: u8 = 2;
 
-const POSITION_STAMPED: u8 = 0;
-const POSITION_OPERATION: u8 = 2;
+pub(crate) const POSITION_STAMPED: u8 = 0;
+
+pub const ARRIVAL_KEY_TAG: u8 = 1;
+pub(crate) const SCHEDULE_RESERVATION_KEY_TAG: u8 = 3;
+pub(crate) const ADMISSION_KEY_TAG: u8 = 4;
+pub(crate) const EMISSION_BODY_KEY_TAG: u8 = 5;
+pub(crate) const MANIFEST_KEY_TAG: u8 = 1;
+pub(crate) const DISPLAY_KEY_TAG: u8 = 1;
+pub const STREAM_ITEM_KEY_TAG: u8 = 1;
+pub(crate) const GLOBAL_ITEM_KEY_TAG: u8 = 2;
+
+pub(crate) const EDGE_DELIVERY_ORIGIN_TAG: u8 = 1;
+pub(crate) const TIMER_FIRE_ORIGIN_TAG: u8 = 2;
+pub const EFFECT_OUTCOME_ORIGIN_TAG: u8 = 3;
+pub(crate) const EXTERNAL_INJECT_ORIGIN_TAG: u8 = 4;
+pub const CAPABILITY_ORIGIN_TAG: u8 = 5;
 
 const fn class_tag(class: Class) -> u8 {
     match class {
@@ -43,20 +58,18 @@ const fn class_of_tag(tag: u8) -> Option<Class> {
 pub(crate) const fn class_key_tag<S: StoreSchema>(key: &ClassKey<S>) -> u8 {
     match key {
         ClassKey::Boundary(inner) => match inner {
-            crate::record::BoundaryKey::Arrival { .. } => 1,
-            crate::record::BoundaryKey::ScheduleReservation { .. } => 3,
-            crate::record::BoundaryKey::Admission { .. } => 4,
-            crate::record::BoundaryKey::EmissionBody { .. } => 5,
+            crate::record::BoundaryKey::Arrival { .. } => ARRIVAL_KEY_TAG,
+            crate::record::BoundaryKey::ScheduleReservation { .. } => SCHEDULE_RESERVATION_KEY_TAG,
+            crate::record::BoundaryKey::Admission { .. } => ADMISSION_KEY_TAG,
+            crate::record::BoundaryKey::EmissionBody { .. } => EMISSION_BODY_KEY_TAG,
         },
         ClassKey::Structure(inner) => match inner {
-            crate::record::StructureKey::Manifest => 1,
-            crate::record::StructureKey::Revision(..) => 2,
+            crate::record::StructureKey::Manifest => MANIFEST_KEY_TAG,
         },
-        ClassKey::Display { .. } => 1,
+        ClassKey::Display { .. } => DISPLAY_KEY_TAG,
         ClassKey::Observation(inner) => match inner {
-            crate::record::ObservationKey::StreamItem(..) => 1,
-            crate::record::ObservationKey::GlobalItem(..) => 2,
-            crate::record::ObservationKey::CheckpointItem(..) => 3,
+            crate::record::ObservationKey::StreamItem(..) => STREAM_ITEM_KEY_TAG,
+            crate::record::ObservationKey::GlobalItem(..) => GLOBAL_ITEM_KEY_TAG,
         },
     }
 }
@@ -78,7 +91,6 @@ pub enum RecordCodecError {
     OriginFactMismatch,
     UnknownOrigin(u8),
     InvalidPositionTag(u8),
-    InvalidRevision(u64),
     LengthOutOfRange,
     LengthMismatch,
     Identity(crate::product_identity::ProductIdentityError),
@@ -87,9 +99,6 @@ pub enum RecordCodecError {
 impl fmt::Display for RecordCodecError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::InvalidRevision(value) => {
-                write!(formatter, "invalid revision coordinate {value}")
-            }
             Self::Truncated => {
                 formatter.write_str("record bytes ended before the field was complete")
             }
@@ -145,12 +154,6 @@ pub enum EnvelopeOrigin<'bytes> {
         sequence: u64,
         revision: RevisionEpochId,
     },
-    OperationCoordinate {
-        namespace: &'bytes [u8],
-        commit: u64,
-        operation: u32,
-        at: u64,
-    },
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -181,27 +184,8 @@ where
 
     body.push(class_tag(header.class()));
 
-    let fact_tag = match record {
-        Record::Observation(observation) => Some(observation_fact_tag(observation.fact())),
-        _ => None,
-    };
-    let checkpoint = fact_tag == Some(CHECKPOINT_FACT_TAG);
-    match header.position() {
-        RecordPosition::Stamped(at) => {
-            if checkpoint {
-                return Err(RecordCodecError::OriginFactMismatch);
-            }
-            body.push(POSITION_STAMPED);
-            encode_stamp(&mut body, at, codec)?;
-        }
-        RecordPosition::OperationCoordinate(coordinate) => {
-            if !checkpoint {
-                return Err(RecordCodecError::OriginFactMismatch);
-            }
-            body.push(POSITION_OPERATION);
-            encode_operation_coordinate(&mut body, coordinate)?;
-        }
-    }
+    body.push(POSITION_STAMPED);
+    encode_stamp(&mut body, header.at(), codec)?;
 
     body.push(match header.origin() {
         RecordOrigin::Actor(_) => ORIGIN_ACTOR,
@@ -210,9 +194,6 @@ where
     push_len_prefixed(&mut body, &codec.origin_body(header.origin())?)?;
 
     let key_tag = class_key_tag(header.key());
-    if checkpoint != (key_tag == CHECKPOINT_KEY_TAG && header.class() == Class::Observation) {
-        return Err(RecordCodecError::OriginFactMismatch);
-    }
     body.push(key_tag);
     if let ClassKey::Boundary(
         crate::record::BoundaryKey::Arrival { origin, .. }
@@ -221,8 +202,8 @@ where
     {
         body.push(arrival_key_tag(origin));
     }
-    if let Some(tag) = fact_tag {
-        body.push(tag);
+    if let Record::Observation(observation) = record {
+        body.push(observation_fact_tag(observation.fact()));
     }
     push_len_prefixed(&mut body, &codec.class_key_body(header.key())?)?;
 
@@ -253,19 +234,21 @@ where
 
 pub(crate) const fn arrival_origin_tag<S: StoreSchema>(origin: &ArrivalOrigin<S>) -> u8 {
     match origin {
-        ArrivalOrigin::EdgeDelivery { .. } => 1,
-        ArrivalOrigin::TimerFire { .. } => 2,
-        ArrivalOrigin::EffectOutcome { .. } => 3,
-        ArrivalOrigin::ExternalInject { .. } => 4,
+        ArrivalOrigin::EdgeDelivery { .. } => EDGE_DELIVERY_ORIGIN_TAG,
+        ArrivalOrigin::TimerFire { .. } => TIMER_FIRE_ORIGIN_TAG,
+        ArrivalOrigin::EffectOutcome { .. } => EFFECT_OUTCOME_ORIGIN_TAG,
+        ArrivalOrigin::ExternalInject { .. } => EXTERNAL_INJECT_ORIGIN_TAG,
+        ArrivalOrigin::Capability { .. } => CAPABILITY_ORIGIN_TAG,
     }
 }
 
 pub(crate) const fn arrival_key_tag<S: StoreSchema>(origin: &crate::record::ArrivalKey<S>) -> u8 {
     match origin {
-        crate::record::ArrivalKey::EdgeDelivery { .. } => 1,
-        crate::record::ArrivalKey::TimerFire { .. } => 2,
-        crate::record::ArrivalKey::EffectOutcome { .. } => 3,
-        crate::record::ArrivalKey::ExternalInject { .. } => 4,
+        crate::record::ArrivalKey::EdgeDelivery { .. } => EDGE_DELIVERY_ORIGIN_TAG,
+        crate::record::ArrivalKey::TimerFire { .. } => TIMER_FIRE_ORIGIN_TAG,
+        crate::record::ArrivalKey::EffectOutcome { .. } => EFFECT_OUTCOME_ORIGIN_TAG,
+        crate::record::ArrivalKey::ExternalInject { .. } => EXTERNAL_INJECT_ORIGIN_TAG,
+        crate::record::ArrivalKey::Capability { .. } => CAPABILITY_ORIGIN_TAG,
     }
 }
 
@@ -278,7 +261,6 @@ pub const fn observation_fact_tag<S: StoreSchema>(fact: &ObservationFact<S>) -> 
         ObservationFact::DeadLetter(_) => DEAD_LETTER_FACT_TAG,
         ObservationFact::ReplaySessionTransition(_) => REPLAY_SESSION_FACT_TAG,
         ObservationFact::Restart(_) => RESTART_FACT_TAG,
-        ObservationFact::Checkpoint(_) => CHECKPOINT_FACT_TAG,
     }
 }
 
@@ -288,9 +270,6 @@ pub const ACCOUNTING_FACT_TAG: u8 = 3;
 pub const DEAD_LETTER_FACT_TAG: u8 = 4;
 pub const REPLAY_SESSION_FACT_TAG: u8 = 6;
 pub const RESTART_FACT_TAG: u8 = 7;
-pub const CHECKPOINT_FACT_TAG: u8 = 8;
-
-pub const CHECKPOINT_KEY_TAG: u8 = 3;
 
 fn arrival_fact<S: StoreSchema>(record: &Record<S>) -> Option<&BoundaryFact<S>> {
     match record {
@@ -312,17 +291,6 @@ where
     output.extend_from_slice(&producer);
     output.extend_from_slice(&stamp.sequence().get().to_be_bytes());
     output.extend_from_slice(&stamp.revision().get().to_be_bytes());
-    Ok(())
-}
-
-fn encode_operation_coordinate(
-    output: &mut Vec<u8>,
-    coordinate: &OperationCoordinate,
-) -> Result<()> {
-    push_len_prefixed(output, coordinate.namespace().as_bytes())?;
-    output.extend_from_slice(&coordinate.commit().to_be_bytes());
-    output.extend_from_slice(&coordinate.operation().to_be_bytes());
-    output.extend_from_slice(&coordinate.at().to_be_bytes());
     Ok(())
 }
 
@@ -397,12 +365,6 @@ pub fn decode_envelope(bytes: &[u8]) -> Result<RecordEnvelope<'_>> {
     let position_tag = body_reader.byte()?;
     let origin = match position_tag {
         POSITION_STAMPED => decode_stamped(&mut body_reader)?,
-        POSITION_OPERATION => EnvelopeOrigin::OperationCoordinate {
-            namespace: body_reader.len_prefixed()?,
-            commit: body_reader.u64()?,
-            operation: body_reader.u32()?,
-            at: body_reader.u64()?,
-        },
         other => return Err(RecordCodecError::InvalidPositionTag(other)),
     };
 
@@ -413,9 +375,18 @@ pub fn decode_envelope(bytes: &[u8]) -> Result<RecordEnvelope<'_>> {
     let attribution_body = body_reader.len_prefixed()?;
 
     let class_key_tag = body_reader.byte()?;
-    let arrival_origin = if class == Class::Boundary && (class_key_tag == 1 || class_key_tag == 4) {
+    let arrival_origin = if class == Class::Boundary
+        && (class_key_tag == ARRIVAL_KEY_TAG || class_key_tag == ADMISSION_KEY_TAG)
+    {
         let tag = body_reader.byte()?;
-        if tag == 0 || tag > 4 {
+        if !matches!(
+            tag,
+            EDGE_DELIVERY_ORIGIN_TAG
+                | TIMER_FIRE_ORIGIN_TAG
+                | EFFECT_OUTCOME_ORIGIN_TAG
+                | EXTERNAL_INJECT_ORIGIN_TAG
+                | CAPABILITY_ORIGIN_TAG
+        ) {
             return Err(RecordCodecError::UnknownArrivalOrigin(tag));
         }
         Some(tag)
@@ -424,21 +395,21 @@ pub fn decode_envelope(bytes: &[u8]) -> Result<RecordEnvelope<'_>> {
     };
     let observation_fact = if class == Class::Observation {
         let tag = body_reader.byte()?;
-        if !matches!(tag, 1..=4 | 6..=8) {
+        if !matches!(
+            tag,
+            LIFECYCLE_FACT_TAG
+                | DIAGNOSTIC_FACT_TAG
+                | ACCOUNTING_FACT_TAG
+                | DEAD_LETTER_FACT_TAG
+                | REPLAY_SESSION_FACT_TAG
+                | RESTART_FACT_TAG
+        ) {
             return Err(RecordCodecError::UnknownObservationFact(tag));
         }
         Some(tag)
     } else {
         None
     };
-    let coordinate_origin = matches!(origin, EnvelopeOrigin::OperationCoordinate { .. });
-    let checkpoint_fact = observation_fact == Some(CHECKPOINT_FACT_TAG);
-    if coordinate_origin != checkpoint_fact
-        || (checkpoint_fact && class_key_tag != CHECKPOINT_KEY_TAG)
-        || (!checkpoint_fact && class == Class::Observation && class_key_tag == CHECKPOINT_KEY_TAG)
-    {
-        return Err(RecordCodecError::OriginFactMismatch);
-    }
     let class_key_body = body_reader.len_prefixed()?;
 
     let observation_bucket = if class == Class::Observation {
@@ -447,7 +418,7 @@ pub fn decode_envelope(bytes: &[u8]) -> Result<RecordEnvelope<'_>> {
         None
     };
 
-    let arrival_index = if arrival_origin.is_some() && class_key_tag == 1 {
+    let arrival_index = if arrival_origin.is_some() && class_key_tag == ARRIVAL_KEY_TAG {
         Some(ArrivalIndex::new(body_reader.u64()?))
     } else {
         None
@@ -489,10 +460,7 @@ fn decode_stamped<'bytes>(reader: &mut RecordReader<'bytes>) -> Result<EnvelopeO
     let producer_len = reader.u16()? as usize;
     let producer = reader.take(producer_len)?;
     let sequence = reader.u64()?;
-    let revision = {
-        let value = reader.u64()?;
-        RevisionEpochId::new(value).ok_or(RecordCodecError::InvalidRevision(value))?
-    };
+    let revision = RevisionEpochId::new(reader.u64()?);
     Ok(EnvelopeOrigin::Stamped {
         l,
         c,
@@ -546,7 +514,7 @@ mod tests {
             Failure,
             Versions,
             RevisionId,
-            AuthoringCut,
+            Creation,
             ScopeId,
             GrantSet,
             InputValue,
@@ -556,6 +524,12 @@ mod tests {
     }
 
     impl StoreSchema for TestSchema {
+        type CapabilitySender = Id;
+        type CapabilityQuestion = Id;
+        type CapabilityRight = bool;
+        fn capability_is_answer(right: &bool) -> bool {
+            *right
+        }
         u64_types!(
             Incarnation,
             ActorId,
@@ -568,7 +542,6 @@ mod tests {
             ExternalOrigin,
             EffectTerm,
             EffectOutcome,
-            GraphRevision,
             DisplayPayload,
             ObservationPayload,
         );
@@ -601,7 +574,7 @@ mod tests {
             circular_core::Tick::new(0),
             Id(producer),
             Sequence::new(sequence).expect("fixture sequence"),
-            circular_core::RevisionEpochId::new(1).expect("first revision"),
+            circular_core::RevisionEpochId::new(1),
         )
     }
 
@@ -615,7 +588,7 @@ mod tests {
                 ),
                 Id(3),
                 Sequence::new(11).unwrap(),
-                circular_core::RevisionEpochId::new(1).expect("first revision"),
+                circular_core::RevisionEpochId::new(1),
             ),
             RecordOrigin::Actor(Id(42)),
             ArrivalOrigin::TimerFire { timer: Id(5) },
@@ -663,7 +636,7 @@ mod tests {
         let record = arrival_record(ArrivalOrigin::TimerFire { timer: Id(77) });
         let good = encode_record(&record, &BigEndianCodec).expect("encode");
         let tag_at = 5 + 1 + 1 + (8 + 8 + 2 + 8 + 8 + 8) + (1 + 4 + 8) + 1;
-        for bad in [0_u8, 5, 255] {
+        for bad in [0_u8, 6, 255] {
             let mut broken = good.clone();
             broken[tag_at] = bad;
             assert!(
@@ -677,7 +650,73 @@ mod tests {
     }
 
     #[test]
-    fn the_seven_observation_facts_take_distinct_tags_in_one_shape() {
+    fn all_class_key_variants_take_a_distinct_tag_in_their_class() {
+        use crate::record::{
+            DisplayRecord, ObservationBucket, ObservationItemKey, ObservationRecord,
+        };
+
+        let by = || RecordOrigin::Stream;
+        let bucket = ObservationBucket::from_millis(60_000);
+        let item = || ObservationItemKey::new(Id(1), Id(2));
+
+        let records = [
+            arrival_record(ArrivalOrigin::TimerFire { timer: Id(77) }),
+            Record::Boundary(crate::BoundaryRecord::schedule_reservation(
+                Id(8),
+                stamp(3, 11),
+                by(),
+                circular_core::EncodedPayload::new(circular_core::PayloadVersionTag::FIRST, &[]),
+            )),
+            Record::Display(DisplayRecord::new(stamp(3, 11), by(), Id(42), Id(9))),
+            Record::Observation(ObservationRecord::accounting(
+                stamp(3, 11),
+                bucket,
+                by(),
+                item(),
+                Id(9),
+            )),
+            Record::Observation(ObservationRecord::global_accounting(
+                stamp(3, 11),
+                bucket,
+                by(),
+                item(),
+                Id(9),
+            )),
+        ];
+
+        let mut seen = Vec::new();
+        for record in &records {
+            let bytes = encode_record(record, &BigEndianCodec).expect("encode");
+            let envelope = decode_envelope(&bytes).expect("decode");
+            let pair = (envelope.class, envelope.class_key_tag);
+            assert_eq!(
+                record.header().key().arm(),
+                pair,
+                "the value and its encoded bytes must identify the same variant"
+            );
+            assert_ne!(envelope.class_key_tag, 0, "no variant has tag zero");
+            assert!(
+                !seen.contains(&pair),
+                "each variant needs a distinct (class, tag) pair, got {pair:?} twice"
+            );
+            seen.push(pair);
+        }
+
+        assert_eq!(seen.len(), 5);
+        assert_eq!(
+            crate::record::ClassKey::<TestSchema>::ARM_COUNT,
+            8,
+            "the coverage denominator must match the variant count"
+        );
+        let boundary = seen
+            .iter()
+            .filter(|(class, _)| *class == Class::Boundary)
+            .count();
+        assert_eq!(boundary, 2, "Boundary arrival and reservation fixtures");
+    }
+
+    #[test]
+    fn the_six_observation_facts_take_distinct_tags_in_one_shape() {
         use crate::record::{ObservationBucket, ObservationItemKey, ObservationRecord};
 
         let bucket = ObservationBucket::from_millis(60_000);
@@ -690,13 +729,6 @@ mod tests {
             ObservationRecord::dead_letter(stamp(3, 11), bucket, by(), item(), Id(9)),
             ObservationRecord::replay_session_transition(stamp(3, 11), bucket, by(), item(), Id(9)),
             ObservationRecord::restart(stamp(3, 11), bucket, by(), item(), Id(9)),
-            ObservationRecord::checkpoint(
-                crate::record::OperationCoordinate::new("arrival/7".into(), 12, 1, 44),
-                bucket,
-                by(),
-                item(),
-                Id(9),
-            ),
         ];
         let mut seen = Vec::new();
         for fact in facts {
@@ -709,7 +741,7 @@ mod tests {
                     .expect("an observation carries a fact tag"),
             );
         }
-        assert_eq!(seen, [1, 2, 3, 4, 6, 7, 8]);
+        assert_eq!(seen, [1, 2, 3, 4, 6, 7]);
         assert_eq!(
             seen,
             [
@@ -719,9 +751,77 @@ mod tests {
                 DEAD_LETTER_FACT_TAG,
                 REPLAY_SESSION_FACT_TAG,
                 RESTART_FACT_TAG,
-                CHECKPOINT_FACT_TAG,
             ]
         );
+    }
+
+    #[test]
+    fn a_reserved_or_unassigned_observation_fact_tag_is_refused() {
+        use crate::record::{ObservationBucket, ObservationItemKey, ObservationRecord};
+
+        let record = Record::Observation(ObservationRecord::dead_letter(
+            stamp(3, 11),
+            ObservationBucket::from_millis(60_000),
+            RecordOrigin::Stream,
+            ObservationItemKey::new(Id(1), Id(2)),
+            Id(9),
+        ));
+        let good = encode_record(&record, &BigEndianCodec).expect("encode");
+        let tag_at = good
+            .windows(2)
+            .position(|window| window == [1, 4])
+            .expect("the encoded record contains the fact tag")
+            + 1;
+        for bad in [0_u8, 5, 8, 9, 255] {
+            let mut broken = good.clone();
+            broken[tag_at] = bad;
+            assert!(
+                matches!(
+                    decode_envelope(&broken),
+                    Err(RecordCodecError::UnknownObservationFact(_)
+                        | RecordCodecError::Truncated
+                        | RecordCodecError::LengthMismatch)
+                ),
+                "tag {bad} passed"
+            );
+        }
+    }
+
+    #[test]
+    fn the_envelope_round_trips_without_opening_the_payload() {
+        let bytes = encode_record(&boundary_record(), &BigEndianCodec).expect("encode");
+        assert_eq!(bytes[0], RECORD_VERSION);
+
+        let envelope = decode_envelope(&bytes).expect("decode");
+        assert_eq!(envelope.class, Class::Boundary);
+        assert_eq!(
+            envelope.origin,
+            EnvelopeOrigin::Stamped {
+                l: 13,
+                c: 17,
+                producer: &3_u64.to_be_bytes()[..],
+                sequence: 11,
+                revision: RevisionEpochId::new(1),
+            }
+        );
+        assert_eq!(envelope.attribution_tag, ORIGIN_ACTOR);
+        assert_eq!(envelope.class_key_tag, 1);
+        assert_eq!(envelope.arrival_index, Some(ArrivalIndex::new(6)));
+        assert_eq!(envelope.total_len, bytes.len());
+
+        assert_eq!(&envelope.payload[..2], &1_u16.to_be_bytes()[..]);
+    }
+
+    #[test]
+    fn concatenated_records_recover_their_boundaries() {
+        let one = encode_record(&boundary_record(), &BigEndianCodec).expect("encode");
+        let mut stream = one.clone();
+        stream.extend_from_slice(&one);
+        stream.extend_from_slice(&one);
+
+        let envelopes = decode_many(&stream).expect("walk");
+        assert_eq!(envelopes.len(), 3);
+        assert!(envelopes.iter().all(|e| e.total_len == one.len()));
     }
 
     #[test]

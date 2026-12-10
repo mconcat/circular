@@ -100,11 +100,10 @@ impl traits::Comparer for Int {
             Ok((*self.inner())
                 .try_into()
                 .map(|a: u64| a.cmp(u.inner()))
+                // If the i64 doesn't fit into a u64 it must be less than 0.
                 .unwrap_or(Ordering::Less))
         } else if let Some(d) = rhs.downcast_ref::<CelDouble>() {
-            Ok((*self.inner() as f64)
-                .partial_cmp(d.inner())
-                .ok_or(ExecutionError::NoSuchOverload)?)
+            d.compare_integer(i128::from(self.0)).map(Ordering::reverse)
         } else {
             Err(ExecutionError::NoSuchOverload)
         }

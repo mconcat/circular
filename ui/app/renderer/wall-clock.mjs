@@ -4,16 +4,23 @@ const millis = carrier => {
 };
 
 export function wallClockOf(anchor) {
-  const pair = anchor?.wall_clock;
-  if (!pair) return null;
-  const atMs = millis(pair.at_ms), wallMs = millis(pair.wall_ms);
-  return atMs === null || wallMs === null ? null : Object.freeze({ atMs, wallMs });
+  return (anchor?.wall_clocks ?? []).flatMap(pair => {
+    const atMs = millis(pair.at_ms), wallMs = millis(pair.wall_ms);
+    return atMs === null || wallMs === null ? [] : [Object.freeze({ atMs, wallMs })];
+  });
 }
 
-export function publishWallClock(history, anchor) {
-  if (!anchor || typeof anchor !== 'object') return false;
-  const next = wallClockOf(anchor), prior = history.wallClock;
-  history.wallClock = next;
-  return prior === undefined
-    || (prior?.atMs ?? null) !== (next?.atMs ?? null) || (prior?.wallMs ?? null) !== (next?.wallMs ?? null);
+export function wallClocks() {
+  const pairs = [];
+  return {
+    observe(pair) {
+      if (!pair) return false;
+      const index = pairs.findIndex(held => held.atMs === pair.atMs);
+      if (index >= 0 && pairs[index].wallMs === pair.wallMs) return false;
+      if (index >= 0) pairs[index] = pair;
+      else { pairs.push(pair); pairs.sort((a, b) => a.atMs - b.atMs); }
+      return true;
+    },
+    at(ms = Infinity) { return pairs.findLast(pair => pair.atMs <= ms) ?? null; },
+  };
 }

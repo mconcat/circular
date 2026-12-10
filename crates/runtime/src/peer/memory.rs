@@ -9,7 +9,6 @@ use super::protocol::*;
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct MemoryPeerContactCounts {
-    pub discover: usize,
     pub bind: usize,
     pub send: usize,
     pub receive: usize,
@@ -24,10 +23,14 @@ struct MemoryBinding {
     inbound_policy: InboundPolicy,
     inbox_capacity: NonZeroUsize,
     pending: VecDeque<PeerEventEnvelope>,
+    closing: bool,
 }
 
 impl MemoryBinding {
     fn admit_inbound(&self, source: &PeerAddress) -> Result<(), PeerFailure> {
+        if self.closing {
+            return Err(PeerFailure::BindingStale(self.public.id().clone()));
+        }
         let pending_inbound = self
             .pending
             .iter()
@@ -48,7 +51,6 @@ impl MemoryBinding {
 
 #[derive(Debug, Default)]
 struct MemoryRealm {
-    external_peers: BTreeMap<PeerId, Peer>,
     external_inboxes: BTreeMap<PeerId, Vec<PeerMessage>>,
     bindings: BTreeMap<PeerBindingId, MemoryBinding>,
 }
@@ -78,7 +80,6 @@ impl MemoryPeerAdapter {
             receive_waker: None,
             name,
             capabilities: PeerAdapterCapabilities::new(
-                PeerDiscoveryMode::Snapshot,
                 PeerAdvertisementMode::NativePeer,
                 true,
                 true,
@@ -104,26 +105,16 @@ impl MemoryPeerAdapter {
         }
     }
 
-    pub fn register_external_peer(
-        &mut self,
-        realm: PeerRealmId,
-        display_name: PeerDisplayName,
-        kind: PeerKind,
-        availability: PeerAvailability,
-        capabilities: PeerCapabilities,
-    ) -> Peer {
+    pub fn register_external_peer(&mut self, realm: PeerRealmId) -> PeerAddress {
         let peer_id = generated_id(b"peer", self.next_peer);
         self.next_peer = self.next_peer.saturating_add(1);
         let address = PeerAddress::new(self.name.clone(), realm.clone(), peer_id);
-        let peer = Peer::new(address, display_name, kind, availability, capabilities);
-        let state = self.realms.entry(realm).or_default();
-        state
-            .external_peers
-            .insert(peer.address().peer().clone(), peer.clone());
-        state
+        self.realms
+            .entry(realm)
+            .or_default()
             .external_inboxes
-            .insert(peer.address().peer().clone(), Vec::new());
-        peer
+            .insert(address.peer().clone(), Vec::new());
+        address
     }
 
     #[must_use]
@@ -174,7 +165,7 @@ impl MemoryPeerAdapter {
                 .realms
                 .get(&realm_id)
                 .ok_or_else(|| PeerFailure::PeerNotFound(request.from.clone()))?;
-            if !realm.external_peers.contains_key(request.from.peer()) {
+            if !realm.external_inboxes.contains_key(request.from.peer()) {
                 return Err(PeerFailure::PeerNotFound(request.from));
             }
             realm
@@ -280,36 +271,11 @@ impl PeerAdapter for MemoryPeerAdapter {
         &self.capabilities
     }
 
-    fn discover(&mut self, request: DiscoverRequest) -> Result<PeerSnapshot, PeerFailure> {
-        self.counts.discover += 1;
-        if request.adapter() != &self.name {
-            return Err(PeerFailure::WrongAdapter {
-                expected: self.name.clone(),
-                actual: request.adapter().clone(),
-            });
-        }
-        let observed_at = self.next_stamp();
-        let mut peers = Vec::new();
-        if let Some(realm) = self.realms.get(request.realm()) {
-            peers.extend(realm.external_peers.values().cloned());
-            peers.extend(realm.bindings.values().map(|binding| {
-                Peer::new(
-                    binding.public.address().clone(),
-                    binding.public.effective_name().clone(),
-                    PeerKind::Other,
-                    PeerAvailability::Idle,
-                    PeerCapabilities::new(true, true, true),
-                )
-            }));
-        }
-        if let Some(name) = request.display_name() {
-            peers.retain(|peer| peer.display_name() == name);
-        }
-        peers.sort_by(|left, right| left.address().cmp(right.address()));
-        Ok(PeerSnapshot::new(request.realm, peers, observed_at))
-    }
-
-    fn bind(&mut self, request: BindRequest) -> Result<PeerBinding, PeerFailure> {
+    fn bind(
+        &mut self,
+        request: BindRequest,
+        _resume: &crate::BindResume,
+    ) -> Result<PeerBinding, PeerFailure> {
         self.counts.bind += 1;
         if let Some(name) = request.requested_name.as_ref()
             && let Some(realm) = self.realms.get(&request.realm)
@@ -353,6 +319,7 @@ impl PeerAdapter for MemoryPeerAdapter {
                     inbound_policy: request.inbound_policy,
                     inbox_capacity: request.inbox_capacity,
                     pending: VecDeque::new(),
+                    closing: false,
                 },
             );
         Ok(binding)
@@ -393,7 +360,7 @@ impl PeerAdapter for MemoryPeerAdapter {
             .find(|binding| binding.public.address() == request.target());
         if let Some(binding) = target_binding {
             binding.admit_inbound(&source)?;
-        } else if !realm.external_peers.contains_key(request.target().peer()) {
+        } else if !realm.external_inboxes.contains_key(request.target().peer()) {
             if self.retired_addresses.contains(request.target()) {
                 return Err(PeerFailure::AddressStale(request.target));
             }
@@ -455,6 +422,7 @@ impl PeerAdapter for MemoryPeerAdapter {
             Some(provider_id),
             DeliveryDisposition::Accepted,
             accepted_at,
+            crate::OpaqueProviderFields::empty(),
         )
         .expect("Accepted is a valid submission disposition"))
     }
@@ -543,6 +511,7 @@ impl PeerAdapter for MemoryPeerAdapter {
     fn unbind(&mut self, binding: &PeerBindingId) -> Result<UnbindReceipt, PeerFailure> {
         self.counts.unbind += 1;
         let realm_id = self.find_binding_realm(binding)?;
+        self.binding_mut(&realm_id, binding)?.closing = true;
         let pending_count = self
             .realms
             .get(&realm_id)

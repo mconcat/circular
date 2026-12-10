@@ -1,14 +1,11 @@
 
 use crate::UnboundInvocationAuthority;
 use crate::activation::{
-    ActivationError, ActivationRequest, CapabilityAdmission, FactoryActivation, GrantBundleIssuer,
-    RegisteredFactoryDispatcher, ScopeGrantView, StaticRequirementError,
-    UnconditionalRequirementResolver, activate_registered,
+    ActivationError, ActivationRequest, CapabilityAdmission, ConfigRequirementResolver,
+    FactoryActivation, GrantBundleIssuer, RegisteredFactoryDispatcher, ScopeGrantView,
+    activate_registered,
 };
-use crate::activation_config::fold_config;
-#[cfg(test)]
-use crate::actor_registry::resolve_plan;
-use crate::actor_registry::{PlanRegistryError, RegistryProfile};
+use crate::actor_registry::RegistryProfile;
 use crate::authoring_assembly::projection::AuthoredProjection;
 use circular_actors::{
     ActorType, ProductActor, ProductFactoryError, ProductPayload, product_actor_factory,
@@ -16,12 +13,13 @@ use circular_actors::{
 };
 use circular_plan::{ActorDecl, NamedActorId, ScopeRoleTable, admit_template};
 use circular_runtime::{
-    ActorTypes, AgentHarness, AgentHarnessAuthorityBearer, AgentHarnessGrant, Capability,
-    FilesystemAuthorityBearer, FsRead, FsReadGrant, FsWrite, FsWriteGrant, Granted, HttpFetch,
-    HttpFetchAuthorityBearer, HttpFetchGrant, InstanceAuthority, PeerAdvertise, PeerAdvertiseGrant,
-    PeerAuthorityBearer, PeerDiscover, PeerDiscoverGrant, PeerReceive, PeerReceiveGrant, PeerSend,
-    PeerSendGrant, ProcessAuthorityBearer, ProcessSpawn, UserNotify, UserNotifyAuthorityBearer,
-    UserNotifyGrant, WorkspaceProcessGrant,
+    ActorTypes, AgentHarness, AgentHarnessAuthorityBearer, AgentHarnessGrant, Capability, Edit,
+    EditAuthorityBearer, EditGrant, EffectFailure, FilesystemAuthorityBearer, FsRead, FsReadGrant,
+    FsWrite, FsWriteGrant, Granted, HttpFetch, HttpFetchAuthorityBearer, HttpFetchGrant,
+    HttpHeader, HttpHeaderValue, HttpUrl, InstanceAuthority, NetworkListen, NetworkListenGrant,
+    NormalizedPath, NotificationChannel, PeerAdvertise, PeerAdvertiseGrant, PeerAuthorityBearer,
+    PeerReceive, PeerReceiveGrant, PeerSend, PeerSendGrant, ProcessAuthorityBearer, ProcessSpawn,
+    UserNotify, UserNotifyAuthorityBearer, UserNotifyGrant, WorkspaceProcessGrant,
 };
 use std::collections::BTreeMap;
 use std::error::Error;
@@ -33,6 +31,7 @@ macro_rules! capability_grant_table {
         #[derive(Clone, Debug, Default, Eq, PartialEq)]
         struct ProductActorCapabilityGrants {
             $( $field: Option<$grant>, )+
+            http_secrets: std::collections::BTreeSet<Box<str>>,
         }
 
         /// A supported capability carries the exact grant selected by the profile.
@@ -86,6 +85,15 @@ macro_rules! capability_grant_table {
                 }
             )+
 
+            pub(crate) fn with_http_secrets(
+                mut self,
+                actor: NamedActorId,
+                names: std::collections::BTreeSet<Box<str>>,
+            ) -> Self {
+                self.actors.entry(actor).or_default().http_secrets = names;
+                self
+            }
+
             fn get(&self, actor: &NamedActorId) -> Option<&ProductActorCapabilityGrants> {
                 self.actors.get(actor)
             }
@@ -131,7 +139,8 @@ macro_rules! capability_grant_table {
         pub struct TapPilotGrantBundle {
             actor: NamedActorId,
             instance: Option<InstanceAuthority<ProductInstanceSeal>>,
-            $( $field: Option<Granted<$capability>>, )+
+            $( $field: Option<(Granted<$capability>, $grant)>, )+
+            http_secrets: std::collections::BTreeSet<Box<str>>,
         }
 
         impl TapPilotGrantBundle {
@@ -146,7 +155,8 @@ macro_rules! capability_grant_table {
                     instance,
                     $( $field: typed
                         .and_then(|grants| grants.$field.as_ref())
-                        .and_then(|grant| grant.evidence_for(required)), )+
+                        .and_then(|grant| grant.evidence_for(required).map(|evidence| (evidence, grant.clone()))), )+
+                    http_secrets: typed.map(|grants| grants.http_secrets.clone()).unwrap_or_default(),
                 }
             }
         }
@@ -158,66 +168,115 @@ capability_grant_table! {
     fs_read: FsRead => FsReadGrant { with: with_fs_read },
     fs_write: FsWrite => FsWriteGrant { with: with_fs_write },
     http_fetch: HttpFetch => HttpFetchGrant { with: with_http_fetch },
+    network_listen: NetworkListen => NetworkListenGrant { with: with_network_listen },
     process_spawn: ProcessSpawn => WorkspaceProcessGrant { with: with_process_spawn },
     user_notify: UserNotify => UserNotifyGrant { with: with_user_notify },
-    peer_discover: PeerDiscover => PeerDiscoverGrant { with: with_peer_discover },
     peer_send: PeerSend => PeerSendGrant { with: with_peer_send },
     peer_advertise: PeerAdvertise => PeerAdvertiseGrant { with: with_peer_advertise },
     peer_receive: PeerReceive => PeerReceiveGrant { with: with_peer_receive },
+    edit: Edit => EditGrant { with: with_edit },
 }
 
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub enum ProductInstanceSeal {}
 
+impl TapPilotGrantBundle {
+    pub(crate) fn network_listen_grant(&self) -> Option<&NetworkListenGrant> {
+        self.network_listen.as_ref().map(|(_, grant)| grant)
+    }
+}
+
+impl EditAuthorityBearer for TapPilotGrantBundle {
+    fn edit_authority(&self) -> Option<Granted<Edit>> {
+        self.edit.as_ref().map(|(evidence, _)| *evidence)
+    }
+}
+
 impl AgentHarnessAuthorityBearer for TapPilotGrantBundle {
     fn agent_harness_authority(&self) -> Option<Granted<AgentHarness>> {
-        self.agent_harness
+        self.agent_harness.as_ref().map(|(evidence, _)| *evidence)
     }
 }
 
 impl FilesystemAuthorityBearer for TapPilotGrantBundle {
-    fn fs_read_authority(&self) -> Option<Granted<FsRead>> {
+    fn fs_read_authority(&self, path: &NormalizedPath) -> Result<Granted<FsRead>, EffectFailure> {
         self.fs_read
+            .as_ref()
+            .filter(|(_, grant)| grant.parameters().allows(path))
+            .map(|(evidence, _)| *evidence)
+            .ok_or(EffectFailure::ParameterDenied {
+                capability: Capability::FsRead,
+            })
     }
 
-    fn fs_write_authority(&self) -> Option<Granted<FsWrite>> {
+    fn fs_write_authority(&self, path: &NormalizedPath) -> Result<Granted<FsWrite>, EffectFailure> {
         self.fs_write
+            .as_ref()
+            .filter(|(_, grant)| grant.parameters().allows(path))
+            .map(|(evidence, _)| *evidence)
+            .ok_or(EffectFailure::ParameterDenied {
+                capability: Capability::FsWrite,
+            })
     }
 }
 
 impl ProcessAuthorityBearer for TapPilotGrantBundle {
-    fn process_spawn_authority(&self) -> Option<Granted<ProcessSpawn>> {
+    fn process_spawn_authority(
+        &self,
+        program: &circular_runtime::ProgramName,
+    ) -> Result<Granted<ProcessSpawn>, EffectFailure> {
         self.process_spawn
+            .as_ref()
+            .filter(|(_, grant)| {
+                grant.parameters().targets().allows(program)
+                    && std::path::Path::new(program.as_str()).is_absolute()
+            })
+            .map(|(evidence, _)| *evidence)
+            .ok_or(EffectFailure::ParameterDenied {
+                capability: Capability::ProcessSpawn,
+            })
     }
 }
 
 impl UserNotifyAuthorityBearer for TapPilotGrantBundle {
-    fn user_notify_authority(&self) -> Option<Granted<UserNotify>> {
+    fn user_notify_authority(&self, channel: &NotificationChannel) -> Option<Granted<UserNotify>> {
         self.user_notify
+            .as_ref()
+            .filter(|(_, grant)| grant.parameters().allows(channel))
+            .map(|(evidence, _)| *evidence)
     }
 }
 
 impl HttpFetchAuthorityBearer for TapPilotGrantBundle {
-    fn http_fetch_authority(&self) -> Option<Granted<HttpFetch>> {
+    fn http_fetch_authority(
+        &self,
+        url: &HttpUrl,
+        headers: &[HttpHeader],
+    ) -> Option<Granted<HttpFetch>> {
         self.http_fetch
+            .as_ref()
+            .filter(|(_, grant)| {
+                grant.parameters().allows(url.host())
+                    && headers.iter().all(|header| match header.value() {
+                        HttpHeaderValue::Plain(_) => true,
+                        HttpHeaderValue::Secret(name) => self.http_secrets.contains(name),
+                    })
+            })
+            .map(|(evidence, _)| *evidence)
     }
 }
 
 impl PeerAuthorityBearer for TapPilotGrantBundle {
-    fn peer_discover_authority(&self) -> Option<Granted<PeerDiscover>> {
-        self.peer_discover
-    }
-
     fn peer_send_authority(&self) -> Option<Granted<PeerSend>> {
-        self.peer_send
+        self.peer_send.as_ref().map(|(evidence, _)| *evidence)
     }
 
     fn peer_advertise_authority(&self) -> Option<Granted<PeerAdvertise>> {
-        self.peer_advertise
+        self.peer_advertise.as_ref().map(|(evidence, _)| *evidence)
     }
 
     fn peer_receive_authority(&self) -> Option<Granted<PeerReceive>> {
-        self.peer_receive
+        self.peer_receive.as_ref().map(|(evidence, _)| *evidence)
     }
 }
 
@@ -241,7 +300,6 @@ impl fmt::Debug for TapPilotGrantBundle {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum TapPilotBoundaryError {
     UnexpectedActorType(ActorType),
-    ConfigFold(String),
     UnexpectedRequirements,
     CanonicalSpecMismatch,
     BundleActorMismatch,
@@ -253,23 +311,22 @@ pub enum TapPilotBoundaryError {
 impl fmt::Display for TapPilotBoundaryError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::ConfigFold(detail) => formatter.write_str(detail),
             Self::UnexpectedActorType(actor_type) => {
                 write!(
                     formatter,
-                    "actor type is not supported by bang pilot: {actor_type:?}"
+                    "no factory for {actor_type:?} in this registry profile"
                 )
             }
             Self::UnexpectedRequirements => formatter
                 .write_str("activation capability requirements differ from canonical registration"),
             Self::CanonicalSpecMismatch => {
-                formatter.write_str("bang activation spec differs from canonical registration")
+                formatter.write_str("activation spec does not match the actor type's registration")
             }
             Self::BundleActorMismatch => {
-                formatter.write_str("bang grant bundle and activation target different actors")
+                formatter.write_str("grant bundle belongs to a different actor")
             }
             Self::UnexpectedSourceArm => {
-                formatter.write_str("bang cannot be activated through a source factory variant")
+                formatter.write_str("this actor type cannot use a source factory")
             }
             Self::StaleInstanceGrant => {
                 formatter.write_str("activation instance grant belongs to another actor")
@@ -283,8 +340,7 @@ impl Error for TapPilotBoundaryError {
     fn source(&self) -> Option<&(dyn Error + 'static)> {
         match self {
             Self::Factory(error, _) => Some(error),
-            Self::ConfigFold(_)
-            | Self::UnexpectedActorType(_)
+            Self::UnexpectedActorType(_)
             | Self::UnexpectedRequirements
             | Self::CanonicalSpecMismatch
             | Self::BundleActorMismatch
@@ -325,22 +381,19 @@ fn validate_registered_element(
     actor_type: ActorType,
     spec: &'static circular_actors::ActorSpec,
     required: &circular_runtime::CapabilitySet,
-    config: &circular_plan::Config,
+    config: &circular_runtime::FoldedConfig,
 ) -> Result<(), TapPilotBoundaryError> {
     if !std::ptr::eq(spec, registration(actor_type).spec()) {
         return Err(TapPilotBoundaryError::CanonicalSpecMismatch);
     }
-    let declared = spec
-        .requires()
-        .iter()
-        .filter(|rule| {
-            crate::actor_capability::required_config(actor_type, config, rule.capability())
-        })
-        .fold(circular_runtime::CapabilitySet::empty(), |set, rule| {
+    let declared = crate::actor_capability::required_rules(actor_type, config.value()).fold(
+        circular_runtime::CapabilitySet::empty(),
+        |set, rule| {
             set.join(&circular_runtime::CapabilitySet::singleton(
                 rule.capability(),
             ))
-        });
+        },
+    );
     if required != &declared {
         return Err(TapPilotBoundaryError::UnexpectedRequirements);
     }
@@ -427,20 +480,13 @@ where
         let factory = actor_factory::<T>(self.registry, request.actor_type()).ok_or(
             TapPilotBoundaryError::UnexpectedActorType(request.actor_type()),
         )?;
-        let folded = fold_config(request.actor_type(), request.config()).map_err(|error| {
-            TapPilotBoundaryError::ConfigFold(crate::activation_config::config_rejection(
-                request.actor().name().as_str(),
-                "config",
-                request.config(),
-                error,
-            ))
-        })?;
+        let folded = request.config();
         factory
-            .create(&folded, request.bundle(), request.inlets())
+            .create(folded, request.bundle(), request.inlets())
             .map_err(|error| {
                 let reason = crate::activation_config::factory_rejection_reason(
                     request.actor().name().as_str(),
-                    &folded,
+                    folded,
                     &error,
                 );
                 TapPilotBoundaryError::Factory(error, reason)
@@ -451,7 +497,7 @@ where
         &mut self,
         request: FactoryActivation<'_, TapPilotGrantBundle>,
     ) -> Result<Self::Activated, Self::Error> {
-        if !matches!(request.actor_type(), ActorType::Otlp | ActorType::Listener) {
+        if !matches!(request.actor_type(), ActorType::Otlp | ActorType::Webhook) {
             return reject_source_arm();
         }
         self.activate_actor(request)
@@ -472,13 +518,11 @@ pub(crate) fn instance_grant(
 }
 
 type RegisteredBangActivationError =
-    ActivationError<StaticRequirementError, TapPilotBoundaryError, TapPilotBoundaryError>;
+    ActivationError<std::convert::Infallible, TapPilotBoundaryError, TapPilotBoundaryError>;
 
 #[derive(Debug)]
 pub enum TapPilotActivationError {
-    MissingActor(NamedActorId),
     Boundary(TapPilotBoundaryError),
-    AuthoredProjection(PlanRegistryError),
     Registered(RegisteredBangActivationError),
     InstanceAdmission(circular_plan::ScopeAdmissionError),
     /// This actor has no durable Activated lifecycle witness.
@@ -490,17 +534,10 @@ pub enum TapPilotActivationError {
 impl fmt::Display for TapPilotActivationError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::MissingActor(actor) => {
-                write!(
-                    formatter,
-                    "bang activation target is missing from the plan: {actor:?}"
-                )
-            }
             Self::Boundary(error) => error.fmt(formatter),
-            Self::AuthoredProjection(error) => error.fmt(formatter),
             Self::Registered(error) => error.fmt(formatter),
             Self::InstanceAdmission(error) => {
-                write!(formatter, "replicator template rejected: {error:?}")
+                write!(formatter, "replicator template rejected: {error}")
             }
             Self::MissingActivationWitness => {
                 formatter.write_str("has no Activated lifecycle witness")
@@ -516,30 +553,29 @@ impl Error for TapPilotActivationError {
     fn source(&self) -> Option<&(dyn Error + 'static)> {
         match self {
             Self::Boundary(error) => Some(error),
-            Self::AuthoredProjection(error) => Some(error),
             Self::Registered(error) => Some(error),
             Self::InstanceAdmission(error) => Some(error),
-            Self::MissingActivationWitness | Self::Registration(_) | Self::MissingActor(_) => None,
+            Self::MissingActivationWitness | Self::Registration(_) => None,
         }
     }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub(crate) struct StandingDeclarations {
-    inlets: std::collections::BTreeMap<NamedActorId, circular_actors::ResolvedInletShapes>,
+pub(crate) struct FlatDeclarations {
+    actors: BTreeMap<NamedActorId, ()>,
     scopes: ScopeRoleTable,
     refused:
         std::collections::BTreeMap<NamedActorId, crate::activation_detail::RegistrationFailure>,
 }
 
-impl StandingDeclarations {
-    pub(crate) fn for_actors<'a>(&self, actors: impl Iterator<Item = &'a NamedActorId>) -> Self {
+impl FlatDeclarations {
+    pub(crate) fn for_actors<'a>(&self, selected: impl Iterator<Item = &'a NamedActorId>) -> Self {
         let mut scopes = ScopeRoleTable::new();
-        let mut inlets = BTreeMap::new();
+        let mut actors = BTreeMap::new();
         let mut refused = BTreeMap::new();
-        for actor in actors {
-            if let Some(shape) = self.inlets.get(actor) {
-                inlets.insert(actor.clone(), shape.clone());
+        for actor in selected {
+            if self.actors.contains_key(actor) {
+                actors.insert(actor.clone(), ());
             }
             if let Some(failure) = self.refused.get(actor) {
                 refused.insert(actor.clone(), failure.clone());
@@ -552,29 +588,42 @@ impl StandingDeclarations {
                     scopes.declare(scope, role);
                 }
             }
+            if let Ok(child) = actor
+                .scope()
+                .append_segment(circular_plan::ScopeSeg::Child(actor.name().clone()))
+                && let Some(role) = self.scopes.role_at(&child)
+            {
+                scopes.declare(child, role);
+            }
         }
         Self {
-            inlets,
+            actors,
             scopes,
             refused,
         }
     }
 
-    pub(crate) fn admit(
-        plan: &AuthoredProjection,
-        registry: RegistryProfile,
-    ) -> Result<Self, TapPilotActivationError> {
-        let inlets = crate::actor_registry::resolve_plan_inlets(plan, registry)
-            .map_err(TapPilotActivationError::AuthoredProjection)?;
-        Ok(Self {
+    pub(crate) fn from_plan(plan: &AuthoredProjection) -> Self {
+        let actors = crate::authoring_assembly::projection::fold_projection(plan, |layer| {
+            let mut actors: BTreeMap<_, ()> = layer
+                .actors()
+                .keys()
+                .map(|actor| (actor.clone(), ()))
+                .collect();
+            for child in layer.into_scopes().into_values() {
+                actors.extend(child);
+            }
+            actors
+        });
+        Self {
             scopes: crate::authoring_assembly::projection::scope_roles(plan),
-            inlets,
+            actors,
             refused: plan
                 .refused()
                 .iter()
                 .map(|(actor, refused)| (actor.clone(), refused.failure()))
                 .collect(),
-        })
+        }
     }
 
     pub(crate) fn refused(
@@ -586,13 +635,15 @@ impl StandingDeclarations {
             .or_else(|| self.refused.get(&self.prototype_of(actor)?))
     }
 
-    pub(crate) fn inlets_for(&self, actor: &NamedActorId) -> &circular_actors::ResolvedInletShapes {
-        static UNRESOLVED: std::sync::LazyLock<circular_actors::ResolvedInletShapes> =
-            std::sync::LazyLock::new(circular_actors::ResolvedInletShapes::default);
-        self.inlets
-            .get(actor)
-            .or_else(|| self.inlets.get(&self.prototype_of(actor)?))
-            .unwrap_or(&UNRESOLVED)
+    pub(crate) fn actors_under<'a>(
+        &'a self,
+        scope: &'a circular_plan::ScopeId,
+    ) -> impl Iterator<Item = &'a NamedActorId> {
+        crate::kernel::share::under(&self.actors, scope).map(|(actor, _)| actor)
+    }
+
+    pub(crate) fn contains(&self, actor: &NamedActorId) -> bool {
+        self.actors.contains_key(actor)
     }
 
     pub(crate) fn prototype_of(&self, actor: &NamedActorId) -> Option<NamedActorId> {
@@ -608,6 +659,68 @@ impl StandingDeclarations {
     ) -> Result<Option<(NamedActorId, circular_plan::AdmittedTemplate)>, TapPilotActivationError>
     {
         instance_grant(&self.scopes, actor, declaration)
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct StandingDeclarations {
+    registry: RegistryProfile,
+    flat: FlatDeclarations,
+    inlets: BTreeMap<NamedActorId, circular_actors::ResolvedInletShapes>,
+}
+
+impl std::ops::Deref for StandingDeclarations {
+    type Target = FlatDeclarations;
+
+    fn deref(&self) -> &Self::Target {
+        &self.flat
+    }
+}
+
+impl StandingDeclarations {
+    pub(crate) fn registry(&self) -> RegistryProfile {
+        self.registry
+    }
+
+    pub(crate) fn from_flat(flat: FlatDeclarations, ports: &crate::ResolvedRevisionPorts) -> Self {
+        let mut resolved = ports.inlets();
+        Self::with_inlets(flat, ports.registry(), |actor| resolved.remove(actor))
+    }
+
+    pub(crate) fn for_flat(&self, flat: FlatDeclarations) -> Self {
+        Self::with_inlets(flat, self.registry, |actor| self.inlets.get(actor).cloned())
+    }
+
+    fn with_inlets(
+        flat: FlatDeclarations,
+        registry: RegistryProfile,
+        mut resolved: impl FnMut(&NamedActorId) -> Option<circular_actors::ResolvedInletShapes>,
+    ) -> Self {
+        let inlets = flat
+            .actors
+            .keys()
+            .map(|actor| (actor.clone(), resolved(actor).unwrap_or_default()))
+            .collect();
+        Self {
+            flat,
+            inlets,
+            registry,
+        }
+    }
+
+    pub(crate) fn inlets_for(&self, actor: &NamedActorId) -> &circular_actors::ResolvedInletShapes {
+        static UNRESOLVED: std::sync::LazyLock<circular_actors::ResolvedInletShapes> =
+            std::sync::LazyLock::new(circular_actors::ResolvedInletShapes::default);
+        self.inlets
+            .get(actor)
+            .or_else(|| self.inlets.get(&self.prototype_of(actor)?))
+            .unwrap_or(&UNRESOLVED)
+    }
+
+    pub(crate) fn resolved_inlets(
+        &self,
+    ) -> impl Iterator<Item = (&NamedActorId, &circular_actors::ResolvedInletShapes)> {
+        self.inlets.iter()
     }
 }
 
@@ -650,30 +763,12 @@ where
     T::StateVersion: From<u16> + PartialEq,
     T::Event: circular_actors::StampedEvent,
 {
-    #[cfg(test)]
-    pub fn activate_from_plan(
-        &mut self,
-        plan: &AuthoredProjection,
-        actor: &NamedActorId,
-    ) -> Result<
-        UnboundInvocationAuthority<ProductActor<T>, TapPilotGrantBundle>,
-        TapPilotActivationError,
-    > {
-        let declaration = plan
-            .graph()
-            .actors()
-            .get(actor)
-            .ok_or_else(|| TapPilotActivationError::MissingActor(actor.clone()))?
-            .clone();
-        let standing = StandingDeclarations::admit(plan, self.registry)?;
-        self.activate_declared(&standing, actor, &declaration)
-    }
-
     pub(crate) fn activate_declared(
         &mut self,
         standing: &StandingDeclarations,
         actor: &NamedActorId,
         declaration: &ActorDecl,
+        folded: &circular_runtime::FoldedConfig,
     ) -> Result<
         UnboundInvocationAuthority<ProductActor<T>, TapPilotGrantBundle>,
         TapPilotActivationError,
@@ -692,8 +787,8 @@ where
             None => &self.grants,
         };
         activate_registered(
-            ActivationRequest::new(actor, declaration, standing.inlets_for(actor)),
-            &UnconditionalRequirementResolver,
+            ActivationRequest::new(actor, declaration, folded, standing.inlets_for(actor)),
+            &ConfigRequirementResolver,
             grants,
             &mut self.issuer,
             &mut self.dispatcher,
@@ -705,7 +800,8 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::actor_registry::default_plan_port;
+    use crate::ResolvedRevisionPorts;
+    use crate::actor_registry::{PlanRegistryError, default_plan_port};
     use crate::authoring_assembly::projection::AuthoredProjectionBuilder;
     use circular_actors::{FieldMap, Name as ShapeName, ProductPayload, ProductValue, Shape, Side};
     use circular_core::Value;
@@ -719,9 +815,7 @@ mod tests {
         Endpoint, Generation, GenerationVector, Incarnation, Name, NonContainerActorDecl, PortId,
         PositiveCapacity, ScopeRole, WirePolicy,
     };
-    use circular_runtime::{
-        Capability, CapabilitySet, IncarnationState, IngressEdges, RestartBudget, RestartParameters,
-    };
+    use circular_runtime::{Capability, CapabilitySet};
     use std::collections::BTreeMap;
     use std::num::NonZeroUsize;
     use std::sync::Arc;
@@ -744,10 +838,6 @@ mod tests {
                 &required,
             );
             for (candidate, present) in [
-                (
-                    Capability::PeerDiscover,
-                    bundle.peer_discover_authority().is_some(),
-                ),
                 (Capability::PeerSend, bundle.peer_send_authority().is_some()),
                 (
                     Capability::PeerAdvertise,
@@ -768,10 +858,87 @@ mod tests {
     }
 
     #[test]
-    fn peer_discover_grant_issues_only_requested_discover_authority() {
-        assert_peer_grant(Capability::PeerDiscover, |catalog, actor| {
-            catalog.with_peer_discover(actor, PeerDiscoverGrant::peer_discover([]))
-        });
+    fn http_authority_uses_declared_secret_names_and_url_provenance() {
+        use circular_core::{FieldPath, Value};
+        use circular_protocol::declaration_payload::ConfigReference;
+
+        let actor = NamedActorId::new(
+            circular_plan::ScopeId::root(),
+            Name::from_normalized("request"),
+        );
+        let url = HttpUrl::try_new("https://one.example/path").unwrap();
+        let header = HttpHeader::try_new_secret("authorization", "bearer").unwrap();
+        let declaration = |policy| {
+            let config = Value::object([
+                ("method", Value::string("get")),
+                ("url", Value::string(url.as_str())),
+                (
+                    "headers",
+                    Value::array([Value::object([
+                        ("name", Value::string("authorization")),
+                        ("secret", Value::string("bearer")),
+                    ])
+                    .unwrap()]),
+                ),
+                (
+                    "capabilities",
+                    Value::object([("HttpFetch", policy)]).unwrap(),
+                ),
+            ])
+            .unwrap();
+            ActorDecl::new(
+                ActorDomain::new(
+                    ActorType::Request,
+                    Config::from_wire_value(&config).unwrap(),
+                ),
+                ActorFlags::default(),
+            )
+        };
+        let reference = ConfigReference {
+            slot: FieldPath::root().key("url"),
+            from: (actor.clone(), "url".into()),
+        };
+        let profile = crate::execution_profile::ProductExecutionProfile::default();
+        let bundle = |declaration: &ActorDecl| {
+            let catalog = profile.capability_grants_for([(&actor, declaration)]);
+            TapPilotGrantBundle::issue_typed(
+                actor.clone(),
+                None,
+                catalog.get(&actor),
+                &CapabilitySet::singleton(Capability::HttpFetch),
+            )
+        };
+        let literal = declaration(Value::object([("approval", Value::string("none"))]).unwrap());
+        assert!(
+            bundle(&literal)
+                .http_fetch_authority(&url, std::slice::from_ref(&header))
+                .is_some()
+        );
+        let dynamic = literal.with_config_refs(vec![reference.clone()]);
+        assert!(bundle(&dynamic).http_fetch_authority(&url, &[]).is_none());
+        let explicit = declaration(
+            Value::object([
+                ("approval", Value::string("none")),
+                ("hosts", Value::array([Value::string("one.example")])),
+            ])
+            .unwrap(),
+        )
+        .with_config_refs(vec![reference]);
+        let granted = bundle(&explicit);
+        assert!(granted.http_fetch_authority(&url, &[header]).is_some());
+        assert!(
+            granted
+                .http_fetch_authority(
+                    &url,
+                    &[HttpHeader::try_new_secret("authorization", "other").unwrap()]
+                )
+                .is_none()
+        );
+        assert!(
+            granted
+                .http_fetch_authority(&HttpUrl::try_new("https://two.example").unwrap(), &[])
+                .is_none()
+        );
     }
 
     #[test]
@@ -889,7 +1056,12 @@ mod tests {
             )
             .unwrap();
         let plan = builder.finish().unwrap();
-        resolve_plan(&plan, RegistryProfile::Fixture).unwrap();
+        ResolvedRevisionPorts::resolve(
+            &plan,
+            crate::run_graph::flatten(&plan).as_ref(),
+            RegistryProfile::Fixture,
+        )
+        .unwrap();
         PublishedBangPlan { first, second }
     }
 
@@ -900,7 +1072,7 @@ mod tests {
                 ActorType::Tap,
                 registration(ActorType::Route).spec(),
                 &CapabilitySet::empty(),
-                &Config::default(),
+                &crate::fold_config(ActorType::Tap, &Config::default()).unwrap(),
             ),
             Err(TapPilotBoundaryError::CanonicalSpecMismatch)
         );
@@ -909,7 +1081,7 @@ mod tests {
                 ActorType::Tap,
                 registration(ActorType::Tap).spec(),
                 &CapabilitySet::singleton(Capability::FsRead),
-                &Config::default(),
+                &crate::fold_config(ActorType::Tap, &Config::default()).unwrap(),
             ),
             Err(TapPilotBoundaryError::UnexpectedRequirements)
         );
@@ -925,12 +1097,14 @@ mod tests {
             fs_read: None,
             fs_write: None,
             http_fetch: None,
+            network_listen: None,
             process_spawn: None,
             user_notify: None,
-            peer_discover: None,
             peer_send: None,
             peer_advertise: None,
             peer_receive: None,
+            edit: None,
+            http_secrets: Default::default(),
         };
 
         assert_eq!(validate_bundle_actor(&bundle, &first), Ok(()));
@@ -953,20 +1127,20 @@ mod tests {
                 declaration(ActorType::FixtureInput, Config::default()),
             )
             .unwrap();
-        let bang = builder
+        builder
             .add_actor(
                 Name::from_normalized("bang"),
                 declaration(ActorType::Tap, Config::default()),
             )
             .unwrap();
         let plan = builder.finish().unwrap();
-        let mut profile = TapPilotActivationProfile::<PilotTypes>::default();
-
         assert!(matches!(
-            profile.activate_from_plan(&plan, &bang),
-            Err(TapPilotActivationError::AuthoredProjection(
-                PlanRegistryError::FixtureLocalActorInPublishedPlan { .. }
-            ))
+            ResolvedRevisionPorts::resolve(
+                &plan,
+                crate::run_graph::flatten(&plan).as_ref(),
+                RegistryProfile::Published
+            ),
+            Err(PlanRegistryError::FixtureLocalActorInPublishedPlan { .. })
         ));
     }
 
@@ -989,7 +1163,19 @@ mod tests {
         assert_ne!(declaration.domain().config(), &Config::default());
         let mut profile = TapPilotActivationProfile::<PilotTypes>::default();
 
-        let result = profile.activate_from_plan(&plan, &bang);
+        let ports = ResolvedRevisionPorts::resolve(
+            &plan,
+            crate::run_graph::flatten(&plan).as_ref(),
+            profile.registry,
+        )
+        .unwrap();
+        let standing = StandingDeclarations::from_flat(FlatDeclarations::from_plan(&plan), &ports);
+        let result = profile.activate_declared(
+            &standing,
+            &bang,
+            declaration,
+            &crate::actor_capability::config(declaration).unwrap(),
+        );
         let reason = result.as_ref().err().unwrap().to_string();
         assert!(
             reason.contains("ConfigRejected: actor `bang`; config.unexpected = []"),

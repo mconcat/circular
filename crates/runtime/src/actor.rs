@@ -1,6 +1,6 @@
 
 use crate::{ActorEffects, EditableActor, EffectOutcome, Effects};
-use circular_core::{ArrivalIndex, RecordedInstant, Stamp, StreamIdentity, Tick};
+use circular_core::{ArrivalIndex, RecordedInstant, StreamIdentity, Tick};
 use circular_plan::{ActorId, ActorType, Config, EdgeId, Incarnation, PortId};
 
 pub trait ActorTypes {
@@ -122,10 +122,9 @@ impl<E> ActorInput<E> {
     }
 }
 
-/// Coordinates supplied by durable admission for one outcome receipt.
+/// Coordinates supplied by durable admission for one outcome or lifecycle arrival.
 struct ContextReceipt {
     index: ArrivalIndex,
-    stamp: Stamp<ActorId>,
     instant: RecordedInstant,
 }
 
@@ -135,6 +134,8 @@ pub struct ActorContext<'call, R: StreamIdentity, G: ?Sized> {
     config: &'call Config,
     grants: &'call G,
     receipt: Option<ContextReceipt>,
+    effect: Option<&'call crate::EffectTerm>,
+    effect_identity: Option<&'call crate::EffectId>,
 }
 
 impl<'call, R: StreamIdentity, G: ?Sized> ActorContext<'call, R, G> {
@@ -151,21 +152,32 @@ impl<'call, R: StreamIdentity, G: ?Sized> ActorContext<'call, R, G> {
             config,
             grants,
             receipt: None,
+            effect: None,
+            effect_identity: None,
         }
     }
 
+    /// The actor's own recorded command whose outcome is being folded.
+    /// Supplied during live processing and replay; it never refers to another actor.
+    pub fn with_effect(mut self, effect: Option<&'call crate::EffectTerm>) -> Self {
+        self.effect = effect;
+        self
+    }
+    /// The recorded product correlation, also available when a failed effect has no payload.
+    pub fn with_effect_identity(mut self, identity: &'call crate::EffectId) -> Self {
+        self.effect_identity = Some(identity);
+        self
+    }
+    pub fn effect_identity(&self) -> Option<&crate::EffectId> {
+        self.effect_identity
+    }
+    pub fn effect(&self) -> Option<&crate::EffectTerm> {
+        self.effect
+    }
+
     #[must_use]
-    pub fn with_arrival(
-        mut self,
-        index: ArrivalIndex,
-        stamp: Stamp<ActorId>,
-        instant: RecordedInstant,
-    ) -> Self {
-        self.receipt = Some(ContextReceipt {
-            index,
-            stamp,
-            instant,
-        });
+    pub fn with_arrival(mut self, index: ArrivalIndex, instant: RecordedInstant) -> Self {
+        self.receipt = Some(ContextReceipt { index, instant });
         self
     }
 
@@ -243,12 +255,32 @@ pub trait EmittingActor<T: ActorTypes, P>:
         ActorEffects::empty()
     }
 
+    fn on_issued(&mut self, _effect: &T::EffectId) {}
+
+    fn on_answer(
+        &mut self,
+        _question: &[u8],
+        _result: &circular_protocol::declaration_payload::CommandResult,
+        _context: &ActorContext<'_, T::Stream, T::Grants>,
+    ) -> ActorEffects<P> {
+        ActorEffects::empty()
+    }
+
+    fn on_adopted(&mut self, _context: &ActorContext<'_, T::Stream, T::Grants>) -> ActorEffects<P> {
+        ActorEffects::empty()
+    }
+
     fn on_lifecycle(
         &mut self,
         _life: ActorLifecycle,
         _context: &ActorContext<'_, T::Stream, T::Grants>,
     ) -> ActorEffects<P> {
         ActorEffects::empty()
+    }
+
+    /// Whether this incarnation owns the pending request answered by this input.
+    fn owns_pending_reply(&self, _inlet: &PortId, _payload: &T::Payload) -> bool {
+        false
     }
 
     fn accepts(&self, _inlet: &PortId) -> bool {
@@ -264,6 +296,7 @@ pub trait EmittingActor<T: ActorTypes, P>:
 pub enum ActorLifecycle {
     Opened,
     Closing,
+    Replacing,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]

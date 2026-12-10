@@ -36,6 +36,14 @@ pub mod agent_harness {
         FailureDetail::new("agent_harness.program_not_executable", None);
 }
 
+/// Terminal binding failure carried by waiting health.
+pub mod agent_terminal {
+    use circular_actors::FailureDetail;
+
+    pub const PROGRAM_NOT_EXECUTABLE: FailureDetail =
+        FailureDetail::new("agent_terminal.program_not_executable", None);
+}
+
 pub mod source {
     use circular_actors::FailureDetail;
 
@@ -142,7 +150,6 @@ pub mod preprocess {
         FailureDetail::new("map.output_shape_unresolved", None);
 
     pub const FILTER_NOT_ACCEPTED: FailureDetail = FailureDetail::new("filter.not_accepted", None);
-    pub const FILTER_EVALUATION: FailureDetail = FailureDetail::new("filter.evaluation", None);
     pub const FILTER_LOWER: FailureDetail = FailureDetail::new("filter.lower", None);
     pub const FILTER_MODE_MISMATCH: FailureDetail =
         FailureDetail::new("filter.mode_mismatch", None);
@@ -165,6 +172,9 @@ pub mod preprocess {
     #[must_use]
     pub fn map(failure: &circular_actors::MapFailure) -> FailureDetail {
         match failure {
+            circular_actors::MapFailure::Evaluation(
+                circular_expr::eval::EvalError::Evaluation(failure),
+            ) => FailureDetail::new(failure.detail_code(), None),
             circular_actors::MapFailure::Evaluation(_) => MAP_TRANSFORM_FAILED,
             circular_actors::MapFailure::OutputShapeNotGround { .. } => MAP_OUTPUT_SHAPE_UNRESOLVED,
         }
@@ -175,7 +185,7 @@ pub mod preprocess {
         use circular_expr::eval::EvalError;
         match failure {
             EvalError::NotAccepted(_) => FILTER_NOT_ACCEPTED,
-            EvalError::Evaluation(_) => FILTER_EVALUATION,
+            EvalError::Evaluation(failure) => FailureDetail::new(failure.detail_code(), None),
             EvalError::Lower(_) => FILTER_LOWER,
             EvalError::ModeMismatch { .. } => FILTER_MODE_MISMATCH,
         }
@@ -207,7 +217,6 @@ pub mod preprocess {
 pub mod activation {
     use circular_actors::FailureDetail;
 
-    pub const MISSING_ACTOR: FailureDetail = FailureDetail::new("activation.missing_actor", None);
     pub const UNEXPECTED_ACTOR_TYPE: FailureDetail =
         FailureDetail::new("activation.unexpected_actor_type", None);
     pub const CONFIG_FOLD: FailureDetail = FailureDetail::new("activation.config_fold", None);
@@ -221,8 +230,6 @@ pub mod activation {
         FailureDetail::new("activation.unexpected_source_arm", None);
     pub const STALE_INSTANCE_GRANT: FailureDetail =
         FailureDetail::new("activation.stale_instance_grant", None);
-    pub const AUTHORED_PROJECTION: FailureDetail =
-        FailureDetail::new("activation.authored_projection", None);
     pub const REQUIREMENT_RESOLUTION: FailureDetail =
         FailureDetail::new("activation.requirement_resolution", None);
     pub const CAPABILITY_DENIED: FailureDetail =
@@ -242,6 +249,23 @@ pub mod activation {
     );
     pub const CONFIG_ADMISSION: FailureDetail =
         FailureDetail::new("activation.config_admission", None);
+    pub(crate) fn config_admission(
+        kind: circular_core::ActorType,
+        error: Option<&circular_actors::CreateInputAdmissionError>,
+    ) -> FailureDetail {
+        let slot = error.and_then(|error| {
+            let path = error.path();
+            let key = path.segments().first()?.as_key()?;
+            circular_actors::registration(kind)
+                .spec()
+                .config()
+                .registered_keys()
+                .find(|name| *name == key)
+        });
+        FailureDetail::new(CONFIG_ADMISSION.code(), slot)
+    }
+    pub const BYPASS_UNSUPPORTED: FailureDetail =
+        FailureDetail::new("activation.bypass_unsupported", None);
     pub const EFFECT_EXECUTOR_REGISTRATION: FailureDetail =
         FailureDetail::new("activation.effect_executor_registration", None);
     pub const JOURNAL_UNAVAILABLE: FailureDetail =
@@ -253,7 +277,6 @@ impl TapPilotBoundaryError {
     pub fn detail(&self) -> FailureDetail {
         match self {
             Self::UnexpectedActorType(_) => activation::UNEXPECTED_ACTOR_TYPE,
-            Self::ConfigFold(_) => activation::CONFIG_FOLD,
             Self::UnexpectedRequirements => activation::UNEXPECTED_REQUIREMENTS,
             Self::CanonicalSpecMismatch => activation::CANONICAL_SPEC_MISMATCH,
             Self::BundleActorMismatch => activation::BUNDLE_ACTOR_MISMATCH,
@@ -269,9 +292,7 @@ impl TapPilotActivationError {
     pub fn detail(&self) -> FailureDetail {
         use crate::activation::ActivationError;
         match self {
-            Self::MissingActor(_) => activation::MISSING_ACTOR,
             Self::Boundary(error) => error.detail(),
-            Self::AuthoredProjection(_) => activation::AUTHORED_PROJECTION,
             Self::Registered(error) => match error {
                 ActivationError::RequirementResolution { .. } => activation::REQUIREMENT_RESOLUTION,
                 ActivationError::CapabilityDenied { .. } => activation::CAPABILITY_DENIED,

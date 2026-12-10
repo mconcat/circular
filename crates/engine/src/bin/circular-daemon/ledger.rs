@@ -1,48 +1,50 @@
+#[path = "ledger_preprocess.rs"]
+mod preprocess;
 #[path = "ledger_projection.rs"]
 pub(crate) mod projection;
 #[path = "ledger_query_cut.rs"]
 mod query_cut;
 #[path = "ledger_timeline.rs"]
 mod timeline;
+pub(crate) use preprocess::Preprocess;
 pub(crate) use query_cut::ReadBound;
 pub(crate) use timeline::unrecorded_timeline_bins;
 
 use crate::authoring_assembly::projection::AuthoredProjection;
-use crate::authoring_assembly::projection::fold_projection;
-use circular_actors::{BaseShape, GroundShape, ProductPayload, Shape};
+use crate::kernel::system::RecoveryRefusal;
+use circular_actors::ProductPayload;
 #[cfg(test)]
 use circular_core::Sequence;
 use circular_core::{BuiltinObservationName, Value};
 use circular_core::{
-    EncodedPayload, NonZeroTicks, PayloadVersionTag, RecordedInstant, Stamp, Tick, TickSource,
-    TicksPerSecond, TimeSourceKind, TimeSourcePlan, WallAnchored,
+    EncodedPayload, NonZeroTicks, PayloadVersionTag, RecordedInstant, Stamp, Tick, TicksPerSecond,
+    TimeSourceKind, TimeSourcePlan, WallAnchored,
 };
-use circular_plan::{
-    ActorId, DeclaredScopeSeg, ExportName, NamedActorId, PortId, Role, ScopeId, ScopeRole,
-};
-use circular_protocol::actor_events::{ActorHealthReason, ActorHealthReasonCode, ActorHealthState};
-use circular_protocol::authoring_snapshot::environment_value;
-use circular_protocol::declaration_payload::{
-    AuthoringEnvironment, PlanExportKey, decode_environment,
-};
-use circular_protocol::{InjectionLedger, InjectionLookup};
+use circular_plan::{ActorId, NamedActorId, PortId, Role, ScopeId, ScopeRole};
+use circular_protocol::InjectionLookup;
+use circular_protocol::actor_events::ActorHealthState;
+use circular_protocol::declaration_payload::PlanExportKey;
 #[cfg(test)]
-use circular_store::{AppendBatch, AppendResult};
+use circular_store::AppendBatch;
 use circular_store::{
     BoundaryFact, BoundaryKey, ClassKey, FailureParams, LiveFrame, ManifestGroups, ObservationKey,
-    OpaqueId, PlacementParams, ProductStore, Record, RevisionContext, RevisionStart, RunInputs,
-    RunManifest, Store, StreamId, StructureFact, TimeParams,
+    OpaqueId, PlacementParams, ProductStore, Record, RevisionContext, RunInputs, RunManifest,
+    StreamId, TimeParams,
 };
-use engine::authoring_assembly::ledger::AuthoringSnapshot;
 use engine::execution_profile::ProductExecutionProfile;
-use engine::{
-    RequestExportIngress, RevisionEpochId, RuntimeApprovalQueue, RuntimeApprovalQueueSnapshot,
-    observation_mount_actor, request_mount_actors,
-};
+use engine::{RevisionEpochId, RuntimeApprovalQueue, RuntimeApprovalQueueSnapshot};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
+/// An Observation cursor completes its envelope-owned class-key prefix with
+/// the occurrence coordinates and bucket. ProductRecordCodec and its durable
+/// record bytes stay unchanged.
+///
+/// An emission record's identity `(producer, sequence)` is its stamp,
+/// which the envelope holds; its class-key body is empty. Its cursor carries that
+/// stamp for the same reason — without it every emission row is one witness, and a
+/// page that ends on one repeats the cursor of an earlier page that did.
 pub(crate) fn record_witness(
     header: &circular_store::RecordHeader<ProductStore>,
 ) -> Result<circular_store::OpaqueWitness, String> {
@@ -59,26 +61,56 @@ pub(crate) fn record_witness(
         return Ok(witness);
     };
     let mut bytes = witness.as_bytes().to_vec();
-    let at = match key {
-        ObservationKey::StreamItem(at, _, _) => {
-            at
+    match key {
+        ObservationKey::StreamItem(at, _, _) | ObservationKey::GlobalItem(at, _, _) => {
+            circular_store::push_stamp(&mut bytes, at)
+                .map_err(|e| format!("record stamp: {e:?}"))?;
         }
-        ObservationKey::GlobalItem(at, _, _) => at,
-        ObservationKey::CheckpointItem(coordinate, _, _) => {
-            let namespace = coordinate.namespace().as_bytes();
-            let length = u32::try_from(namespace.len())
-                .map_err(|_| "record coordinate namespace is too long".to_owned())?;
-            bytes.extend(length.to_be_bytes());
-            bytes.extend(namespace);
-            bytes.extend(coordinate.commit().to_be_bytes());
-            bytes.extend(coordinate.operation().to_be_bytes());
-            bytes.extend(coordinate.at().to_be_bytes());
-            return OpaqueWitness::from_bytes(&bytes)
-                .map_err(|e| format!("record reference: {e:?}"));
-        }
-    };
-    circular_store::push_stamp(&mut bytes, at).map_err(|e| format!("record stamp: {e:?}"))?;
+    }
+    bytes.extend(key.bucket().millis().to_be_bytes());
     OpaqueWitness::from_bytes(&bytes).map_err(|e| format!("record reference: {e:?}"))
+}
+
+/// Read the complete state-observation cursor issued by `record_witness`.
+/// `OpaqueWitness::from_bytes` only checks a class prefix; it does not read a cursor.
+pub(crate) fn read_record_witness(bytes: &[u8]) -> Result<(), String> {
+    if bytes.first() == Some(&circular_store::APPROVAL_OPENING_POSITION) {
+        return circular_runtime::EffectId::decode(&bytes[1..])
+            .map(|_| ())
+            .map_err(|e| format!("records approval opening cursor: {e:?}"));
+    }
+    if bytes.starts_with(&[
+        circular_store::CLASS_BOUNDARY,
+        circular_store::ARRIVAL_KEY_TAG,
+    ]) {
+        return effect_outcome_owner(&bytes[2..]).map(|_| ());
+    }
+    let issued = || -> Option<()> {
+        let mut reader = circular_core::ByteReader::<circular_core::BigEndian>::new(bytes);
+        if reader.byte().ok()? != circular_store::CLASS_OBSERVATION {
+            return None;
+        }
+        let arm = reader.byte().ok()?;
+        circular_core::BuiltinObservationName::from_tag(reader.byte().ok()?)?;
+        reader.u64().ok()?;
+        match arm {
+            circular_store::STREAM_ITEM_KEY_TAG => {
+                let mut consumed = 0;
+                circular_store::take_stamp(reader.rest(), &mut consumed)?;
+                reader.take(consumed).ok()?;
+            }
+            _ => return None,
+        }
+        reader.u64().ok()?;
+        reader.finished().then_some(())
+    };
+    issued().ok_or_else(|| "records cursor is not an issued record reference".into())
+}
+
+/// Read the existing EffectOutcome arrival key, including its recorded owner.
+pub(crate) fn effect_outcome_owner(bytes: &[u8]) -> Result<ActorId, String> {
+    circular_store::effect_outcome_arrival_owner(bytes)
+        .ok_or_else(|| "records reference is not an effect outcome arrival".into())
 }
 
 pub(crate) fn actor_health_producer() -> NamedActorId {
@@ -88,9 +120,129 @@ pub(crate) fn actor_health_producer() -> NamedActorId {
     )
 }
 
+/// Why a root's System did not open. Codec and record rejections of its first record know nothing
+/// was recorded; any other commit error leaves that record's outcome unknown.
+#[derive(Debug)]
+pub(crate) enum SystemOpenError {
+    /// The approval queue, the root settings owner or the kernel did not open.
+    Open(String),
+    NotRecorded(engine::arrival_commit::ArrivalCommitError),
+    Unknown(engine::arrival_commit::ArrivalCommitError),
+}
+
+impl std::fmt::Display for SystemOpenError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Open(reason) => f.write_str(reason),
+            Self::NotRecorded(error) => {
+                write!(f, "System's first record was not recorded: {error}")
+            }
+            Self::Unknown(error) => write!(f, "System's first record outcome is unknown: {error}"),
+        }
+    }
+}
+
+impl From<crate::kernel::system::StartFailure> for SystemOpenError {
+    fn from(failure: crate::kernel::system::StartFailure) -> Self {
+        use crate::kernel::system::StartFailure as F;
+        match failure {
+            F::Io(error) => Self::Open(format!("failed to start the actor kernel: {error}")),
+            F::NotRecorded(error) => Self::NotRecorded(error),
+            F::Unknown(error) => Self::Unknown(error),
+        }
+    }
+}
+
+/// What this life's first record is made of before its clock stands: a created root's manifest of
+/// the creation fact, or a reopened root's restart facts from its boot fold. [`SystemRuntime::open`]
+/// adds the start tick, this boot's id and the wall time at that tick.
+pub(crate) enum FirstRecord {
+    Created(RunManifest<ProductStore>),
+    Reopened(circular_store::RestartFacts),
+}
+
+impl FirstRecord {
+    pub(crate) fn created(stream: StreamId, project: [u8; 32]) -> Self {
+        Self::Created(manifest_of(
+            stream,
+            circular_store::ProductCreation {
+                project,
+                environment: engine::authoring_assembly::ledger::genesis_environment(),
+            },
+        ))
+    }
+}
+
+/// This life's clock and the wall time at its start tick, read at one instant: the
+/// clock anchors on the host monotonic clock when it stands, and the wall clock is read beside it.
+fn life_clock(origin: Tick) -> Result<(Arc<WallAnchored>, u64), String> {
+    let clock = WallAnchored::new(
+        NonZeroTicks::new(1).unwrap(),
+        TicksPerSecond::new(1_000).unwrap(),
+    )
+    .starting_at(origin);
+    let wall_millis = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_err(|error| {
+            format!("the wall clock was before the Unix epoch when this clock started: {error}")
+        })?
+        .as_millis();
+    let wall_millis = u64::try_from(wall_millis)
+        .map_err(|_| "the wall clock at this life's clock start overflows".to_owned())?;
+    Ok((Arc::new(clock), wall_millis))
+}
+
+fn restoration_assembly(
+    history: crate::kernel::edit::RevisionHistory,
+    inputs: InputRows,
+    root: std::path::PathBuf,
+    stream: StreamId,
+) -> crate::kernel::system::RestorationAssembly {
+    let mut boot = Some((history, inputs));
+    Box::new(move |view, revision, interrupt, execution, at_boot| {
+        let initial = boot.take();
+        let prefix = RecordedPrefix::from_edit(
+            &view,
+            revision,
+            interrupt,
+            stream,
+            &root,
+            &execution,
+            if at_boot { initial } else { None },
+        )?;
+        let through = prefix.history;
+        let selected = through.select(
+            stream,
+            &root,
+            prefix.recorded,
+            prefix.outcomes,
+            &prefix.refused,
+            &prefix.tail_seeds,
+            &execution,
+            interrupt,
+        )?;
+        Ok(crate::kernel::system::RestorationPrefix {
+            through,
+            view,
+            selection: selected,
+            rows: crate::kernel::system::RestorationRows {
+                admitted: prefix.admitted,
+                cell_facts: prefix.cell_facts,
+                refused: prefix.refused,
+                emitted: prefix.emitted,
+                recorded_lives: prefix.recorded_lives,
+            },
+        })
+    })
+}
+
 /// The record owner and System outlive user assembly and recovery failures.
-/// World retains this handle before asking System to prepare any user actors.
+/// World receives this handle after Restore and before edit's first publication.
 pub(crate) struct SystemRuntime {
+    pub(crate) run: Arc<ServerRead>,
+    pub(crate) edit: crate::kernel::capability::Root<crate::kernel::capability::Edit>,
+    pub(crate) authoring: crate::kernel::edit::Publication,
+    pub(crate) edit_end: Arc<crate::kernel::edit::EditEnd>,
     pub(crate) stream: StreamId,
     pub(crate) pipeline: crate::kernel::system::Pipeline,
     pub(crate) journal: engine::ProductDurableArrivalJournal,
@@ -98,58 +250,164 @@ pub(crate) struct SystemRuntime {
 }
 
 impl SystemRuntime {
-    fn start(
-        stream: StreamId,
-        journal: engine::ProductDurableArrivalJournal,
-        clock: Arc<dyn TickSource>,
-        execution: &ProductExecutionProfile,
-        directory: &Path,
-    ) -> Result<Arc<Self>, String> {
-        journal.set_record_wake(execution.publication_wake());
-        let approvals = RuntimeApprovalQueue::open(journal.clone())?;
-        let execution = crate::daemon::environment::with_saved_agent_bindings(execution, directory);
-        let pipeline = crate::kernel::system::Pipeline::start(
-            clock,
-            stream,
-            journal.clone(),
-            Arc::new(execution),
-            &approvals,
-        )
-        .map_err(|error| format!("failed to start the actor kernel: {error}"))?;
-        Ok(Arc::new(Self {
-            stream,
-            pipeline,
-            journal,
-            approvals,
-        }))
+    pub(crate) fn approval_reader(&self) -> &RuntimeApprovalQueue {
+        &self.approvals
     }
-
-    /// Reopen the recorded stream before interpreting any user's declarations.
-    pub(crate) fn reopen(
-        directory: &Path,
+    /// Open this root's System on its recorder and boot material. This life's clock starts at
+    /// `origin`, and the wall time at that tick is read where the clock stands. System
+    /// records `first`, stamped at `origin` with this boot's id and that wall time, as this life's
+    /// first record before it reads any command. The root settings inbox orders
+    /// initial material and subsequent System applications.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn open(
+        runtime_directory: &Path,
         stream: StreamId,
+        project: [u8; 32],
+        journal: engine::ProductDurableArrivalJournal,
+        boot: crate::kernel::system::Boot,
+        mut edit_boot: crate::kernel::edit::Boot,
+        inputs: InputRows,
+        interrupt: RecoveryInterrupt,
+        limits: crate::daemon::runtime_arrival_retention::RuntimeArrivalLimits,
+        approval_boot: crate::runtime_approval::RuntimeApprovalFold,
+        origin: Tick,
+        first: FirstRecord,
         execution: &ProductExecutionProfile,
-    ) -> Result<(Arc<Self>, Tick), String> {
-        let path = engine::state_journal::state_journal_path(directory);
-        let journal = engine::ProductDurableArrivalJournal::open_unseeded(path, stream)?;
-        let view = journal.read_view();
-        let mut offset = 0;
-        for row in view.all_rows()? {
-            let row = row?;
-            let record = row.record();
-            offset = offset.max(record.header().at().physical_time().get());
+        settings: &crate::daemon::harness_settings::RootSettings,
+    ) -> crate::daemon::harness_settings::Opened {
+        journal.set_record_wake(execution.publication_wake());
+        let approvals = RuntimeApprovalQueue::from_boot(journal.clone(), approval_boot);
+        let (clock, wall_millis) = life_clock(origin).map_err(SystemOpenError::Open)?;
+        let boot_id = execution.boot_id();
+        let opening = match first {
+            FirstRecord::Created(manifest) => crate::kernel::system::Opening::Created {
+                origin,
+                manifest,
+                stream_start: circular_store::ProductStreamStartBody {
+                    boot_id,
+                    wall_millis,
+                },
+            },
+            FirstRecord::Reopened(facts) => crate::kernel::system::Opening::Reopened {
+                origin,
+                restart: circular_store::ProductRestartBody {
+                    previous_sequence: facts.previous_sequence,
+                    boot_id,
+                    wall_millis,
+                    reason: facts.reason,
+                    unsettled: facts.unsettled,
+                },
+            },
+        };
+        let assembly = crate::kernel::edit::Assembly::new(
+            circular_plan::ScopeId::root(),
+            execution.publication_wake(),
+        )
+        .map_err(|e| SystemOpenError::Open(e.to_string()))?;
+        if let crate::kernel::system::Opening::Created { manifest, .. } = &opening {
+            edit_boot = crate::kernel::edit::Boot::created(manifest.groups().revision().creation());
         }
-        let clock = Arc::new(
-            WallAnchored::new(
-                NonZeroTicks::new(1).unwrap(),
-                TicksPerSecond::new(1_000).unwrap(),
-            )
-            .starting_at(Tick::new(offset)),
+        let (history, edit_boot) = edit_boot.split();
+        let restoration = restoration_assembly(
+            history,
+            inputs,
+            journal.source_custody_root().to_owned(),
+            stream,
         );
-        Ok((
-            Self::start(stream, journal, clock, execution, directory)?,
-            Tick::new(offset),
-        ))
+        let authoring = edit_boot
+            .authority()
+            .ok_or_else(|| SystemOpenError::Open("the edit prefix has no creation".into()))?
+            .clone();
+        let slot_settings = settings.clone();
+        let state_directory = runtime_directory.to_owned();
+        let bindings = execution.authoring_bindings().clone();
+        settings.open(execution, runtime_directory, move |execution| {
+            let diagnostics = execution.diagnostics();
+            let reading = execution.clone();
+            let (pipeline, step) = crate::kernel::system::Pipeline::start(
+                clock,
+                stream,
+                journal.clone(),
+                Arc::new(execution),
+                &approvals,
+                boot,
+                opening,
+                restoration,
+                assembly.root.clone(),
+            )?;
+            if let Err(error) = pipeline.restore(interrupt) {
+                match error {
+                    crate::kernel::system::OperationError::Preparation(reason) => {
+                        diagnostics.send(format!(
+                            "circular-daemon: recorded recovery failure: {reason}"
+                        ));
+                    }
+                    crate::kernel::system::OperationError::Interrupted => {}
+                    other => return Err(SystemOpenError::Open(other.to_string())),
+                }
+            }
+            let column = journal
+                .open_column(&ActorId::System(circular_plan::SystemActor::Edit))
+                .map_err(SystemOpenError::Open)?;
+            let run = Arc::new(ServerRead {
+                journal: Some(journal.reader()),
+                input: Some(ServerIngress {
+                    diagnostics: reading.diagnostics(),
+                    published: pipeline.published(),
+                    journal: Some(journal.clone()),
+                    limits,
+                }),
+                approval_owner: Some(approvals.clone()),
+                run: stream,
+                project,
+                store: circular_store::JournalView::empty_placeholder(),
+                published: pipeline.published(),
+                execution: reading,
+            });
+            let stand_slot = interrupt.observed().is_ok();
+            let slot_pipeline = pipeline.clone();
+            let place = move |opened: crate::kernel::edit::Opened| {
+                let crate::kernel::edit::Opened {
+                    root: edit,
+                    door,
+                    publication,
+                    end: edit_end,
+                } = opened;
+                let owner = Arc::new(Self {
+                    run,
+                    edit,
+                    authoring: publication,
+                    edit_end,
+                    stream,
+                    pipeline: slot_pipeline,
+                    journal,
+                    approvals,
+                });
+                let slot = stand_slot.then(|| {
+                    Arc::new(crate::daemon::read_world::SharedWorld::new(
+                        crate::daemon::platform::World {
+                            settings: slot_settings,
+                            system: crate::daemon::root_execution::Execution::Standing(
+                                owner.clone(),
+                            ),
+                            edit_door: Some(door),
+                            state_directory,
+                        },
+                        authoring,
+                    ))
+                });
+                (owner, slot)
+            };
+            let (owner, slot) = if stand_slot {
+                pipeline
+                    .start_edit(assembly, edit_boot, column, bindings, place)
+                    .map_err(SystemOpenError::Open)?
+            } else {
+                let (opened, _, _) = assembly.into_parts();
+                place(opened)
+            };
+            Ok((owner, step, slot))
+        })
     }
 
     pub(crate) fn read_view(&self) -> circular_store::JournalView {
@@ -157,91 +415,64 @@ impl SystemRuntime {
     }
 }
 
-pub(crate) struct ServerRun {
-    run: StreamId,
-    pipeline: crate::kernel::system::Pipeline,
-    stood_actors: BTreeSet<NamedActorId>,
-    store: circular_store::JournalView,
-    arrival_journal: Option<engine::ProductDurableArrivalJournal>,
-    journal_limits: Option<crate::daemon::runtime_arrival_retention::RuntimeArrivalLimits>,
-    recorded: usize,
-    /// The revision this run stands at: the last GraphRevision it recorded or
-    /// recovered. Record sequences belong to System's issuer.
-    revisions: u64,
-    journal_ceiling_recorded: Option<Option<String>>,
-    unboarded: Vec<String>,
-    templates: Vec<String>,
-    plan: Arc<AuthoredProjection>,
-    ports: Arc<engine::ResolvedRevisionPorts>,
-    last_recorded_instant_ms: u64,
-    execution: ProductExecutionProfile,
-    entrances: MountEntrances,
-    /// Canonical approval custody shared with live producers and the run journal.
-    approvals: RuntimeApprovalQueue,
-}
-
 /// Immutable, consistently sealed journal prefix. It owns no runtime driver.
 #[derive(Clone)]
 pub(crate) struct ServerRead {
-    journal: Option<engine::ProductDurableArrivalJournal>,
+    journal: Option<crate::product_arrival_journal::ArrivalReadPrefix>,
     input: Option<ServerIngress>,
     approval_owner: Option<RuntimeApprovalQueue>,
-    checkpoint_reader: Option<engine::ProductCheckpointReader>,
     run: StreamId,
-    stood_actors: BTreeSet<NamedActorId>,
+    project: [u8; 32],
     store: circular_store::JournalView,
-    recorded: usize,
-    revisions: u64,
-    unboarded: Vec<String>,
-    templates: Vec<String>,
-    plan: Arc<AuthoredProjection>,
+    published: Arc<arc_swap::ArcSwap<crate::kernel::system::SystemPublication>>,
     execution: ProductExecutionProfile,
 }
-impl ServerRun {
-    pub(crate) fn same_read_prefix(&self, old: &ServerRead) -> bool {
-        let mark = self
-            .arrival_journal
-            .as_ref()
-            .map_or_else(|| self.mark(), |journal| journal.read_view().surface_mark());
-        self.run == old.run
-            && mark == old.mark()
-            && self.recorded == old.recorded
-            && self.revisions == old.revisions
+impl ServerRead {
+    pub(crate) fn publication(&self) -> Arc<crate::kernel::system::SystemPublication> {
+        self.published.load_full()
     }
 
-    pub(crate) fn read_prefix(&self) -> ServerRead {
-        ServerRead {
-            journal: self.arrival_journal.clone(),
-            input: self.journal_limits.map(|limits| self.ingress(limits)),
-            approval_owner: Some(self.approvals.clone()),
-            checkpoint_reader: self
-                .arrival_journal
-                .as_ref()
-                .map(|journal| journal.checkpoint_reader()),
-            run: self.run.clone(),
-            stood_actors: self.stood_actors.clone(),
-            store: self.store.clone(),
-            recorded: self.recorded.clone(),
-            revisions: self.revisions.clone(),
-            unboarded: self.unboarded.clone(),
-            templates: self.templates.clone(),
-            plan: self.plan.clone(),
-            execution: self.execution.clone(),
+    pub(crate) const fn project(&self) -> [u8; 32] {
+        self.project
+    }
+
+    pub(crate) fn frozen(&self) -> Self {
+        Self {
+            store: self.arrival_prefix(),
+            input: None,
+            approval_owner: self.reading_directory().map(|directory| {
+                RuntimeApprovalQueue::recorded(
+                    &engine::state_journal::state_journal_path(directory),
+                    &self.execution,
+                )
+            }),
+            ..self.clone()
         }
     }
-}
-impl ServerRead {
+
+    fn reading_directory(&self) -> Option<&Path> {
+        self.journal
+            .as_ref()
+            .map(|journal| journal.source_custody_root())
+    }
+    pub(crate) fn approval_reader(&self) -> Option<&RuntimeApprovalQueue> {
+        self.approval_owner.as_ref()
+    }
     pub(crate) fn caught_up(&self) -> Option<Self> {
         let view = self.journal.as_ref()?.read_view();
-        (view.surface_mark() != self.store.surface_mark()).then(|| Self {
+        (!view.same(&self.store)
+            && (self.store.is_placeholder()
+                || view.origin() != self.store.origin()
+                || view.surface_mark() != self.store.surface_mark()))
+        .then(|| Self {
             store: view,
             ..self.clone()
         })
     }
     pub(crate) fn arrival_prefix(&self) -> circular_store::JournalView {
-        self.checkpoint_reader
+        self.journal
             .as_ref()
-            .and_then(engine::ProductCheckpointReader::published_view)
+            .map(crate::product_arrival_journal::ArrivalReadPrefix::read_view)
             .unwrap_or_else(|| self.store.clone())
     }
     pub(crate) fn approval_snapshot(&self) -> Result<RuntimeApprovalQueueSnapshot, String> {
@@ -251,6 +482,8 @@ impl ServerRead {
         )
     }
 }
+/// Arrival origin shared by live queries, subscriptions, and replay projection.
+/// External arrivals without a recorded causal parent keep their origin unknown.
 fn arrival_origin_stamp(
     record: &circular_store::BoundaryRecord<ProductStore>,
 ) -> Option<&Stamp<ActorId>> {
@@ -267,6 +500,7 @@ fn arrival_origin_stamp(
         circular_store::ArrivalOrigin::ExternalInject { .. } => {
             causal_parents.last().map(circular_core::EventId::stamp)
         }
+        circular_store::ArrivalOrigin::Capability { .. } => None,
         _ => Some(record.header().at()),
     }
 }
@@ -299,185 +533,14 @@ pub(crate) fn external_arrival_digest(role: &str, origin: &[u8], body: Value) ->
 
 include!("ledger_read.rs");
 
-#[derive(Clone, Debug, Eq, PartialEq)]
-#[must_use]
-pub(crate) enum PlanAdoptionOutcome {
-    Adopted,
-    Behind { reason: String },
-}
-
-pub(crate) enum PreparedAdoption {
-    Settled {
-        target: RevisionEpochId,
-        outcome: PlanAdoptionOutcome,
-    },
-    Ready(Box<ReadyAdoption>),
-}
-
-pub(crate) struct ReadyAdoption {
-    target: RevisionEpochId,
-    authoring_cut: GraphRevisionCut,
-    plan: Arc<AuthoredProjection>,
-    ports: Arc<engine::ResolvedRevisionPorts>,
-}
-
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub(crate) struct GraphRevisionCut {
-    cursor: u64,
-    environment: AuthoringEnvironment,
-    pub(crate) authoring_revision: Vec<u8>,
-    topology_revision: Vec<u8>,
-}
-
-impl GraphRevisionCut {
-    fn from_snapshot(snapshot: &AuthoringSnapshot) -> Result<Self, String> {
-        if !snapshot.scope.is_empty() {
-            return Err("GraphRevision authoring cut is not the project root".to_owned());
-        }
-        if snapshot.cursor == 0 {
-            return Err("GraphRevision authoring cursor is zero".to_owned());
-        }
-        let authoring_revision = snapshot
-            .authoring_revision
-            .clone()
-            .ok_or_else(|| "GraphRevision authoring revision is absent".to_owned())?;
-        if authoring_revision.len() != 32 {
-            return Err("GraphRevision authoring revision is not 32 bytes".to_owned());
-        }
-        let topology_revision = snapshot
-            .topology_revision
-            .clone()
-            .ok_or_else(|| "GraphRevision topology revision is unavailable".to_owned())?;
-        if topology_revision.len() != 32 {
-            return Err("GraphRevision topology revision is not 32 bytes".to_owned());
-        }
-        Ok(Self {
-            cursor: snapshot.cursor,
-            environment: snapshot.environment.clone(),
-            authoring_revision,
-            topology_revision,
-        })
-    }
-
-    fn manifest_cut(
-        &self,
-        project: [u8; 32],
-    ) -> Result<circular_store::ProductAuthoringCut, String> {
-        Ok(circular_store::AuthoringCut {
-            project,
-            cursor: self.cursor,
-            environment: self.environment.clone(),
-            authoring_revision: circular_protocol::RevisionDigest::try_from_bytes(
-                &self.authoring_revision,
-            )
-            .map_err(|_| "manifest authoring revision is not 32 bytes".to_owned())?,
-            topology_revision: circular_protocol::RevisionDigest::try_from_bytes(
-                &self.topology_revision,
-            )
-            .map_err(|_| "manifest topology revision is not 32 bytes".to_owned())?,
-        })
-    }
-
-    fn to_value(&self) -> Result<Value, String> {
-        Value::object([
-            (
-                "authoring_revision",
-                Value::Bytes(self.authoring_revision.clone()),
-            ),
-            ("cursor", Value::UInt(self.cursor)),
-            ("environment", environment_value(&self.environment)?),
-            ("project", Value::Null),
-            (
-                "topology_revision",
-                Value::Bytes(self.topology_revision.clone()),
-            ),
-        ])
-        .map_err(|error| format!("GraphRevision authoring cut: {error:?}"))
-    }
-
-    pub(crate) fn from_value(value: Value) -> Result<Self, String> {
-        let Value::Object(object) = value else {
-            return Err("GraphRevision payload is not an object".to_owned());
-        };
-        let mut fields = object.into_map();
-        let authoring_revision = graph_revision_bytes(
-            graph_revision_field(&mut fields, "authoring_revision")?,
-            "authoring_revision",
-        )?;
-        let cursor = match graph_revision_field(&mut fields, "cursor")? {
-            Value::UInt(cursor) if cursor != 0 => cursor,
-            _ => return Err("GraphRevision cursor is not a nonzero UInt".to_owned()),
-        };
-        let environment = decode_environment(graph_revision_field(&mut fields, "environment")?)
-            .map_err(|error| format!("GraphRevision environment: {error:?}"))?;
-        if graph_revision_field(&mut fields, "project")? != Value::Null {
-            return Err("GraphRevision project identity carrier is unavailable".to_owned());
-        }
-        let topology_revision = graph_revision_bytes(
-            graph_revision_field(&mut fields, "topology_revision")?,
-            "topology_revision",
-        )?;
-        if let Some((unknown, _)) = fields.into_iter().next() {
-            return Err(format!("unknown GraphRevision field {unknown:?}"));
-        }
-        Ok(Self {
-            cursor,
-            environment,
-            authoring_revision,
-            topology_revision,
-        })
-    }
-
-    fn verify_snapshot(&self, snapshot: &AuthoringSnapshot) -> Result<(), String> {
-        let found = Self::from_snapshot(snapshot)?;
-        if &found == self {
-            Ok(())
-        } else {
-            Err("GraphRevision witnesses disagree with the replayed authoring cut".to_owned())
-        }
-    }
-}
-
-fn graph_revision_field(fields: &mut BTreeMap<String, Value>, name: &str) -> Result<Value, String> {
-    fields
-        .remove(name)
-        .ok_or_else(|| format!("GraphRevision payload has no {name}"))
-}
-
-fn graph_revision_bytes(value: Value, name: &str) -> Result<Vec<u8>, String> {
-    match value {
-        Value::Bytes(bytes) if bytes.len() == 32 => Ok(bytes),
-        _ => Err(format!("GraphRevision {name} is not 32 bytes")),
-    }
-}
-
-#[cfg(test)]
-fn test_graph_revision_cut(cursor: u64) -> GraphRevisionCut {
-    GraphRevisionCut {
-        cursor,
-        environment: AuthoringEnvironment {
-            declaration_schema: vec![0xa1],
-            spec_set: vec![0xa2],
-        },
-        authoring_revision: vec![0xa3; 32],
-        topology_revision: vec![0xa4; 32],
-    }
-}
-
-#[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct ServerReplayCheckpoint {
     revision: RevisionEpochId,
-    at: RecordedInstant,
     cut: circular_runtime::LogCut,
 }
 
 impl ServerReplayCheckpoint {
     pub(crate) const fn revision(&self) -> RevisionEpochId {
         self.revision
-    }
-
-    pub(crate) const fn at(&self) -> RecordedInstant {
-        self.at
     }
 
     pub(crate) const fn cut(&self) -> &circular_runtime::LogCut {
@@ -487,242 +550,98 @@ impl ServerReplayCheckpoint {
 
 type RecordedColumns = engine::recorded::RecordedColumns;
 
-pub(crate) const RECOVERY_SHUTDOWN_REQUESTED: &str =
-    "shutdown requested during recovery; the retained stream is untouched";
-
-#[derive(Clone, Copy)]
-pub(crate) struct RecoveryInterrupt(fn() -> bool);
-
+pub(crate) use crate::kernel::system::RecoveryInterrupt;
 impl RecoveryInterrupt {
     pub(crate) fn process() -> Self {
-        Self(crate::daemon::shutdown::requested)
-    }
-
-    pub(crate) const fn new(observe: fn() -> bool) -> Self {
-        Self(observe)
-    }
-
-    fn observed(self) -> Result<(), String> {
-        if (self.0)() {
-            return Err(RECOVERY_SHUTDOWN_REQUESTED.to_owned());
-        }
-        Ok(())
+        Self::new(crate::daemon::shutdown::requested)
     }
 }
 
 pub(crate) struct RecordedPrefix {
-    run: StreamId,
-    records: Vec<Record<ProductStore>>,
-    snapshots: Vec<(RevisionEpochId, Arc<AuthoredProjection>)>,
+    cell_facts: BTreeMap<NamedActorId, Vec<Record<ProductStore>>>,
+    emitted: BTreeMap<ActorId, crate::kernel::record::Emitted>,
+    recorded_lives: BTreeMap<ActorId, crate::kernel::system::RecordedChannels>,
+    history: crate::kernel::edit::Through,
     recorded: RecordedColumns,
     admitted: BTreeMap<NamedActorId, Vec<crate::kernel::column::Admitted>>,
     outcomes: BTreeMap<NamedActorId, Vec<crate::kernel::column::Outcome>>,
-    refused: BTreeMap<NamedActorId, String>,
-    lives: crate::kernel::record::LifeStarts,
-    interrupt: RecoveryInterrupt,
+    refused: BTreeMap<NamedActorId, RecoveryRefusal>,
+    tail_seeds: BTreeMap<NamedActorId, crate::kernel::snapshot::Snapshot>,
 }
 
 impl RecordedPrefix {
-    pub(crate) fn read_from(
-        state_directory: &Path,
-        journal: &engine::ProductDurableArrivalJournal,
-        run: StreamId,
+    #[allow(clippy::too_many_arguments)]
+    fn from_edit(
+        view: &circular_store::JournalView,
+        revision: RevisionEpochId,
         interrupt: RecoveryInterrupt,
-    ) -> Result<Self, String> {
-        let authoring_store = crate::daemon::authoring_store::AuthoringStore::open(state_directory)
-            .map_err(|e| e.to_string())?;
-        Self::read_after(journal, &authoring_store, run, interrupt)
-    }
-
-    fn read_after(
-        journal: &engine::ProductDurableArrivalJournal,
-        authoring_store: &crate::daemon::authoring_store::AuthoringStore,
-        run: StreamId,
-        interrupt: RecoveryInterrupt,
-    ) -> Result<Self, String> {
+        stream: StreamId,
+        root: &Path,
+        execution: &ProductExecutionProfile,
+        boot: Option<(crate::kernel::edit::RevisionHistory, InputRows)>,
+    ) -> Result<Self, crate::kernel::system::Unprepared> {
         interrupt.observed()?;
-        let records = journal
-            .read_prefix()
-            .records()
-            .iter()
-            .map(std::borrow::Cow::into_owned)
-            .collect::<Vec<_>>();
-        interrupt.observed()?;
-        if records.is_empty() {
-            return Err(format!(
-                "recorded run {} arrival prefix is not retained; replay unavailable",
-                run.get()
-            )
-            .into());
-        }
-        let adopted = records
-            .iter()
-            .filter_map(|record| match record {
-                Record::Structure(structure) => match structure.fact() {
-                    StructureFact::GraphRevision(payload) => Some(payload),
-                    _ => None,
-                },
-                _ => None,
-            })
-            .map(|payload| {
-                let value = circular_core::decode(
-                    payload.body(),
-                    circular_core::Ceilings::for_boundary(circular_core::Boundary::Journal),
-                )
-                .map_err(|error| format!("GraphRevision payload does not decode: {error:?}"))?;
-                GraphRevisionCut::from_value(value)
-            })
-            .collect::<Result<Vec<_>, String>>()?;
-        interrupt.observed()?;
-        if adopted.is_empty() {
-            return Err(format!(
-                "recorded run {} has no GraphRevision authoring cursor; a journal recorded before that cursor existed cannot be replayed",
-                run.get()
-            )
-            .into());
-        }
-        let mut snapshots = Vec::new();
-        let stood = adopted
-            .iter()
-            .map(|cut| {
-                RevisionEpochId::new(cut.cursor)
-                    .map(|revision| (revision, cut))
-                    .ok_or_else(|| "GraphRevision cursor is zero".to_owned())
-            })
-            .collect::<Result<Vec<_>, String>>()?;
-        for (revision, cut) in stood {
-            interrupt.observed()?;
-            let replayed = authoring_store.load_at(cut.cursor)?;
-            let snapshot = replayed
-                .snapshot(Vec::new())
-                .map_err(|rejection| rejection.to_string())?;
-            cut.verify_snapshot(&snapshot)?;
-            if snapshots.iter().any(|(old, _)| *old == revision) {
-                return Err("duplicate GraphRevision cursor".into());
+        let (history, mut inputs) = match boot {
+            Some((history, mut inputs)) => {
+                for row in view.rows(inputs.read_through..view.end()) {
+                    interrupt.observed()?;
+                    inputs.retain(&row.map_err(String::from)?.into_record());
+                }
+                (history, inputs)
             }
-            let plan = Arc::new(
-                replayed
-                    .current_plan()
-                    .map_err(|rejection| rejection.to_string())?,
-            );
-            snapshots.push((revision, plan));
-        }
-        let lives = crate::kernel::record::LifeStarts::of(&records);
+            None => {
+                let mut edit = crate::kernel::edit::Boot::default();
+                let mut inputs = InputRows::default();
+                for row in view.rows(0..view.end()) {
+                    interrupt.observed()?;
+                    let row = row.map_err(String::from)?.into_record();
+                    inputs.retain(&row);
+                    if row.header().at().revision() <= revision {
+                        edit.retain_declarations(&row)?;
+                    }
+                }
+                (edit.take_history(), inputs)
+            }
+        };
+        let history = history.through(revision)?;
+        let tail_seeds =
+            inputs.materialize_pre_cut(view, &history, stream, root, execution, interrupt)?;
         let RecordedInputs {
             columns: recorded,
             admitted,
             outcomes,
             refused,
-        } = stopped_run_arrivals_after(&records, &snapshots, &lives, interrupt)?;
-        interrupt.observed()?;
+            cell_facts,
+            emitted,
+            recorded_lives,
+        } = stopped_run_arrivals_after(
+            inputs,
+            history.revisions.keys().copied(),
+            &tail_seeds,
+            interrupt,
+        )?;
         Ok(Self {
-            run,
-            records,
-            snapshots,
+            cell_facts,
+            emitted,
+            recorded_lives,
+            history,
             recorded,
             admitted,
             outcomes,
             refused,
-            lives,
-            interrupt,
+            tail_seeds,
         })
     }
-
-    fn into_recorded(self) -> (RecordedColumns, Vec<Record<ProductStore>>) {
-        (self.recorded, self.records)
-    }
-}
-
-type RestoredPrefix = (
-    crate::kernel::system::Restoration,
-    Vec<Record<ProductStore>>,
-);
-
-pub(crate) struct StoodPrefix {
-    prefix: RecordedPrefix,
-}
-
-/// User recovery is a System request. Preparation failures are recorded by the
-/// same System that remains available to explicit Resume and queries.
-pub(crate) fn recover_at_boot(
-    state_directory: &Path,
-    execution: &ProductExecutionProfile,
-    system: &Arc<SystemRuntime>,
-    interrupt: RecoveryInterrupt,
-) -> Result<Option<ServerRun>, String> {
-    let state = system
-        .pipeline
-        .system_state()
-        .map_err(|_| "System stopped before boot recovery")?;
-    if state
-        .last_recovery
-        .as_ref()
-        .is_some_and(|(_, result)| result.is_err())
-    {
-        return Ok(None);
-    }
-    recover_execution(state_directory, execution, system, interrupt).map(Some)
-}
-
-pub(crate) fn recover_execution(
-    state_directory: &Path,
-    execution: &ProductExecutionProfile,
-    system: &Arc<SystemRuntime>,
-    interrupt: RecoveryInterrupt,
-) -> Result<ServerRun, String> {
-    let view = system.read_view();
-    let revision = view.all_rows()?.try_fold(None, |last, row| {
-        let row = row?;
-        let record = row.record();
-        Ok::<_, String>(if matches!(&*record, Record::Structure(s) if matches!(s.fact(), StructureFact::GraphRevision(_))) {
-            Some(record.header().at().revision())
-        } else { last })
-    })?.ok_or("restored journal has no GraphRevision")?;
-    let directory = state_directory.to_path_buf();
-    let execution = execution.clone();
-    let run = system.stream;
-    let journal = system.journal.clone();
-    let (send, receive) = std::sync::mpsc::channel();
-    let stood = system.pipeline.recover(revision, move || {
-        let prefix = RecordedPrefix::read_from(&directory, &journal, run, interrupt)?;
-        let (_, plan) = prefix
-            .snapshots
-            .last()
-            .ok_or("restored journal has no GraphRevision")?;
-        let plan = plan.as_ref().clone();
-        let authoring = crate::daemon::authoring_store::AuthoringStore::open(&directory)?;
-        let snapshot = authoring
-            .load_at(revision.get())?
-            .snapshot(Vec::new())
-            .map_err(|error| error.to_string())?;
-        let mut pending = ServerRun::prepare_boundary_at_authoring_cut(
-            plan,
-            revision,
-            run,
-            execution,
-            &directory,
-            &snapshot,
-            StoodPrefix { prefix },
-        )?;
-        pending.ports =
-            Some(engine::ResolvedRevisionPorts::resolve(&pending.plan).map_err(|e| e.to_string())?);
-        let restoration = pending
-            .restoration
-            .take()
-            .ok_or("recovery has no actor columns")?;
-        send.send(pending)
-            .map_err(|_| "recovery preparation receiver stopped")?;
-        Ok(restoration)
-    })?;
-    let pending = receive.recv().map_err(|_| "recovery preparation stopped")?;
-    pending.finish(system, stood)
 }
 
 struct RecordedInputs {
     columns: RecordedColumns,
+    cell_facts: BTreeMap<NamedActorId, Vec<Record<ProductStore>>>,
+    emitted: BTreeMap<ActorId, crate::kernel::record::Emitted>,
+    recorded_lives: BTreeMap<ActorId, crate::kernel::system::RecordedChannels>,
     admitted: BTreeMap<NamedActorId, Vec<crate::kernel::column::Admitted>>,
     outcomes: BTreeMap<NamedActorId, Vec<crate::kernel::column::Outcome>>,
-    refused: BTreeMap<NamedActorId, String>,
+    refused: BTreeMap<NamedActorId, RecoveryRefusal>,
 }
 
 enum ReadRow {
@@ -731,234 +650,619 @@ enum ReadRow {
     Admitted(crate::kernel::column::Admitted),
 }
 
-fn stopped_run_arrivals_after(
-    records: &[Record<ProductStore>],
-    snapshots: &[(RevisionEpochId, Arc<AuthoredProjection>)],
-    lives: &crate::kernel::record::LifeStarts,
-    interrupt: RecoveryInterrupt,
-) -> Result<RecordedInputs, String> {
-    let ports = snapshots
-        .iter()
-        .map(|(revision, plan)| {
-            interrupt.observed()?;
-            engine::ResolvedRevisionPorts::resolve(plan)
-                .map(|ports| (*revision, ports))
-                .map_err(|error| format!("recorded port resolution: {error:?}"))
-        })
-        .collect::<Result<BTreeMap<_, _>, String>>()?;
-    let borrowed = ports.iter().map(|(r, ports)| (*r, ports)).collect();
-    stopped_run_arrivals_from(records, snapshots, &borrowed, lives, interrupt)
+struct AttachedPreCut {
+    origin: usize,
+    inputs: engine::recovery_checkpoint::PreCutInputs,
+    lives: crate::kernel::record::LifeStarts,
+    settled: BTreeMap<ActorId, crate::kernel::outlet::Settled>,
+    next_indices: BTreeMap<ActorId, circular_core::ArrivalIndex>,
 }
 
-fn stopped_run_arrivals_from(
-    records: &[Record<ProductStore>],
-    snapshots: &[(RevisionEpochId, Arc<AuthoredProjection>)],
-    ports_by_revision: &BTreeMap<RevisionEpochId, &engine::ResolvedRevisionPorts>,
-    lives: &crate::kernel::record::LifeStarts,
-    interrupt: RecoveryInterrupt,
-) -> Result<RecordedInputs, String> {
-    let mut outcomes = BTreeMap::<NamedActorId, Vec<crate::kernel::column::Outcome>>::new();
-    let scopes = snapshots
-        .iter()
-        .map(|(revision, plan)| {
+/// The first journal fold separates actor input rows from the other records.
+/// Payload shapes travel with their recorded bodies. This material is moved
+/// into one recovery request and then discarded.
+#[derive(Default)]
+pub(crate) struct InputRows {
+    read_through: usize,
+    actors: BTreeMap<ActorId, Vec<Record<ProductStore>>>,
+    lives: crate::kernel::record::LifeStarts,
+    observations: Vec<Record<ProductStore>>,
+    dead_letters: Vec<Record<ProductStore>>,
+    emissions: Vec<Stamp<ActorId>>,
+    pre_cut_emitted: BTreeMap<ActorId, crate::kernel::record::Emitted>,
+    pre_cut: Option<Box<AttachedPreCut>>,
+}
+
+impl InputRows {
+    pub(crate) fn attach_pre_cut(
+        &mut self,
+        pre_cut: Option<(usize, engine::recovery_checkpoint::PreCutInputs)>,
+        system: &crate::kernel::system::Boot,
+    ) {
+        let Some((origin, inputs)) = pre_cut else {
+            return;
+        };
+        self.read_through = self.read_through.saturating_add(origin);
+        self.pre_cut = Some(Box::new(AttachedPreCut {
+            origin,
+            inputs,
+            lives: system.lives().clone(),
+            settled: system.settled_map().clone(),
+            next_indices: system.next_indices(),
+        }));
+    }
+
+    fn synthesize_stop_record(
+        actor: &NamedActorId,
+        stop: &crate::kernel::snapshot::StoppedArrival,
+    ) -> Record<ProductStore> {
+        let life = crate::kernel::actor::Life::Stop(stop.consumed);
+        let payload = crate::kernel::turn::lifecycle_payload(&life);
+        let body =
+            crate::recorded::RecordedPayload::encode_journal(&payload).expect("lifecycle payload");
+        Record::Boundary(circular_store::BoundaryRecord::arrival(
+            actor.as_actor_id(),
+            stop.at.clone(),
+            circular_store::RecordOrigin::Stream,
+            circular_store::ArrivalOrigin::EdgeDelivery {
+                edge: circular_plan::EdgeId::outcome(actor.clone()),
+                sender: stop.at.clone(),
+            },
+            circular_store::ArrivalBody::Owned(body),
+            stop.index,
+            Box::new([]),
+            stop.observed_at,
+            Some(
+                PortId::try_derived(circular_actors::LIFECYCLE_PORT_NAME.to_owned())
+                    .expect("lifecycle inlet"),
+            ),
+        ))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn materialize_pre_cut(
+        &mut self,
+        view: &circular_store::JournalView,
+        history: &crate::kernel::edit::Through,
+        stream: StreamId,
+        root: &Path,
+        execution: &ProductExecutionProfile,
+        interrupt: RecoveryInterrupt,
+    ) -> Result<
+        BTreeMap<NamedActorId, crate::kernel::snapshot::Snapshot>,
+        crate::kernel::system::Unprepared,
+    > {
+        let Some(attached) = self.pre_cut.take() else {
+            return Ok(BTreeMap::new());
+        };
+        let AttachedPreCut {
+            origin,
+            inputs: mut pre,
+            lives: mut combined_lives,
+            settled,
+            next_indices,
+        } = *attached;
+        combined_lives.merge(&self.lives);
+        self.lives = combined_lives;
+
+        if history.revisions[&history.last]
+            .as_ref()
+            .is_ok_and(|latest| {
+                latest.graph.actors().values().any(|declaration| {
+                    *declaration.domain().actor_type() == circular_plan::ActorType::Replicator
+                })
+            })
+        {
+            pre.materialize_cell_facts(&self.lives)
+                .map_err(String::from)?;
+        }
+
+        let mut merged_obs = Vec::new();
+        for (actor, rows) in pre.cell_facts {
+            for (_, row) in rows {
+                if self.lives.holds(&actor, row.header().at()) {
+                    merged_obs.push(row);
+                }
+            }
+        }
+        merged_obs.append(&mut self.observations);
+        self.observations = merged_obs;
+
+        for (actor, em) in pre.pre_life_emitted {
+            let (last, own) = em.parts();
+            self.pre_cut_emitted
+                .entry(actor)
+                .or_default()
+                .retain_parts(last, own);
+        }
+        for at in &self.emissions {
+            if !self.lives.holds(at.producer(), at) {
+                self.pre_cut_emitted
+                    .entry(at.producer().clone())
+                    .or_default()
+                    .retain_stamp(at);
+            }
+        }
+
+        let mut admissions_by_actor: BTreeMap<ActorId, Vec<(u64, Record<ProductStore>)>> =
+            BTreeMap::new();
+        for ((actor, _, _), entry) in std::mem::take(&mut pre.open_admissions) {
+            admissions_by_actor.entry(actor).or_default().push(entry);
+        }
+        for (actor, mut prefix) in admissions_by_actor {
+            prefix.sort_by_key(|(ord, _)| *ord);
+            let mut records: Vec<_> = prefix.into_iter().map(|(_, record)| record).collect();
+            let tail = self.actors.remove(&actor).unwrap_or_default();
+            records.extend(tail);
+            self.actors.insert(actor, records);
+        }
+
+        let Ok(latest_flat) = &history.revisions[&history.last] else {
+            return Ok(BTreeMap::new());
+        };
+
+        let cell_facts_by_actor =
+            crate::kernel::system::cell_facts(&self.observations, &self.lives);
+        for actor_id in next_indices.keys() {
+            let ActorId::Scoped {
+                scope,
+                local: circular_plan::LocalKey::Named(name),
+            } = actor_id
+            else {
+                continue;
+            };
+            let actor = NamedActorId::new(scope.clone(), name.clone());
+            let Some((owner, _)) = crate::kernel::system::cell_owner(&actor) else {
+                continue;
+            };
+            if !latest_flat.graph.actors().get(&owner).is_some_and(|decl| {
+                *decl.domain().actor_type() == circular_plan::ActorType::Replicator
+            }) {
+                continue;
+            }
+            let life_start = self.lives.get(actor_id).map_or(0, |l| l.index().get());
+            let mut prefix_rows = Vec::new();
+            for pos in view.arrival_positions_since(actor_id, life_start)? {
+                interrupt.observed()?;
+                if pos >= origin {
+                    break;
+                }
+                prefix_rows.push(view.row(pos)?.into_owned());
+            }
+            if !prefix_rows.is_empty() {
+                let tail = self.actors.remove(actor_id).unwrap_or_default();
+                prefix_rows.extend(tail);
+                self.actors.insert(actor_id.clone(), prefix_rows);
+            }
+        }
+
+        let mut last_config_outlet = BTreeMap::new();
+        for (revision, flat) in &history.revisions {
+            if let Ok(flat) = flat {
+                for edge in flat.graph.edges() {
+                    if matches!(edge.id(), circular_plan::EdgeId::ConfigReference { .. }) {
+                        last_config_outlet.insert(edge.from().actor(), *revision);
+                    }
+                }
+            }
+        }
+        let mut tail_seeds = BTreeMap::new();
+        let mut standing_cache = BTreeMap::new();
+        for actor in latest_flat.graph.actors().keys() {
             interrupt.observed()?;
-            Ok((
-                *revision,
-                crate::authoring_assembly::projection::scope_roles(plan),
-            ))
-        })
-        .collect::<Result<BTreeMap<_, _>, String>>()?;
-    let timer = GroundShape::try_new(Shape::Base(BaseShape::UInt)).expect("UInt is ground");
-    let lifecycle = GroundShape::try_new(Shape::Any).expect("Any is ground");
+            let actor_id = actor.as_actor_id();
+            let life_start = self.lives.get(&actor_id).map_or(0, |l| l.index().get());
+            let cut_next = pre
+                .last_two_arrivals
+                .get(&actor_id)
+                .and_then(|(first, _)| first.as_ref())
+                .map_or(0, |(idx, _)| idx.get() + 1);
+            if cut_next <= life_start {
+                continue;
+            }
+            let valid_seed = (|| -> Option<crate::kernel::snapshot::Snapshot> {
+                let ckpt_path =
+                    crate::kernel::snapshot::path(root, stream, actor, &execution.diagnostics())
+                        .ok()?;
+                let snap = crate::kernel::snapshot::read_sync(&ckpt_path)?;
+                let end_next = next_indices
+                    .get(&actor_id)
+                    .copied()
+                    .map_or(0, circular_core::ArrivalIndex::get);
+                if snap.stream != stream
+                    || snap.previous.producer() != &actor_id
+                    || snap.life_start.get() != life_start
+                    || snap.index.get() <= life_start
+                    || snap.index.get() > end_next
+                {
+                    return None;
+                }
+                if let Some(stop) = &snap.stopped
+                    && snap.index > stop.consumed
+                {
+                    return None;
+                }
+                if let Some(tail_rows) = self.actors.get(&actor_id) {
+                    for record in tail_rows {
+                        if let Record::Boundary(boundary) = record
+                            && let BoundaryFact::Arrival {
+                                inlet,
+                                arrival_index,
+                                ..
+                            } = boundary.fact()
+                        {
+                            if *arrival_index < snap.index {
+                                return None;
+                            }
+                            if inlet
+                                .as_ref()
+                                .is_some_and(|p| p.as_str() == circular_actors::LIFECYCLE_PORT_NAME)
+                            {
+                                return None;
+                            }
+                        }
+                    }
+                }
+                if !history.can_tail_seed_actor(
+                    actor,
+                    snap.revision,
+                    snap.life_revision,
+                    last_config_outlet.get(actor).copied(),
+                ) {
+                    return None;
+                }
+                if !history.can_restore_tail_seed_behavior(
+                    view,
+                    &mut standing_cache,
+                    stream,
+                    actor,
+                    &snap,
+                    execution,
+                ) {
+                    return None;
+                }
+                if crate::kernel::outlet::Outlets::default()
+                    .restore_last(snap.last_emissions.clone())
+                    .is_none()
+                    || crate::kernel::effect::Timers::from_value(&snap.timers).is_none()
+                {
+                    return None;
+                }
+                if let Some(facts) = cell_facts_by_actor.get(actor) {
+                    let mut latest_inc: Option<(circular_core::Hlc, u64)> = None;
+                    for record in facts {
+                        if matches!(
+                            record.header().key(),
+                            ClassKey::Observation(ObservationKey::StreamItem(_, _, item))
+                                if item.kind() == &BuiltinObservationName::InstanceTransition
+                        ) {
+                            return None;
+                        }
+                        match engine::incarnation_transition::standing_incarnation(record) {
+                            Ok(Some((_, generation))) => {
+                                let hlc = record.header().at().hlc();
+                                if hlc > snap.previous.hlc() {
+                                    return None;
+                                }
+                                if latest_inc.is_none_or(|(prev, _)| prev <= hlc) {
+                                    latest_inc = Some((hlc, generation));
+                                }
+                            }
+                            Err(_) => return None,
+                            Ok(None) => {}
+                        }
+                    }
+                    if let Some((_, generation)) = latest_inc
+                        && generation != snap.generation
+                    {
+                        return None;
+                    }
+                }
+                let mut actor_settled = settled.get(&actor_id).cloned().unwrap_or_default();
+                let pre_em = self
+                    .pre_cut_emitted
+                    .get(&actor_id)
+                    .and_then(|e| e.parts().0);
+                actor_settled.replay_after(pre_em);
+                if !snap
+                    .emitted
+                    .is_none_or(|seq| actor_settled.recorded(seq.get()))
+                    || !snap
+                        .sent
+                        .iter()
+                        .all(|(edge, sent)| actor_settled.covers_sent(edge, sent))
+                {
+                    return None;
+                }
+                let prev_idx = snap.index.get() - 1;
+                let last_two = pre.last_two_arrivals.get(&actor_id);
+                let prev_matches = if let Some((first, second)) = last_two {
+                    if first.as_ref().is_some_and(|(idx, _)| idx.get() == prev_idx) {
+                        first.as_ref().is_some_and(|(_, st)| st == &snap.previous)
+                    } else if second
+                        .as_ref()
+                        .is_some_and(|(idx, _)| idx.get() == prev_idx)
+                    {
+                        second.as_ref().is_some_and(|(_, st)| st == &snap.previous)
+                    } else if prev_idx < cut_next {
+                        let pos = view.first_arrival_position(&actor_id, prev_idx).ok()??;
+                        view.row(pos).ok()?.header().at() == &snap.previous
+                    } else {
+                        self.actors
+                            .get(&actor_id)
+                            .into_iter()
+                            .flatten()
+                            .any(|r| {
+                                matches!(r, Record::Boundary(b)
+                                    if matches!(b.fact(), BoundaryFact::Arrival { arrival_index, .. }
+                                        if arrival_index.get() == prev_idx))
+                                    && r.header().at() == &snap.previous
+                            })
+                    }
+                } else {
+                    false
+                };
+                if !prev_matches {
+                    return None;
+                }
+                Some(snap)
+            })();
+
+            if let Some(snap) = valid_seed {
+                let mut prefix_rows = Vec::new();
+                let clean_stop_at_cut = snap.stopped.as_ref().is_some_and(|stop| {
+                    stop.index == snap.index
+                        && stop.index.get() + 1 == cut_next
+                        && pre
+                            .last_two_arrivals
+                            .get(&actor_id)
+                            .and_then(|(first, _)| first.as_ref())
+                            .is_some_and(|(idx, st)| *idx == stop.index && st == &stop.at)
+                });
+                if clean_stop_at_cut {
+                    let stop = snap.stopped.as_ref().expect("checked above");
+                    prefix_rows.push(Self::synthesize_stop_record(actor, stop));
+                } else if snap.index.get() < cut_next {
+                    for pos in view.arrival_positions_since(&actor_id, snap.index.get())? {
+                        interrupt.observed()?;
+                        if pos >= origin {
+                            break;
+                        }
+                        prefix_rows.push(view.row(pos)?.into_owned());
+                    }
+                }
+                if !prefix_rows.is_empty() {
+                    let tail = self.actors.remove(&actor_id).unwrap_or_default();
+                    prefix_rows.extend(tail);
+                    self.actors.insert(actor_id, prefix_rows);
+                }
+                tail_seeds.insert(actor.clone(), snap);
+            } else {
+                let mut prefix_rows = Vec::new();
+                for pos in view.arrival_positions_since(&actor_id, life_start)? {
+                    interrupt.observed()?;
+                    if pos >= origin {
+                        break;
+                    }
+                    prefix_rows.push(view.row(pos)?.into_owned());
+                }
+                if !prefix_rows.is_empty() {
+                    let tail = self.actors.remove(&actor_id).unwrap_or_default();
+                    prefix_rows.extend(tail);
+                    self.actors.insert(actor_id, prefix_rows);
+                }
+            }
+        }
+        Ok(tail_seeds)
+    }
+
+    pub(crate) fn retain(&mut self, record: &Record<ProductStore>) {
+        self.read_through += 1;
+        if matches!(record.header().at().producer(), ActorId::System(_))
+            && matches!(record, Record::Boundary(row)
+                if matches!(row.fact(), BoundaryFact::Arrival { origin, .. }
+                    if matches!(origin.as_ref(), circular_store::ArrivalOrigin::Capability { .. })))
+        {
+            return;
+        }
+        self.lives.retain(record);
+        match record {
+            Record::Boundary(boundary) => match boundary.fact() {
+                BoundaryFact::EmissionBody { .. } => {
+                    self.emissions.push(record.header().at().clone())
+                }
+                _ => {}
+            },
+            Record::Observation(observation) => {
+                if let ClassKey::Observation(ObservationKey::StreamItem(_, _, item)) =
+                    observation.header().key()
+                {
+                    match item.kind() {
+                        BuiltinObservationName::InstanceTransition
+                        | BuiltinObservationName::IncarnationTransition => {
+                            self.observations.push(record.clone())
+                        }
+                        BuiltinObservationName::DeadLetterEntry => {
+                            self.dead_letters.push(record.clone())
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            _ => {}
+        }
+        if let ClassKey::Boundary(
+            BoundaryKey::Arrival { actor, .. } | BoundaryKey::Admission { actor, .. },
+        ) = record.header().key()
+        {
+            self.actors
+                .entry(actor.clone())
+                .or_default()
+                .push(record.clone());
+        }
+    }
+}
+
+/// Read the immutable prefix once into actor-owned recovery material. Each
+/// column is restricted to its final recorded activation before any hook runs.
+/// The encoded journal remains shared; a decoded whole-prefix buffer is never built.
+fn stopped_run_arrivals_after(
+    records: InputRows,
+    revisions: impl IntoIterator<Item = RevisionEpochId>,
+    tail_seeds: &BTreeMap<NamedActorId, crate::kernel::snapshot::Snapshot>,
+    interrupt: RecoveryInterrupt,
+) -> Result<RecordedInputs, crate::kernel::system::Unprepared> {
+    let mut outcomes = BTreeMap::<NamedActorId, Vec<crate::kernel::column::Outcome>>::new();
+    let revisions = revisions
+        .into_iter()
+        .collect::<std::collections::BTreeSet<_>>();
     let mut columns: RecordedColumns = BTreeMap::new();
     let mut indices = BTreeMap::<NamedActorId, Vec<circular_core::ArrivalIndex>>::new();
     let mut admitted = BTreeMap::<NamedActorId, Vec<crate::kernel::column::Admitted>>::new();
     let mut delivered =
         std::collections::HashSet::<(NamedActorId, circular_plan::EdgeId, Stamp<ActorId>)>::new();
-    let mut refused = BTreeMap::<NamedActorId, String>::new();
-    for record in records {
-        interrupt.observed()?;
-        let Record::Boundary(boundary) = record else {
-            continue;
+    let mut unread = Vec::new();
+    let InputRows {
+        actors,
+        lives,
+        observations,
+        dead_letters,
+        emissions,
+        mut pre_cut_emitted,
+        read_through: _,
+        pre_cut: _,
+    } = records;
+    for record in &dead_letters {
+        if let Ok(Some(letter)) = engine::dead_letter_writer::dead_letter_value(record)
+            && let Some(fields) = letter.as_object()
+            && let Some(origin_actor) = fields
+                .get("origin")
+                .and_then(|origin| origin.as_object())
+                .and_then(|origin| origin.get("actor"))
+                .and_then(|actor| circular_runtime::product_identity::actor_from_value(actor).ok())
+            && let ActorId::Scoped {
+                scope,
+                local: circular_plan::LocalKey::Named(name),
+            } = origin_actor
+            && let Some(edge) = fields
+                .get("target")
+                .and_then(|target| circular_runtime::product_identity::edge_from_value(target).ok())
+            && let Some(dropped) = fields
+                .get("dropped")
+                .and_then(|dropped| circular_store::record_stamp_from_value(dropped).ok())
+        {
+            delivered.insert((NamedActorId::new(scope, name), edge, dropped));
+        }
+    }
+    for (actor_id, actor_records) in actors {
+        let life = lives.get(&actor_id);
+        let is_tail_seeded = match &actor_id {
+            ActorId::Scoped {
+                scope,
+                local: circular_plan::LocalKey::Named(name),
+            } => tail_seeds.contains_key(&NamedActorId::new(scope.clone(), name.clone())),
+            _ => false,
         };
-        let ClassKey::Boundary(
-            BoundaryKey::Arrival { actor, .. } | BoundaryKey::Admission { actor, .. },
-        ) = boundary.header().key()
-        else {
-            continue;
-        };
-        let ActorId::Scoped {
-            scope,
-            local: circular_plan::LocalKey::Named(name),
-        } = actor
-        else {
-            return Err("stopped-run journal contains an unnamed arrival actor".into());
-        };
-        let life = lives.get(actor);
-        let actor = NamedActorId::new(scope.clone(), name.clone());
-        let (
-            result,
-            origin,
-            body,
-            arrival_index,
-            causal_parents,
-            observed_at,
-            recorded_inlet,
-            route_edge,
-        ) = match boundary.fact() {
-            BoundaryFact::Arrival {
-                result,
-                origin,
-                body,
-                arrival_index,
-                causal_parents,
-                observed_at,
-                inlet,
-                route_edge,
-            } => (
-                result,
-                origin,
-                body,
-                Some(arrival_index),
-                causal_parents,
-                observed_at,
-                inlet,
-                route_edge,
-            ),
-            BoundaryFact::Admission {
-                result,
-                origin,
-                body,
-                causal_parents,
-                observed_at,
-                inlet,
-                route_edge,
-            } => (
-                result,
-                origin,
-                body,
-                None,
-                causal_parents,
-                observed_at,
-                inlet,
-                route_edge,
-            ),
-            _ => continue,
-        };
-        if let Some(arrival_index) = arrival_index {
-            if let circular_store::ArrivalOrigin::EdgeDelivery { edge, sender } = origin.as_ref() {
-                delivered.insert((actor.clone(), edge.clone(), sender.clone()));
-            }
-            if life.is_some_and(|life| *arrival_index < life.index()) {
+        let mut life_opened = life.is_none() || is_tail_seeded;
+        for record in actor_records {
+            let record = &record;
+            interrupt.observed()?;
+            let Record::Boundary(boundary) = record else {
+                continue;
+            };
+            let ClassKey::Boundary(
+                BoundaryKey::Arrival { actor, .. } | BoundaryKey::Admission { actor, .. },
+            ) = boundary.header().key()
+            else {
+                continue;
+            };
+            let ActorId::Scoped {
+                scope,
+                local: circular_plan::LocalKey::Named(name),
+            } = actor
+            else {
+                return Err(crate::kernel::system::Unprepared::Preparation(
+                    "stopped-run journal contains an unnamed arrival actor".into(),
+                ));
+            };
+            let actor = NamedActorId::new(scope.clone(), name.clone());
+            let (result, origin, arrival_index, causal_parents, observed_at, route_edge) =
+                match boundary.fact() {
+                    BoundaryFact::Arrival {
+                        result,
+                        origin,
+                        arrival_index,
+                        causal_parents,
+                        observed_at,
+                        route_edge,
+                        ..
+                    } => (
+                        result,
+                        origin,
+                        Some(arrival_index),
+                        causal_parents,
+                        observed_at,
+                        route_edge,
+                    ),
+                    BoundaryFact::Admission {
+                        result,
+                        origin,
+                        causal_parents,
+                        observed_at,
+                        route_edge,
+                        ..
+                    } => (
+                        result,
+                        origin,
+                        None,
+                        causal_parents,
+                        observed_at,
+                        route_edge,
+                    ),
+                    _ => continue,
+                };
+            if let Some(arrival_index) = arrival_index {
+                if let circular_store::ArrivalOrigin::EdgeDelivery { edge, sender } =
+                    origin.as_ref()
+                {
+                    delivered.insert((actor.clone(), edge.clone(), sender.clone()));
+                }
+                if life.is_some_and(|life| *arrival_index == life.index()) {
+                    life_opened = true;
+                }
+                if life.is_some_and(|life| *arrival_index < life.index()) {
+                    continue;
+                }
+                indices
+                    .entry(actor.clone())
+                    .or_default()
+                    .push(*arrival_index);
+            } else if !life_opened {
                 continue;
             }
-            indices
-                .entry(actor.clone())
-                .or_default()
-                .push(*arrival_index);
-        }
-        let read = || -> Result<ReadRow, String> {
-            let revision = boundary.header().at().revision();
-            let plan = scopes.get(&revision).ok_or("arrival revision missing")?;
-            let ports = ports_by_revision
-                .get(&revision)
-                .ok_or("arrival references an unknown revision")?;
-            let emission_shape =
-                |from: &circular_plan::Endpoint, sender: Option<&Stamp<ActorId>>| {
-                    let revision =
-                        sender.map_or(boundary.header().at().revision(), Stamp::revision);
-                    let scopes = scopes
-                        .get(&revision)
-                        .ok_or("emission scope revision missing")?;
-                    let ports = ports_by_revision
-                        .get(&revision)
-                        .ok_or("emission port revision missing")?;
-                    if sender.is_some_and(|sender| sender.producer() == &from.actor().as_actor_id())
-                    {
-                        return stopped_port_shape(scopes, ports, from.actor(), from.port(), false);
-                    }
-                    let projection = &snapshots
-                        .iter()
-                        .find(|(r, _)| *r == revision)
-                        .ok_or("emission revision missing")?
-                        .1;
-                    stopped_emission_shape(
-                        projection,
-                        scopes,
-                        ports,
-                        from,
-                        sender.map(Stamp::producer),
-                    )
-                };
-            let (runtime_origin, inlet, shape) = match origin.as_ref() {
-                circular_store::ArrivalOrigin::EdgeDelivery { edge, sender } => {
-                    let inlet = recorded_inlet
-                        .clone()
-                        .ok_or_else(|| "edge arrival has no recorded inlet".to_owned())?;
-                    let shape = match edge {
-                        circular_plan::EdgeId::Declared { from, .. } => {
-                            emission_shape(from, Some(sender))?
-                        }
-                        circular_plan::EdgeId::Outcome { target }
-                            if target == &actor
-                                && inlet.as_str() == circular_actors::LIFECYCLE_PORT_NAME =>
-                        {
-                            lifecycle.clone()
-                        }
-                        circular_plan::EdgeId::Outcome { target } if target == &actor => {
-                            stopped_port_shape(plan, ports, &actor, &inlet, true)?
-                        }
-                        circular_plan::EdgeId::Outcome { .. } => {
-                            return Err("reserved ingress target differs from arrival actor".into());
-                        }
-                    };
-                    (
-                        circular_runtime::ArrivalOrigin::EdgeDelivery {
-                            edge: edge.clone(),
-                            stamp: sender.clone(),
-                        },
-                        inlet,
-                        shape,
-                    )
+            let read = || -> Result<ReadRow, RecoveryRefusal> {
+                let revision = boundary.header().at().revision();
+                if !revisions.contains(&revision) {
+                    return Err("arrival revision missing".into());
                 }
-                circular_store::ArrivalOrigin::TimerFire { timer: timer_id } => (
-                    circular_runtime::ArrivalOrigin::TimerFire {
-                        timer: timer_id.clone(),
-                    },
-                    recorded_inlet
-                        .clone()
-                        .ok_or("timer arrival has no recorded inlet")?,
-                    timer.clone(),
-                ),
-                circular_store::ArrivalOrigin::ExternalInject { origin } => (
-                    circular_runtime::ArrivalOrigin::ExternalInject {
-                        origin: circular_runtime::ExternalOrigin::try_new(origin.body().to_vec())
-                            .map_err(|_| "recorded external origin is empty".to_owned())?,
-                    },
-                    recorded_inlet
-                        .clone()
-                        .ok_or_else(|| "external arrival has no recorded inlet".to_owned())?,
-                    match route_edge {
-                        Some(circular_plan::EdgeId::Declared { from, .. }) => {
-                            emission_shape(from, None)?
-                        }
-                        Some(_) => {
-                            return Err("external arrival route is not a declared edge".into());
-                        }
-                        None => stopped_port_shape(
-                            plan,
-                            ports,
-                            &actor,
-                            recorded_inlet.as_ref().ok_or("external inlet missing")?,
-                            true,
-                        )?,
-                    },
-                ),
-                circular_store::ArrivalOrigin::EffectOutcome { .. } => {
+                if matches!(
+                    origin.as_ref(),
+                    circular_store::ArrivalOrigin::EffectOutcome { .. }
+                ) {
                     let index =
                         arrival_index.ok_or("a recorded effect outcome is not an arrival")?;
-                    let recorded = engine::effect_outcome_record::read_effect_outcome(record)?
-                        .ok_or("a recorded effect outcome carries no owned summary")?;
+                    use engine::effect_outcome_record::{
+                        EffectOutcomeReadError, read_effect_outcome,
+                    };
+                    let recorded = read_effect_outcome(record)
+                        .map_err(|error| match error {
+                            EffectOutcomeReadError::Body { detail, message } => RecoveryRefusal {
+                                reason: message,
+                                detail: Some(detail),
+                            },
+                            EffectOutcomeReadError::Record(detail) => detail.into(),
+                        })?
+                        .ok_or("a recorded effect outcome carries no recorded result")?;
                     return Ok(ReadRow::Outcome(crate::kernel::column::Outcome {
                         index: *index,
                         at: boundary.header().at().clone(),
@@ -970,76 +1274,91 @@ fn stopped_run_arrivals_from(
                         .with_failure_progress(recorded.failure_progress),
                     }));
                 }
-            };
-            let body = match body {
-                circular_store::ArrivalBody::Owned(payload) => {
-                    engine::recorded::RecordedPayload::new(shape, payload.clone())
-                }
-                circular_store::ArrivalBody::Emitted { .. } => {
-                    return Err("stopped-run journal carries an unresolved arrival body".into());
-                }
-            };
-            let parents = causal_parents
-                .iter()
-                .map(|parent| parent.stamp().clone())
-                .collect::<Vec<_>>()
-                .into_boxed_slice();
-            let Some(arrival_index) = arrival_index else {
-                let circular_runtime::ArrivalOrigin::EdgeDelivery { edge, stamp } = runtime_origin
-                else {
-                    return Err("a recorded admission is not an owned wire delivery".into());
+                let (runtime_origin, inlet, body) = arrival_material(&actor, boundary)?;
+                let parents = causal_parents
+                    .iter()
+                    .map(|parent| parent.stamp().clone())
+                    .collect::<Vec<_>>()
+                    .into_boxed_slice();
+                let Some(arrival_index) = arrival_index else {
+                    let circular_runtime::ArrivalOrigin::EdgeDelivery { edge, stamp } =
+                        runtime_origin
+                    else {
+                        return Err("a recorded admission is not an owned wire delivery".into());
+                    };
+                    return Ok(ReadRow::Admitted(crate::kernel::column::Admitted {
+                        edge,
+                        inlet,
+                        sender: stamp,
+                        parents,
+                        payload: body,
+                        result: result.clone(),
+                        observed_at: *observed_at,
+                    }));
                 };
-                return Ok(ReadRow::Admitted(crate::kernel::column::Admitted {
-                    edge,
+                let arrival = engine::recorded::RecordedArrival::new(
+                    actor.clone(),
+                    boundary.header().at().clone(),
+                    *arrival_index,
+                    runtime_origin,
                     inlet,
-                    sender: stamp,
-                    parents,
-                    payload: body,
-                    result: result.clone(),
-                    observed_at: *observed_at,
-                }));
+                    body,
+                    *observed_at,
+                )
+                .with_causal_parents(parents)
+                .with_route_edge(route_edge.clone())
+                .with_result(result.clone());
+                Ok(ReadRow::Arrival(arrival))
             };
-            let arrival = engine::recorded::RecordedArrival::new(
-                actor.clone(),
-                boundary.header().at().clone(),
-                *arrival_index,
-                runtime_origin,
-                inlet,
-                body,
-                *observed_at,
-            )
-            .with_causal_parents(parents)
-            .with_route_edge(route_edge.clone())
-            .with_result(result.clone());
-            Ok(ReadRow::Arrival(arrival))
-        };
-        match read() {
-            Ok(ReadRow::Arrival(arrival)) => columns.entry(actor).or_default().push(arrival),
-            Ok(ReadRow::Admitted(admission)) => {
-                admitted.entry(actor).or_default().push(admission);
-            }
-            Ok(ReadRow::Outcome(outcome)) => outcomes.entry(actor).or_default().push(outcome),
-            Err(reason) => {
-                refused.entry(actor).or_insert(reason);
+            match read() {
+                Ok(ReadRow::Arrival(arrival)) => columns.entry(actor).or_default().push(arrival),
+                Ok(ReadRow::Admitted(admission)) => {
+                    admitted.entry(actor).or_default().push(admission);
+                }
+                Ok(ReadRow::Outcome(outcome)) => outcomes.entry(actor).or_default().push(outcome),
+                Err(reason) => {
+                    unread.push((actor, arrival_index.copied(), reason));
+                }
             }
         }
     }
-    for column in columns.values_mut() {
+    let belongs = |actor: &NamedActorId, index: circular_core::ArrivalIndex| {
+        lives
+            .get(&actor.as_actor_id())
+            .is_none_or(|life| index >= life.index())
+    };
+    let mut refused = BTreeMap::new();
+    for (actor, index, reason) in unread {
+        if index.is_none_or(|index| belongs(&actor, index)) {
+            refused.entry(actor).or_insert(reason);
+        }
+    }
+    for (actor, column) in &mut columns {
+        column.retain(|row| belongs(actor, row.index()));
         column.sort_by_key(engine::recorded::RecordedArrival::index);
     }
+    for (actor, column) in &mut outcomes {
+        column.retain(|row| belongs(actor, row.index));
+    }
     for (actor, indices) in &mut indices {
+        indices.retain(|index| belongs(actor, *index));
         indices.sort();
-        let first = lives
-            .get(&actor.as_actor_id())
-            .map_or(0, |life| life.index().get());
+        let first = tail_seeds.get(actor).map_or_else(
+            || {
+                lives
+                    .get(&actor.as_actor_id())
+                    .map_or(0, |life| life.index().get())
+            },
+            |seed| seed.index.get(),
+        );
         if indices
             .iter()
             .enumerate()
             .any(|(offset, index)| index.get() != first + offset as u64)
         {
-            refused
-                .entry(actor.clone())
-                .or_insert_with(|| format!("recorded arrival column for {actor:?} is not dense"));
+            refused.entry(actor.clone()).or_insert_with(|| {
+                format!("recorded arrival column for {actor:?} is not dense").into()
+            });
         }
     }
     for (actor, admissions) in &mut admitted {
@@ -1052,7 +1371,17 @@ fn stopped_run_arrivals_from(
         });
     }
     admitted.retain(|_, admissions| !admissions.is_empty());
+    for (actor, em) in lives.emitted(emissions.iter()) {
+        let (last, own) = em.parts();
+        pre_cut_emitted
+            .entry(actor)
+            .or_default()
+            .retain_parts(last, own);
+    }
     Ok(RecordedInputs {
+        cell_facts: crate::kernel::system::cell_facts(&observations, &lives),
+        emitted: pre_cut_emitted,
+        recorded_lives: crate::kernel::system::RecordedChannels::from_lives(&lives),
         columns,
         admitted,
         outcomes,
@@ -1060,1013 +1389,111 @@ fn stopped_run_arrivals_from(
     })
 }
 
-fn stopped_emission_shape(
-    projection: &AuthoredProjection,
-    scopes: &circular_plan::ScopeRoleTable,
-    ports: &engine::ResolvedRevisionPorts,
-    from: &circular_plan::Endpoint,
-    producer: Option<&ActorId>,
-) -> Result<GroundShape, String> {
-    use circular_plan::{Endpoint, LocalKey, ScopeSeg};
-    let declared = |actor: &NamedActorId| {
-        circular_plan::admit_runtime_scope(scopes, actor.scope())
-            .map(|scope| NamedActorId::new(scope.declared().clone(), actor.name().clone()))
-            .map_err(|error| format!("recorded runtime scope: {error}"))
-    };
-    let producer = match producer {
-        Some(ActorId::Scoped {
-            scope,
-            local: LocalKey::Named(name),
-        }) => Some(declared(&NamedActorId::new(scope.clone(), name.clone()))?),
-        Some(_) => return Err("recorded emission producer is not a named actor".into()),
-        None => None,
-    };
-    let mut pending = vec![Endpoint::new(declared(from.actor())?, from.port().clone())];
-    let mut visited = Vec::new();
-    let mut shape = None;
-    while let Some(endpoint) = pending.pop() {
-        if visited.contains(&endpoint) {
-            continue;
-        }
-        visited.push(endpoint.clone());
-        let mut layer = projection;
-        for segment in endpoint.actor().scope().segments() {
-            let ScopeSeg::Child(name) = segment else {
-                unreachable!("admitted declaration scope")
-            };
-            layer = layer
-                .graph
-                .scopes
-                .get(&DeclaredScopeSeg::child(name.clone()))
-                .ok_or("recorded emission scope is absent from its revision")?;
-        }
-        let declaration = layer
-            .graph()
-            .actors()
-            .get(endpoint.actor())
-            .ok_or("recorded emission actor is absent from its revision")?;
-        if declaration.domain().actor_type().is_container() {
-            let child = layer
-                .graph
-                .scopes
-                .get(&DeclaredScopeSeg::child(endpoint.actor().name().clone()))
-                .ok_or("recorded emission container has no scope")?;
-            let outlets = child.boundary().outlets();
-            pending.extend(
-                outlets
-                    .iter()
-                    .filter(|(port, _)| {
-                        crate::run_graph::container_boundary_outlet(
-                            declaration,
-                            outlets.len(),
-                            port,
-                        ) == *endpoint.port()
-                    })
-                    .map(|(_, inner)| inner.clone()),
-            );
-        } else if producer
-            .as_ref()
-            .is_none_or(|producer| producer == endpoint.actor())
-        {
-            let next =
-                stopped_declared_port_shape(ports, endpoint.actor(), endpoint.port(), false)?;
-            if shape.as_ref().is_some_and(|shape| shape != &next) {
-                return Err("recorded emission has ambiguous original outlet shapes".into());
-            }
-            shape = Some(next);
-        }
-    }
-    shape.ok_or_else(|| "recorded emission has no original outlet in its revision".into())
-}
-
-fn stopped_port_shape(
-    scopes: &circular_plan::ScopeRoleTable,
-    ports: &engine::ResolvedRevisionPorts,
+fn arrival_material(
     actor: &NamedActorId,
-    port: &PortId,
-    input: bool,
-) -> Result<GroundShape, String> {
-    let admitted = circular_plan::admit_runtime_scope(scopes, actor.scope())
-        .map_err(|error| format!("recorded runtime scope: {error}"))?;
-    let actor = NamedActorId::new(admitted.declared().clone(), actor.name().clone());
-    stopped_declared_port_shape(ports, &actor, port, input)
-}
-
-fn stopped_declared_port_shape(
-    ports: &engine::ResolvedRevisionPorts,
-    actor: &NamedActorId,
-    port: &PortId,
-    input: bool,
-) -> Result<GroundShape, String> {
-    if !ports.contains_actor(actor) {
-        return Err(format!("recorded actor {actor:?} is not in its revision"));
-    }
-    if !input && let Some(shape) = ports.carried_shape(actor, port, false) {
-        return shape.clone();
-    }
-    let resolved = ports
-        .shape(actor, port, input)
-        .map_err(|error| format!("recorded port resolution: {error:?}"))?;
-    match resolved {
-        Some(shape) => Ok(shape),
-        None if input => Ok(GroundShape::try_new(Shape::Any).expect("Any ground")),
-        None => Err(format!(
-            "recorded output port {actor:?}/{port:?} is unresolved"
-        )),
-    }
-}
-
-struct StandingPipelineTree {
-    role: ScopeRole,
-    stood_actors: usize,
-    children: BTreeMap<DeclaredScopeSeg, StandingPipelineTree>,
-}
-
-struct AuthoringCutHistory<'a> {
-    store: &'a crate::daemon::authoring_store::AuthoringStore,
-    pending: Option<&'a AuthoringSnapshot>,
-}
-
-#[cfg(test)]
-pub(crate) fn committed_authoring_snapshot_for_test(
-    store: &crate::daemon::authoring_store::AuthoringStore,
-    cursor: u64,
-) -> Result<AuthoringSnapshot, String> {
-    AuthoringCutHistory::committed(store).snapshot(cursor)
-}
-
-impl<'a> AuthoringCutHistory<'a> {
-    fn committed(store: &'a crate::daemon::authoring_store::AuthoringStore) -> Self {
-        Self {
-            store,
-            pending: None,
-        }
-    }
-
-    fn snapshot(&self, cursor: u64) -> Result<AuthoringSnapshot, String> {
-        if let Some(pending) = self.pending.filter(|cut| cut.cursor == cursor) {
-            return Ok(pending.clone());
-        }
-        self.store
-            .load_at(cursor)?
-            .snapshot(Vec::new())
-            .map_err(|rejection| rejection.to_string())
-    }
-
-    fn verify_manifest(
-        &self,
-        manifest: &RunManifest<ProductStore>,
-        project: [u8; 32],
-    ) -> Result<(), String> {
-        let cut = match manifest.groups().revision().start() {
-            RevisionStart::Fresh(cut) => cut,
-        };
-        let expected =
-            GraphRevisionCut::from_snapshot(&self.snapshot(cut.cursor)?)?.manifest_cut(project)?;
-        if cut != &expected {
-            return Err(
-                "manifest authoring cut disagrees with its committed authoring history".to_owned(),
-            );
-        }
-        Ok(())
-    }
-}
-
-pub(crate) struct PendingServerRun {
-    run: StreamId,
-    first_revision: RevisionEpochId,
-    execution: ProductExecutionProfile,
-    state_directory: Option<std::path::PathBuf>,
-    verify_history: bool,
-    authoring_cut: GraphRevisionCut,
-    plan: Arc<AuthoredProjection>,
-    ports: Option<engine::ResolvedRevisionPorts>,
-    clock: Arc<dyn TickSource>,
-    clock_origin: (Tick, u64),
-    restoration: Option<crate::kernel::system::Restoration>,
-    restored_count: usize,
-    last_recorded_instant_ms: u64,
-}
-
-impl PendingServerRun {
-    /// Assembly reads immutable identity and prepares unstamped seed bodies.
-    /// System starts before any user preparation and commits the entire seed.
-    pub(crate) fn start_system(&mut self) -> Result<Arc<SystemRuntime>, String> {
-        let directory = self
-            .state_directory
-            .as_deref()
-            .ok_or("the actor kernel needs the state journal")?;
-        let path = engine::state_journal::state_journal_path(directory);
-        let project = crate::daemon::authoring_store::recorded_creation(directory)?.project;
-        let existing = engine::state_manifest::read_state_manifest(&path)?;
-        let manifest = existing.clone().unwrap_or(manifest_of(
-            self.run,
-            self.authoring_cut.manifest_cut(project)?,
-        ));
-        let RevisionStart::Fresh(cut) = manifest.groups().revision().start();
-        if cut.project != project {
-            return Err("runtime manifest project disagrees with project creation".into());
-        }
-        if self.verify_history {
-            let store = crate::daemon::authoring_store::AuthoringStore::open(directory)?;
-            AuthoringCutHistory::committed(&store).verify_manifest(&manifest, project)?;
-        }
-        let journal = engine::ProductDurableArrivalJournal::open_unseeded(&path, self.run)?;
-        let system = SystemRuntime::start(
-            self.run,
-            journal,
-            self.clock.clone(),
-            &self.execution,
-            directory,
-        )?;
-        if existing.is_none() {
-            use crate::kernel::system::DaemonFact;
-            system.pipeline.record_facts(
-                self.first_revision,
-                vec![
-                    DaemonFact::Manifest(manifest),
-                    DaemonFact::Revision(revision_body(&self.authoring_cut)?),
-                    DaemonFact::StreamStart {
-                        origin: self.clock_origin.0,
-                        body: circular_store::ProductStreamStartBody {
-                            boot_id: self.execution.boot_id(),
-                            wall_millis: self.clock_origin.1,
-                        },
-                    },
-                ],
-            )?;
-        }
-        Ok(system)
-    }
-
-    pub(crate) fn activate(mut self) -> Result<ServerRun, String> {
-        let system = self.start_system()?;
-        self.activate_on(&system)
-    }
-
-    pub(crate) fn activate_on(mut self, system: &Arc<SystemRuntime>) -> Result<ServerRun, String> {
-        let plan = self.plan.clone();
-        let execution = self.execution.clone();
-        let revision = self.first_revision;
-        let (send, receive) = std::sync::mpsc::channel();
-        let stood = system.pipeline.activate(revision, move || {
-            let ports = engine::ResolvedRevisionPorts::resolve(&plan).map_err(|e| e.to_string())?;
-            let declarations = engine::RevisionDeclarations::published(&plan)
-                .map_err(|error| error.to_string())?;
-            let grants = execution.capability_grants(declarations.parts().0);
-            send.send(ports)
-                .map_err(|_| "activation preparation receiver stopped")?;
-            Ok(crate::kernel::system::Standing {
-                declarations,
-                revision,
-                grants,
-            })
-        })?;
-        self.ports = Some(receive.recv().map_err(|_| "user preparation stopped")?);
-        self.finish(system, stood)
-    }
-
-    fn finish(
-        self,
-        system: &Arc<SystemRuntime>,
-        stood: crate::kernel::system::Stood,
-    ) -> Result<ServerRun, String> {
-        let store = system.read_view();
-        let mut server = ServerRun {
-            run: self.run,
-            pipeline: system.pipeline.clone(),
-            stood_actors: stood.actors.iter().cloned().collect(),
-            store,
-            arrival_journal: Some(system.journal.clone()),
-            journal_limits: None,
-            recorded: self.restored_count,
-            journal_ceiling_recorded: None,
-            revisions: self.first_revision.get(),
-            unboarded: stood
-                .unboarded
-                .iter()
-                .map(|(actor, kind)| format!("{actor:?} ({kind:?})"))
-                .collect(),
-            templates: Vec::new(),
-            plan: self.plan,
-            ports: Arc::new(
-                self.ports
-                    .expect("successful System preparation resolved ports"),
-            ),
-            last_recorded_instant_ms: self.last_recorded_instant_ms,
-            execution: self.execution,
-            entrances: MountEntrances::default(),
-            approvals: system.approvals.clone(),
-        };
-        server.activate_mount_entrances();
-        Ok(server)
-    }
-}
-impl ServerRun {
-    pub(crate) fn open_authoring_cut(
-        plan: AuthoredProjection,
-        revision: RevisionEpochId,
-        run: StreamId,
-        execution: ProductExecutionProfile,
-        authoring_cut: &AuthoringSnapshot,
-    ) -> Result<Self, String> {
-        Self::prepare_authoring_cut(plan, revision, run, execution, authoring_cut)?.activate()
-    }
-
-    pub(crate) fn prepare_authoring_cut(
-        plan: AuthoredProjection,
-        revision: RevisionEpochId,
-        run: StreamId,
-        execution: ProductExecutionProfile,
-        authoring_cut: &AuthoringSnapshot,
-    ) -> Result<PendingServerRun, String> {
-        Self::prepare_with_mode(
-            plan,
-            revision,
-            run,
-            execution,
-            None,
-            GraphRevisionCut::from_snapshot(authoring_cut)?,
-            None,
-            None,
-        )
-    }
-
-    pub(crate) fn open_at_authoring_cut(
-        plan: AuthoredProjection,
-        revision: RevisionEpochId,
-        run: StreamId,
-        execution: ProductExecutionProfile,
-        state_directory: &Path,
-        authoring_cut: &AuthoringSnapshot,
-    ) -> Result<Self, String> {
-        let history = crate::daemon::authoring_store::AuthoringStore::open(state_directory)
-            .map_err(|e| e.to_string())?;
-        Self::open_with_mode(
-            plan,
-            revision,
-            run,
-            execution,
-            Some(state_directory),
-            GraphRevisionCut::from_snapshot(authoring_cut)?,
-            Some(AuthoringCutHistory::committed(&history)),
-        )
-    }
-
-    /// Prepare the record basis for an authoring cut. Opening the journal and
-    /// retaining System follow the authoring receipt; user assembly is a System
-    /// request and its success or failure is recorded in System's own column.
-    pub(crate) fn prepare_at_authoring_cut(
-        plan: AuthoredProjection,
-        revision: RevisionEpochId,
-        run: StreamId,
-        execution: ProductExecutionProfile,
-        state_directory: &Path,
-        authoring_cut: &AuthoringSnapshot,
-    ) -> Result<PendingServerRun, String> {
-        let history = crate::daemon::authoring_store::AuthoringStore::open(state_directory)
-            .map_err(|e| e.to_string())?;
-        Self::prepare_with_mode(
-            plan,
-            revision,
-            run,
-            execution,
-            Some(state_directory),
-            GraphRevisionCut::from_snapshot(authoring_cut)?,
-            Some(AuthoringCutHistory {
-                store: &history,
-                pending: Some(authoring_cut),
-            }),
-            None,
-        )
-    }
-
-    #[cfg(test)]
-    pub(crate) fn open(
-        plan: AuthoredProjection,
-        revision: RevisionEpochId,
-        run: StreamId,
-        execution: ProductExecutionProfile,
-    ) -> Result<Self, String> {
-        static ORDINAL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-        let directory = std::env::temp_dir().join(format!(
-            "circular-server-run-{}-{}",
-            std::process::id(),
-            ORDINAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-        ));
-        let _ = std::fs::remove_dir_all(&directory);
-        std::fs::create_dir_all(&directory).map_err(|error| error.to_string())?;
-        Self::open_at(plan, revision, run, execution, &directory)
-    }
-
-    #[cfg(test)]
-    fn prepare_at(
-        plan: AuthoredProjection,
-        revision: RevisionEpochId,
-        run: StreamId,
-        execution: ProductExecutionProfile,
-        state_directory: &Path,
-    ) -> Result<PendingServerRun, String> {
-        let cut = test_graph_revision_cut(revision.get());
-        crate::daemon::authoring_store::AuthoringStore::open(state_directory)
-            .map_err(|e| e.to_string())?;
-        Self::prepare_with_mode(
-            plan,
-            revision,
-            run,
-            execution,
-            Some(state_directory),
-            cut,
-            None,
-            None,
-        )
-    }
-
-    #[cfg(test)]
-    fn with_test_journal_limits(mut run: Self) -> Self {
-        run.set_journal_limits(
-            crate::daemon::runtime_arrival_retention::RuntimeArrivalLimits::from_mib(
-                256, 500_000, 2_048,
-            )
-            .expect("explicit test journal limits"),
-        );
-        run
-    }
-
-    #[cfg(test)]
-    pub(crate) fn open_at(
-        plan: AuthoredProjection,
-        revision: RevisionEpochId,
-        run: StreamId,
-        execution: ProductExecutionProfile,
-        state_directory: &Path,
-    ) -> Result<Self, String> {
-        Self::prepare_at(plan, revision, run, execution, state_directory)?
-            .activate()
-            .map(Self::with_test_journal_limits)
-    }
-
-    /// Open the runtime consumer restored from durable authoring state.
-    ///
-    /// This is a newly issued run, even when authoring was loaded after a restart.
-    /// Its first GraphRevision is recorded below and owns its exact plan.
-    pub(crate) fn open_restored_at_authoring_cut(
-        plan: AuthoredProjection,
-        revision: RevisionEpochId,
-        run: StreamId,
-        execution: ProductExecutionProfile,
-        state_directory: &Path,
-        authoring_cut: &AuthoringSnapshot,
-    ) -> Result<Self, String> {
-        let history = crate::daemon::authoring_store::AuthoringStore::open(state_directory)
-            .map_err(|e| e.to_string())?;
-        Self::open_with_mode(
-            plan,
-            revision,
-            run,
-            execution,
-            Some(state_directory),
-            GraphRevisionCut::from_snapshot(authoring_cut)?,
-            Some(AuthoringCutHistory::committed(&history)),
-        )
-    }
-
-    fn prepare_boundary_at_authoring_cut(
-        plan: AuthoredProjection,
-        revision: RevisionEpochId,
-        run: StreamId,
-        execution: ProductExecutionProfile,
-        state_directory: &Path,
-        authoring_cut: &AuthoringSnapshot,
-        stood: StoodPrefix,
-    ) -> Result<PendingServerRun, String> {
-        let authoring_store = crate::daemon::authoring_store::AuthoringStore::open(state_directory)
-            .map_err(|e| e.to_string())?;
-        let StoodPrefix { mut prefix } = stood;
-        let interrupt = prefix.interrupt;
-        let standings = prefix
-            .snapshots
-            .iter()
-            .map(|(recorded, plan)| {
-                let declarations = engine::RevisionDeclarations::published(plan)
-                    .map_err(|error| error.to_string())?;
-                let grants = execution.capability_grants(declarations.parts().0);
-                Ok(crate::kernel::system::Standing {
-                    declarations,
-                    revision: *recorded,
-                    grants,
-                })
-            })
-            .collect::<Result<Vec<_>, String>>()?;
-        let admitted = std::mem::take(&mut prefix.admitted);
-        let outcomes = std::mem::take(&mut prefix.outcomes);
-        let refused = std::mem::take(&mut prefix.refused);
-        for (actor, reason) in &refused {
-            eprintln!(
-                "circular-daemon: the recorded rows of {actor:?} cannot be restored: {reason}"
-            );
-        }
-        let cell_facts = crate::kernel::system::cell_facts(&prefix.records, &prefix.lives);
-        let emitted = prefix.lives.emitted(&prefix.records);
-        let (recorded, records) = prefix.into_recorded();
-        interrupt.observed()?;
-        let restoration = crate::kernel::system::Restoration {
-            columns: recorded,
-            history: standings,
-            admitted,
-            outcomes,
-            cell_facts,
-            refused,
-            emitted,
-        };
-        Self::prepare_with_mode(
-            plan,
-            revision,
-            run,
-            execution,
-            Some(state_directory),
-            GraphRevisionCut::from_snapshot(authoring_cut)?,
-            Some(AuthoringCutHistory::committed(&authoring_store)),
-            Some((restoration, records)),
-        )
-    }
-
-    fn open_with_mode(
-        plan: AuthoredProjection,
-        first_revision: RevisionEpochId,
-        run: StreamId,
-        execution: ProductExecutionProfile,
-        state_directory: Option<&Path>,
-        authoring_cut: GraphRevisionCut,
-        authoring_history: Option<AuthoringCutHistory<'_>>,
-    ) -> Result<Self, String> {
-        Self::prepare_with_mode(
-            plan,
-            first_revision,
-            run,
-            execution,
-            state_directory,
-            authoring_cut,
-            authoring_history,
-            None,
-        )?
-        .activate()
-    }
-
-    fn prepare_with_mode(
-        plan: AuthoredProjection,
-        first_revision: RevisionEpochId,
-        run: StreamId,
-        execution: ProductExecutionProfile,
-        state_directory: Option<&Path>,
-        authoring_cut: GraphRevisionCut,
-        authoring_history: Option<AuthoringCutHistory<'_>>,
-        restored: Option<RestoredPrefix>,
-    ) -> Result<PendingServerRun, String> {
-        if authoring_cut.cursor != first_revision.get() {
-            return Err(format!(
-                "GraphRevision cursor {} disagrees with runtime revision {}",
-                authoring_cut.cursor,
-                first_revision.get()
-            ));
-        }
-        if let Some(history) = &authoring_history {
-            authoring_cut.verify_snapshot(&history.snapshot(authoring_cut.cursor)?)?;
-        }
-        let verify_history = authoring_history.is_some();
-        let (restoration, restored_records) = match restored {
-            Some((restoration, records)) => (Some(restoration), Some(records)),
-            None => (None, None),
-        };
-        let restored_columns = restoration.as_ref().map(|restoration| &restoration.columns);
-        let plan = Arc::new(plan);
-        let recorded_offset = restored_records
-            .as_ref()
-            .into_iter()
-            .flatten()
-            .filter_map(|record| {
-                let Record::Boundary(boundary) = record else {
-                    return None;
-                };
-                match boundary.fact() {
-                    BoundaryFact::Arrival { observed_at, .. }
-                    | BoundaryFact::Admission { observed_at, .. } => Some(observed_at.millis()),
-                    BoundaryFact::ScheduleReservation { .. }
-                    | BoundaryFact::EmissionBody { .. } => None,
-                }
-            })
-            .chain(
-                restored_records
-                    .as_ref()
-                    .into_iter()
-                    .flatten()
-                    .filter_map(|record| {
-                        let Record::Observation(observation) = record else {
-                            return None;
-                        };
-                        let ClassKey::Observation(ObservationKey::StreamItem(_, bucket, item)) =
-                            observation.header().key()
-                        else {
-                            return None;
-                        };
-                        (item.kind() == &BuiltinObservationName::DiagnosticOccurrence)
-                            .then(|| bucket.millis())
-                    }),
-            )
-            .max()
-            .unwrap_or(0);
-        let restored_count =
-            restored_columns.map_or(0, |columns| columns.values().map(Vec::len).sum::<usize>());
-        let last_recorded_instant_ms = restored_columns
-            .into_iter()
-            .flat_map(|columns| columns.values())
-            .flatten()
-            .map(|arrival| arrival.observed_at().millis())
-            .fold(recorded_offset, u64::max);
-        let resolution = TicksPerSecond::new(1_000).expect("millisecond resolution");
-        let clock: Arc<dyn TickSource> = Arc::new(
-            WallAnchored::new(NonZeroTicks::new(1).expect("1 is nonzero"), resolution)
-                .starting_at(Tick::new(recorded_offset)),
-        );
-        let clock_origin = (
-            Tick::new(recorded_offset),
-            u64::try_from(
-                std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .map_err(|error| format!("run clock origin precedes Unix epoch: {error}"))?
-                    .as_millis(),
-            )
-            .map_err(|_| "run clock origin wall overflow".to_owned())?,
-        );
-        Ok(PendingServerRun {
-            run,
-            first_revision,
-            execution,
-            state_directory: state_directory.map(Path::to_path_buf),
-            verify_history,
-            authoring_cut,
-            plan,
-            ports: None,
-            clock,
-            clock_origin,
-            restoration,
-            restored_count,
-            last_recorded_instant_ms,
-        })
-    }
-
-    pub(crate) fn is_paused(&self) -> bool {
-        self.pipeline.paused()
-    }
-
-    /// System commits shutdown after members stop; that submission closes the writer.
-    ///
-    /// System stamps DaemonShutdown with the revision this run stands at
-    /// (as Resume and Pause do), never with a newer
-    /// accepted declaration it did not adopt.
-    pub(crate) fn persist_shutdown(
-        &mut self,
-        body: circular_store::ProductShutdownBody,
-    ) -> Result<(), String> {
-        self.pipeline.shutdown(
-            RevisionEpochId::new(self.revisions).ok_or("runtime revision is zero")?,
+    boundary: &circular_store::BoundaryRecord<ProductStore>,
+) -> Result<
+    (
+        circular_runtime::ArrivalOrigin<
+            ActorId,
+            circular_runtime::EffectId,
+            circular_runtime::EffectId,
+        >,
+        PortId,
+        engine::recorded::RecordedPayload,
+    ),
+    RecoveryRefusal,
+> {
+    let (origin, recorded_inlet, route_edge, body) = match boundary.fact() {
+        BoundaryFact::Arrival {
+            origin,
+            inlet,
+            route_edge,
             body,
-        )
-    }
-
-    pub(crate) fn resume(&self) -> crate::kernel::system::Acceptance {
-        self.pipeline
-            .resume(RevisionEpochId::new(self.revisions).expect("standing revision"))
-    }
-
-    pub(crate) fn approval_snapshot(&self) -> Result<RuntimeApprovalQueueSnapshot, String> {
-        self.approvals.snapshot()
-    }
-
-    pub(crate) fn set_journal_limits(
-        &mut self,
-        limits: crate::daemon::runtime_arrival_retention::RuntimeArrivalLimits,
-    ) {
-        self.journal_limits = Some(limits);
-    }
-
-    fn required_journal_limits(
-        &self,
-    ) -> Result<crate::daemon::runtime_arrival_retention::RuntimeArrivalLimits, String> {
-        self.journal_limits.ok_or_else(||
-            "ConfigRejected: daemon runtime_arrivals.arrivals_max_mib, runtime_arrivals.arrivals_max_records, runtime_arrivals.total_max_mib are required before serving; values are absent".to_owned())
-    }
-
-    fn journal_measure(
-        &self,
-    ) -> Result<Option<crate::daemon::runtime_arrival_retention::JournalMeasure>, String> {
-        let Some(journal) = &self.arrival_journal else {
-            return Ok(None);
-        };
-        crate::daemon::runtime_arrival_retention::JournalMeasure::of(
-            journal,
-            self.required_journal_limits()?,
-        )
-        .map(Some)
-    }
-
-    pub(crate) fn record_journal_ceiling_health(&mut self) -> Result<(), String> {
-        let Some(measure) = self.journal_measure()? else {
-            return Ok(());
-        };
-        let exceeded = measure.exceeded();
-        let recorded = match &self.journal_ceiling_recorded {
-            Some(recorded) => recorded.clone(),
-            None => crate::daemon::daemon_health::recorded_journal_ceiling(&self.store)?,
-        };
-        if recorded.as_deref() == exceeded.map(circular_actors::FailureDetail::code) {
-            self.journal_ceiling_recorded = Some(recorded);
-            return Ok(());
+            ..
         }
-        let (state, reason) = match exceeded {
-            Some(detail) => (
-                ActorHealthState::Backpressure,
-                Some(ActorHealthReason {
-                    code: ActorHealthReasonCode::Capacity,
-                    detail: detail.to_value(),
-                }),
-            ),
-            None => (ActorHealthState::Running, None),
-        };
-        self.pipeline.record_facts(
-            RevisionEpochId::new(self.revisions).ok_or("runtime revision is zero")?,
-            vec![crate::kernel::system::DaemonFact::Health {
-                actor: actor_health_producer(),
-                state,
-                reason,
-                since: RecordedInstant::from_millis(self.last_recorded_instant_ms),
-            }],
-        )?;
-        self.refresh_journal_prefix();
-        self.journal_ceiling_recorded = Some(exceeded.map(|detail| detail.code().to_owned()));
-        match exceeded {
-            Some(detail) => eprintln!(
-                "circular-daemon: journal ceiling exceeded ({}): {}",
-                detail.code(),
-                measure.message()
-            ),
-            None => eprintln!(
-                "circular-daemon: journal is back under its ceilings: {}",
-                measure.message()
-            ),
-        }
-        Ok(())
-    }
-
-    pub(crate) fn arrival_journal_usage(&self) -> Option<engine::ProductArrivalJournalUsage> {
-        self.arrival_journal
-            .as_ref()
-            .map(engine::ProductDurableArrivalJournal::usage)
-    }
-
-    /// Fixture injection of already stamped records through the same writer.
-    #[cfg(test)]
-    fn append_records(
-        &mut self,
-        batch: AppendBatch<ProductStore>,
-        label: &str,
-    ) -> Result<(), String> {
-        if let Some(journal) = &self.arrival_journal {
-            journal
-                .append_records(batch)
-                .map_err(|error| format!("{label}: {error}"))?;
-            self.store = journal.read_view();
-            Ok(())
-        } else {
-            let store = self
-                .store
-                .memory_mut()
-                .ok_or("a run without a journal holds no prefix to append beside")?;
-            match store.append(batch) {
-                AppendResult::Committed(_) => {
-                    store.seal_all();
-                    Ok(())
-                }
-                other => Err(format!("{label} was not appended: {other:?}")),
+        | BoundaryFact::Admission {
+            origin,
+            inlet,
+            route_edge,
+            body,
+            ..
+        } => (origin, inlet, route_edge, body),
+        _ => return Err("only an arrival or admission can supply inlet data".into()),
+    };
+    let runtime_origin = match origin.as_ref() {
+        circular_store::ArrivalOrigin::EdgeDelivery { edge, sender } => {
+            if matches!(edge, circular_plan::EdgeId::Outcome { target } if target != actor) {
+                return Err("reserved ingress target differs from arrival actor".into());
+            }
+            circular_runtime::ArrivalOrigin::EdgeDelivery {
+                edge: edge.clone(),
+                stamp: sender.clone(),
             }
         }
-    }
-
-    pub(crate) fn refresh_journal_prefix(&mut self) {
-        if let Some(journal) = &self.arrival_journal {
-            self.store = journal.read_view();
-        }
-    }
-
-    fn append_adopted_revision(&mut self, cut: &GraphRevisionCut) -> Result<(), String> {
-        self.pipeline.record_facts(
-            RevisionEpochId::new(cut.cursor).ok_or("GraphRevision cursor is zero")?,
-            vec![crate::kernel::system::DaemonFact::Revision(revision_body(
-                cut,
-            )?)],
-        )?;
-        self.refresh_journal_prefix();
-        Ok(())
-    }
-
-    #[cfg(test)]
-    pub(crate) fn execution(&self) -> &ProductExecutionProfile {
-        &self.execution
-    }
-
-    #[cfg(test)]
-    pub(crate) fn adopt(
-        &mut self,
-        target: RevisionEpochId,
-        candidate: AuthoredProjection,
-    ) -> PlanAdoptionOutcome {
-        self.adopt_with_cut(
-            target,
-            Arc::new(candidate),
-            test_graph_revision_cut(target.get()),
-        )
-    }
-
-    pub(crate) fn prepare_authoring_cut_adoption(
-        &mut self,
-        target: RevisionEpochId,
-        candidate: AuthoredProjection,
-        snapshot: &AuthoringSnapshot,
-    ) -> PreparedAdoption {
-        let cut = match GraphRevisionCut::from_snapshot(snapshot) {
-            Ok(cut) => cut,
-            Err(reason) => {
-                return PreparedAdoption::Settled {
-                    target,
-                    outcome: PlanAdoptionOutcome::Behind { reason },
-                };
+        circular_store::ArrivalOrigin::TimerFire { timer } => {
+            circular_runtime::ArrivalOrigin::TimerFire {
+                timer: timer.clone(),
             }
-        };
-        self.prepare_with_cut(target, Arc::new(candidate), cut)
-    }
-
-    pub(crate) fn commit_prepared_adoption(
-        &mut self,
-        prepared: PreparedAdoption,
-    ) -> PlanAdoptionOutcome {
-        match prepared {
-            PreparedAdoption::Settled { target, outcome } => {
-                if let PlanAdoptionOutcome::Behind { reason } = &outcome {
-                    let reason = reason.clone();
-                    if let Err(reason) = self.pipeline.adopt(target, move || Err(reason)) {
-                        return PlanAdoptionOutcome::Behind { reason };
-                    }
-                }
-                outcome
+        }
+        circular_store::ArrivalOrigin::ExternalInject { origin } => {
+            if matches!(route_edge, Some(edge) if !matches!(edge, circular_plan::EdgeId::Declared { .. }))
+            {
+                return Err("external arrival route is not a declared edge".into());
             }
-            PreparedAdoption::Ready(ready) => match self.commit_ready_adoption(*ready) {
-                Ok(()) => PlanAdoptionOutcome::Adopted,
-                Err(reason) => PlanAdoptionOutcome::Behind { reason },
-            },
+            circular_runtime::ArrivalOrigin::ExternalInject {
+                origin: circular_runtime::ExternalOrigin::try_new(origin.body().to_vec())
+                    .map_err(|_| "recorded external origin is empty".to_owned())?,
+            }
         }
-    }
-
-    fn adopt_with_cut(
-        &mut self,
-        target: RevisionEpochId,
-        candidate: Arc<AuthoredProjection>,
-        authoring_cut: GraphRevisionCut,
-    ) -> PlanAdoptionOutcome {
-        let prepared = self.prepare_with_cut(target, candidate, authoring_cut);
-        self.commit_prepared_adoption(prepared)
-    }
-
-    fn prepare_with_cut(
-        &mut self,
-        target: RevisionEpochId,
-        candidate: Arc<AuthoredProjection>,
-        authoring_cut: GraphRevisionCut,
-    ) -> PreparedAdoption {
-        match self.prepare_reconcile_plan(candidate, target, authoring_cut) {
-            Ok(ready) => PreparedAdoption::Ready(Box::new(ready)),
-            Err(reason) => PreparedAdoption::Settled {
-                target,
-                outcome: PlanAdoptionOutcome::Behind { reason },
-            },
+        circular_store::ArrivalOrigin::EffectOutcome { .. } => {
+            return Err("effect outcome has no inlet payload".into());
         }
-    }
-
-    fn revision_reconciliation(&self, plan: &AuthoredProjection) -> engine::RevisionReconciliation {
-        engine::RevisionReconciliation::between(&self.plan, plan)
-    }
-
-    fn prepare_reconcile_plan(
-        &mut self,
-        plan: Arc<AuthoredProjection>,
-        revision: RevisionEpochId,
-        authoring_cut: GraphRevisionCut,
-    ) -> Result<ReadyAdoption, String> {
-        let next_revision = revision.get();
-        if authoring_cut.cursor != next_revision {
-            return Err(format!(
-                "GraphRevision cursor {} disagrees with runtime revision {next_revision}",
-                authoring_cut.cursor
-            ));
-        }
-        if next_revision <= self.revisions {
-            return Err(format!(
-                "target revision {next_revision} does not advance applied revision {}",
-                self.revisions
-            ));
-        }
-
-        let classification = self.revision_reconciliation(&plan);
-        if !classification.is_metadata_only() && classification.is_preprocess_only() {
-            engine::validate_published_plan(&plan).map_err(|error| error.to_string())?;
-        }
-
-        let ports = Arc::new(
-            engine::ResolvedRevisionPorts::resolve(&plan).map_err(|error| error.to_string())?,
-        );
-        Ok(ReadyAdoption {
-            target: revision,
-            authoring_cut,
-            plan,
-            ports,
-        })
-    }
-
-    fn commit_ready_adoption(&mut self, ready: ReadyAdoption) -> Result<(), String> {
-        let ReadyAdoption {
-            target: revision,
-            authoring_cut,
-            plan,
-            ports,
-        } = ready;
-        let execution = self.execution.clone();
-        let published = self.append_adopted_revision(&authoring_cut);
-        if published.is_ok() {
-            self.revisions = revision.get();
-        }
-        let candidate = plan.clone();
-        let stood = self.pipeline.adopt(revision, move || {
-            published?;
-            let declarations = engine::RevisionDeclarations::published(&candidate)
-                .map_err(|error| error.to_string())?;
-            let grants = execution.capability_grants(declarations.parts().0);
-            Ok(crate::kernel::system::Reconcile {
-                standing: crate::kernel::system::Standing {
-                    declarations,
-                    revision,
-                    grants,
+        circular_store::ArrivalOrigin::Capability {
+            sender: circular_runtime::CapabilitySender::System(circular_plan::SystemActor::Edit),
+            question: question @ circular_runtime::CapabilityQuestion::Request(_),
+            right: circular_runtime::CapabilityRight::Answer,
+            correlation,
+            ..
+        } => {
+            let body = body.payload().ok_or("capability answer has no body")?;
+            return Ok((
+                circular_runtime::ArrivalOrigin::Capability {
+                    sender: circular_runtime::CapabilitySender::System(
+                        circular_plan::SystemActor::Edit,
+                    ),
+                    life: (),
+                    question: question.clone(),
+                    right: circular_runtime::CapabilityRight::Answer,
+                    correlation: *correlation,
                 },
-            })
-        })?;
-        self.stood_actors.extend(stood.actors.iter().cloned());
-        for actor in stood
-            .failures
-            .iter()
-            .map(|failure| &failure.actor)
-            .chain(&stood.retired)
-        {
-            self.stood_actors.remove(actor);
+                crate::kernel::actor::outcome_inlet(),
+                engine::recorded::RecordedPayload::from_capability(body)?,
+            ));
         }
-        self.unboarded = stood
-            .unboarded
-            .iter()
-            .map(|(actor, kind)| format!("{actor:?} ({kind:?})"))
-            .collect();
-        self.templates.clear();
-        self.plan = plan;
-        self.ports = ports;
-        self.activate_mount_entrances();
-        Ok(())
-    }
-
-    pub(crate) fn inject(
-        &mut self,
-        mount: &PlanExportKey,
-        payload: ProductPayload,
-        origin: circular_runtime::ExternalOrigin,
-    ) -> Result<(), String> {
-        self.ingress(self.required_journal_limits()?)
-            .inject(mount, payload, origin)
-            .map_err(|refusal| refusal.to_string())?;
-        self.refresh_journal_prefix();
-        Ok(())
-    }
+        circular_store::ArrivalOrigin::Capability { .. } => {
+            return Err("a member only receives edit answers".into());
+        }
+    };
+    let inlet = recorded_inlet
+        .clone()
+        .ok_or("arrival has no recorded inlet")?;
+    let body = body
+        .payload()
+        .ok_or("stopped-run journal carries an unresolved arrival body")?;
+    Ok((
+        runtime_origin,
+        inlet,
+        engine::recorded::RecordedPayload::from_journal(body)?,
+    ))
 }
 
 fn standing_pipeline_projection(
-    plan: &AuthoredProjection,
+    scopes: &circular_plan::ScopeRoleTable,
     stood: &BTreeSet<NamedActorId>,
     lifecycle: u64,
     plan_revision: u64,
 ) -> Result<(Value, Vec<Value>), String> {
-    let tree = fold_projection(plan, |layer| StandingPipelineTree {
-        role: layer.graph().declaration().role(),
-        stood_actors: layer
-            .actors()
-            .keys()
-            .filter(|actor| stood.contains(*actor))
-            .count(),
-        children: layer.into_scopes(),
-    });
     let anchor = Value::object([
         ("plan_revision", Value::UInt(plan_revision)),
         (
@@ -2079,40 +1506,39 @@ fn standing_pipeline_projection(
     ])
     .map_err(|error| format!("pipelines anchor: {error:?}"))?;
     let mut items = Vec::new();
-    append_concrete_pipelines(&ScopeId::root(), tree.children, &mut items)?;
-    Ok((anchor, items))
-}
-
-fn append_concrete_pipelines(
-    parent: &ScopeId,
-    children: BTreeMap<DeclaredScopeSeg, StandingPipelineTree>,
-    output: &mut Vec<Value>,
-) -> Result<(), String> {
-    for (segment, child) in children {
-        if child.role.is_template() {
+    for (scope, _) in scopes.iter() {
+        if scope.depth() == 0 {
             continue;
         }
-        let scope = parent
-            .append_segment(segment.as_scope_seg())
-            .map_err(|error| format!("pipelines scope exceeds plan bounds: {error}"))?;
-        let scope_value = circular_store::scope_value(&scope)
+        let mut at = Some(scope.clone());
+        let mut templated = false;
+        while let Some(current) = at {
+            if scopes.role_at(&current).is_some_and(ScopeRole::is_template) {
+                templated = true;
+                break;
+            }
+            at = current.parent();
+        }
+        if templated {
+            continue;
+        }
+        let scope_value = circular_store::scope_value(scope)
             .map_err(|error| format!("pipelines scope identity: {error}"))?;
-        output.push(
+        let stood_actors = stood.iter().filter(|actor| actor.scope() == scope).count();
+        items.push(
             Value::object([
                 ("scope", scope_value),
                 (
                     "stood_actors",
-                    Value::UInt(
-                        u64::try_from(child.stood_actors)
-                            .map_err(|_| "pipelines stood-actor count exceeds UInt".to_owned())?,
-                    ),
+                    Value::UInt(u64::try_from(stood_actors).map_err(|_| {
+                        "the standing actor count (stood_actors) in pipelines is too large for UInt".to_owned()
+                    })?),
                 ),
             ])
             .map_err(|error| format!("pipelines item: {error:?}"))?,
         );
-        append_concrete_pipelines(&scope, child.children, output)?;
     }
-    Ok(())
+    Ok((anchor, items))
 }
 
 /// Canonical live display carrier. The axis comes from `DisplayKey`; the window comes from the
@@ -2135,18 +1561,6 @@ fn display_frame_value(
         ("window", Value::int(window)),
     ];
     Value::object(fields).ok()
-}
-
-/// Authoring supplies the existing cut body; System owns its record stamp.
-fn revision_body(authoring_cut: &GraphRevisionCut) -> Result<EncodedPayload, String> {
-    Ok(EncodedPayload::new(
-        PayloadVersionTag::FIRST,
-        &circular_core::encode(
-            &authoring_cut.to_value()?,
-            circular_core::Ceilings::for_boundary(circular_core::Boundary::Journal),
-        )
-        .map_err(|error| format!("GraphRevision cut does not encode: {error:?}"))?,
-    ))
 }
 
 fn presentation_value(plan: &AuthoredProjection) -> Value {
@@ -2246,18 +1660,9 @@ fn presentation_value(plan: &AuthoredProjection) -> Value {
     Value::array(entries)
 }
 
-#[cfg(test)]
-pub(crate) fn verify_manifest_history(
-    manifest: &RunManifest<ProductStore>,
-    project: [u8; 32],
-    history: &crate::daemon::authoring_store::AuthoringStore,
-) -> Result<(), String> {
-    AuthoringCutHistory::committed(history).verify_manifest(manifest, project)
-}
-
 pub(crate) fn manifest_of(
     run: StreamId,
-    cut: circular_store::ProductAuthoringCut,
+    creation: circular_store::ProductCreation,
 ) -> RunManifest<ProductStore> {
     let payload = || EncodedPayload::new(PayloadVersionTag::FIRST, b"");
     RunManifest::new(
@@ -2280,7 +1685,7 @@ pub(crate) fn manifest_of(
                 )
                 .expect("the fixed compatibility axes fit the value codec ceilings"),
             ),
-            RevisionContext::try_new(RevisionStart::Fresh(cut), Vec::new()).expect("empty grant"),
+            RevisionContext::try_new(creation, Vec::new()).expect("empty grant"),
             RunInputs::from_primary_data(payload()),
         ),
     )

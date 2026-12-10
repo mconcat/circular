@@ -40,6 +40,7 @@ pub enum AdmissionRejection {
     OutboundOnly,
     Unauthorized,
     KindMismatch,
+    TargetMismatch,
 }
 
 pub enum Outcome<C, D: SessionDomain> {
@@ -179,20 +180,11 @@ impl<D: SessionDomain, R, P, H> SessionAdmission<D, R, P, H> {
                 };
             }
         };
-        match self.session.accepts(&registration) {
-            Ok(true) => {}
-            Ok(false) => {
-                return Outcome::Rejected {
-                    kind: declared,
-                    rejection: AdmissionRejection::Unauthorized,
-                };
-            }
-            Err(error) => {
-                return Outcome::Rejected {
-                    kind: declared,
-                    rejection: AdmissionRejection::Transition(error),
-                };
-            }
+        if let Err(rejection) = self.session.accepts(&registration) {
+            return Outcome::Rejected {
+                kind: declared,
+                rejection,
+            };
         }
 
         if matches!(payload, SessionPayload::Goodbye) {
@@ -220,11 +212,10 @@ impl<D: SessionDomain, R, P, H> SessionAdmission<D, R, P, H> {
 mod tests {
     use super::*;
     use crate::{
-        Anchor, CommandResult, DeclarationCommand, DeclarationDomain, DeclarationVerb,
-        EventInjectionVerb, ExperimentalPayload, FeatureSet, Hello, HelloAck, Injection, Kind,
-        LedgerDomain, LifecycleDomain, Partition, PositiveFrameCount, QueryRequest, QueryVerb,
-        ReplayControlPayload, ReplayControlVerb, SessionRole, SessionRoles,
-        SubscriptionTerminationDomain, Target,
+        Anchor, CommandResult, DeclarationDomain, DeclarationVerb, EditRequest, EventInjectionVerb,
+        ExperimentalPayload, FeatureSet, Hello, HelloAck, Injection, Kind, LedgerDomain, Partition,
+        PositiveFrameCount, QueryRequest, QueryVerb, ReplayControlPayload, ReplayControlVerb,
+        SessionRole, SessionRoles, SubscriptionTerminationDomain, Target,
     };
     use std::cell::RefCell;
     use std::convert::Infallible;
@@ -285,25 +276,10 @@ mod tests {
 
     impl DeclarationDomain for Domain {
         type CommitId = &'static str;
-        type ScopeDeclaration = &'static str;
         type Scope = Scope;
-        type EpochId = &'static str;
         type ExpectedRevision = &'static str;
-        type ActorId = &'static str;
-        type ActorDecl = &'static str;
-        type EdgeId = &'static str;
-        type EdgeAttrs = &'static str;
-        type ScopeSeg = &'static str;
-        type ExportName = &'static str;
-        type ExportMount = &'static str;
-        type AnnotationId = &'static str;
-        type Annotation = &'static str;
-        type PresentationOwner = &'static str;
-        type Presentation = &'static str;
-        type Flags = &'static str;
+        type EditCommands = Vec<&'static str>;
         type AuthoringEnvironment = &'static str;
-        type TemplateName = String;
-        type TemplateCommands = Vec<circular_core::Value>;
     }
 
     impl LedgerDomain for Domain {
@@ -311,10 +287,7 @@ mod tests {
         type ApprovalDecision = &'static str;
         type ObservationControl = &'static str;
         type AgentHarness = &'static str;
-    }
-
-    impl LifecycleDomain for Domain {
-        type AuthoringRevision = &'static str;
+        type AgentTerminal = &'static str;
     }
 
     impl SessionDomain for Domain {
@@ -351,6 +324,7 @@ mod tests {
         type SubscriptionTermination = Termination;
 
         type InjectionMount = &'static str;
+        type InjectionActor = &'static str;
         type InjectionPayload = &'static str;
         type IdempotencyKey = &'static str;
         type InjectionAccepted = &'static str;
@@ -360,7 +334,6 @@ mod tests {
         type TransitionAccepted = &'static str;
         type TransitionRejection = &'static str;
 
-        type Lifecycle = Self;
         type LifecycleRejection = &'static str;
 
         type ReplayControl = Replay;
@@ -377,6 +350,7 @@ mod tests {
 
         fn establish_roles(
             &mut self,
+            _target: crate::SessionTarget,
             requested: &SessionRoles<Scope>,
             _trust: TransportTrust,
         ) -> Result<SessionRoles<Scope>, Self::Error> {
@@ -397,20 +371,22 @@ mod tests {
         ) -> Result<KindRegistrationOf<Domain>, KindRegistrationError> {
             match payload {
                 Payload::Goodbye => Ok(KindRegistration::goodbye(0)),
-                Payload::Declaration(command) => {
-                    let target = match command {
-                        DeclarationCommand::BeginEpoch { scope, .. } => *scope,
-                        _ => Scope("root"),
-                    };
-                    KindRegistration::declaration(command.verb(), target, 0)
-                }
+                Payload::Declaration(edit) => Ok(KindRegistration::declaration(edit.scope, 0)),
                 Payload::Query(_) => KindRegistration::query(QueryVerb::Query, 0),
                 Payload::Inject(_) => {
                     KindRegistration::event_injection(EventInjectionVerb::Inject, 0)
                 }
-                Payload::CommandResult(_) | Payload::QueryResult(_) | Payload::InjectAck(_) => {
-                    Err(KindRegistrationError::OutboundOnly)
+                Payload::TypeKeys(_) => {
+                    KindRegistration::event_injection(EventInjectionVerb::TypeKeys, 0)
                 }
+                Payload::ResizeTerminal(_) => {
+                    KindRegistration::event_injection(EventInjectionVerb::ResizeTerminal, 0)
+                }
+                Payload::CommandResult(_)
+                | Payload::QueryResult(_)
+                | Payload::InjectAck(_)
+                | Payload::TypeKeysAck(_)
+                | Payload::ResizeTerminalAck(_) => Err(KindRegistrationError::OutboundOnly),
                 _ => Err(KindRegistrationError::OutboundOnly),
             }
         }
@@ -448,7 +424,12 @@ mod tests {
     }
 
     fn hello(roles: SessionRoles<Scope>) -> Payload {
-        Payload::Hello(Hello::new(1, complete_features(), roles))
+        Payload::Hello(Hello::new(
+            crate::SessionTarget::Pipeline([1; 32]),
+            1,
+            complete_features(),
+            roles,
+        ))
     }
 
     fn writer_roles() -> SessionRoles<Scope> {
@@ -475,11 +456,13 @@ mod tests {
         }
     }
 
-    fn upsert_actor() -> Payload {
-        Payload::Declaration(DeclarationCommand::UpsertActor {
-            epoch: "e",
-            id: "n",
-            declaration: "d",
+    fn edit() -> Payload {
+        Payload::Declaration(EditRequest {
+            commit_id: "c",
+            scope: Scope("root"),
+            expected_revision: None,
+            expected_environment: "e",
+            commands: vec!["n"],
         })
     }
 
@@ -489,7 +472,7 @@ mod tests {
         let mut admission = gate(log.clone());
 
         for payload in [
-            upsert_actor(),
+            edit(),
             Payload::Query(QueryRequest::new(
                 "actors",
                 "args",
@@ -517,12 +500,32 @@ mod tests {
     }
 
     #[test]
+    fn an_admitted_request_reaches_the_handler_and_keeps_its_correlation() {
+        let log = Log::default();
+        let mut admission = gate(log.clone());
+        establish(&mut admission, writer_roles());
+
+        let outcome = admission.receive(envelope(edit(), 42));
+        match outcome {
+            Outcome::Handled(Some(reply)) => {
+                assert_eq!(reply.correlation().value(), &42);
+                assert_eq!(
+                    reply.kind(),
+                    &Kind::Declaration(DeclarationVerb::CommandResult)
+                );
+            }
+            other => panic!("an admitted request must reach the handler, got {other:?}"),
+        }
+        assert_eq!(log.seen(), vec![Kind::Declaration(DeclarationVerb::Edit)]);
+    }
+
+    #[test]
     fn a_role_that_the_session_does_not_hold_stops_the_request_at_the_gate() {
         let log = Log::default();
         let mut admission = gate(log.clone());
         establish(&mut admission, SessionRoles::reader_only());
 
-        let outcome = admission.receive(envelope(upsert_actor(), 3));
+        let outcome = admission.receive(envelope(edit(), 3));
         assert_eq!(
             outcome_rejection(outcome),
             Some(AdmissionRejection::Unauthorized)
@@ -556,7 +559,7 @@ mod tests {
         let forged = crate::Envelope::new(
             Kind::Query(QueryVerb::Query),
             CorrelationId::from_value(5_u32),
-            upsert_actor(),
+            edit(),
         );
         let outcome = admission.receive(forged);
         assert_eq!(
@@ -568,7 +571,7 @@ mod tests {
         let again = crate::Envelope::new(
             Kind::Query(QueryVerb::Query),
             CorrelationId::from_value(5_u32),
-            upsert_actor(),
+            edit(),
         );
         assert_eq!(
             outcome_rejection(admission.receive(again)),
@@ -607,7 +610,7 @@ mod tests {
         ));
         assert_eq!(admission.phase(), SessionPhase::Closed);
 
-        let outcome = admission.receive(envelope(upsert_actor(), 8));
+        let outcome = admission.receive(envelope(edit(), 8));
         assert_eq!(
             outcome_rejection(outcome),
             Some(AdmissionRejection::Transition(
@@ -624,7 +627,12 @@ mod tests {
         let log = Log::default();
         let mut admission = gate(log.clone());
 
-        let mismatched = Payload::Hello(Hello::new(2, complete_features(), writer_roles()));
+        let mismatched = Payload::Hello(Hello::new(
+            crate::SessionTarget::Pipeline([1; 32]),
+            2,
+            complete_features(),
+            writer_roles(),
+        ));
         match admission.receive(envelope(mismatched, 9)) {
             Outcome::Handshake(reply) => {
                 assert_eq!(reply.correlation().value(), &9);

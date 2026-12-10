@@ -22,7 +22,7 @@ pub enum FilterConfigError {
 impl core::fmt::Display for FilterConfigError {
     fn fmt(&self, formatter: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
-            Self::NotAnObject => formatter.write_str("filter config root is not an object"),
+            Self::NotAnObject => formatter.write_str("filter config must be an object"),
             Self::MissingPredicate => {
                 write!(formatter, "filter config is missing `{PREDICATE}`")
             }

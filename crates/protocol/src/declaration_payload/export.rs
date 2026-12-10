@@ -447,18 +447,21 @@ mod export_tests {
 
     #[test]
     fn the_context_partitions_the_arms() {
-        let epoch_local = Value::Array(vec![Value::Int(2), key_object(&["gate"], "run")]);
+        let relative = Value::Array(vec![Value::Int(3), key_object(&["gate"], "run")]);
         let upsert = body(
-            epoch_local.clone(),
+            relative.clone(),
             object_of(vec![("roles", object_of(Vec::new()))]),
         );
-        assert!(decode_upsert_export_mount(&upsert, AddressContext::Mutation, CEILINGS).is_ok());
+        assert!(
+            decode_upsert_export_mount(&upsert, AddressContext::AuthoringSnapshot, CEILINGS)
+                .is_ok()
+        );
         assert_eq!(
-            decode_upsert_export_mount(&upsert, AddressContext::AcceptedHistory, CEILINGS),
+            decode_upsert_export_mount(&upsert, AddressContext::Mutation, CEILINGS),
             Err(PayloadRejection::ArmNotAdmitted)
         );
 
-        let retire = encode(&object_of(vec![("mount", epoch_local)]), CEILINGS).expect("encodes");
+        let retire = encode(&object_of(vec![("mount", relative)]), CEILINGS).expect("encodes");
         assert_eq!(
             decode_retire_export_mount(&retire, AddressContext::AcceptedHistory, CEILINGS),
             Err(PayloadRejection::ArmNotAdmitted)

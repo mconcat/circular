@@ -6,11 +6,14 @@
 mod bytes;
 mod effect;
 mod format;
- mod reader;
+mod reader;
 mod record;
+
 use crate::{ProductTransaction, StoreTransaction, TransactionCodecError as Error};
 use bytes::{Reader, field, uint};
 use format::*;
+/// Physical operation tags the approval index rows carry (one closed table, not a copy).
+pub(crate) use format::{APPEND, APPROVE_APPROVAL, OPEN_APPROVAL, SETTLE_APPROVAL};
 pub use reader::ProductJournalReader;
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
@@ -73,6 +76,20 @@ impl State {
     fn get_ref(&self, r: &mut Reader<'_>, kind: u8) -> Result<Vec<u8>, Error> {
         Ok(self.definition(kind, r.uint()?)?.to_vec())
     }
+    /// The part of a keyframe's restatement that a segment's names can check:
+    /// the same owner, and a dictionary that starts with the names held `before`.
+    fn restates_names(&self, before: &State) -> bool {
+        self.owner == before.owner && self.definitions.starts_with(&before.definitions)
+    }
+    /// Keep only the segment's names: owner, segment address and definitions.
+    fn keep_names(&mut self) {
+        *self = State {
+            owner: std::mem::take(&mut self.owner),
+            address: self.address,
+            definitions: std::mem::take(&mut self.definitions),
+            ..State::default()
+        };
+    }
 }
 
 /// One producer's encoder material for one segment of its column. Clone shares
@@ -129,13 +146,19 @@ pub fn fixture_column(record: &crate::Record<crate::ProductStore>) -> &circular_
 /// each run is one transaction. Each call opens one new hand per owner, as a
 /// newly standing actor would, so each owner gets a new segment. Product
 /// writers never look a column up; they carry their own context.
+/// The caller owns the folded prefix used for admission and postcommit publication,
+/// and the next record key after that prefix.
 #[cfg(any(test, feature = "test-support"))]
 pub fn commit_fixture_transactions(
     journal: &mut crate::SqliteJournal,
+    projection: &mut crate::MemoryStore<crate::ProductStore>,
+    next_key: &mut u64,
     transactions: Vec<Vec<crate::Record<crate::ProductStore>>>,
 ) -> Result<(), String> {
+    use crate::{OpaqueId, StoreTransactionOp, TransactionAppend};
     let mut columns: Vec<(circular_runtime::ActorId, ColumnWriteContext)> = Vec::new();
     let mut bound = Vec::new();
+    let mut admitted = Vec::<crate::PreparedAppend<crate::ProductStore>>::new();
     for records in &transactions {
         for run in records.chunk_by(|a, b| fixture_column(a) == fixture_column(b)) {
             let owner = fixture_column(&run[0]);
@@ -149,15 +172,86 @@ pub fn commit_fixture_transactions(
             };
             let batch = crate::AppendBatch::try_new(run.to_vec()).map_err(|e| format!("{e:?}"))?;
             let transaction = crate::arrival_transaction(&batch).map_err(|e| format!("{e:?}"))?;
+            let mut operations = transaction.operations().to_vec();
+            for operation in &mut operations {
+                if let StoreTransactionOp::Append(append) = operation {
+                    *append =
+                        TransactionAppend::new(OpaqueId::new(*next_key), append.record().clone());
+                    *next_key += 1;
+                }
+            }
+            let transaction = StoreTransaction::try_new(operations).unwrap();
+            let preceding = admitted
+                .iter()
+                .flat_map(|batch| batch.rows())
+                .collect::<Vec<_>>();
+            admitted.push(
+                projection
+                    .prepare_append(batch, &preceding)
+                    .map_err(|e| format!("{e:?}"))?,
+            );
             bound.push(column.bind(transaction));
         }
     }
-    let prepared = prepare(&bound).map_err(|(index, e)| format!("fixture {index}: {e:?}"))?;
+    let prepared = crate::SqliteTransactionCodec::prepare(&crate::ProductJournalCodec, &bound)
+        .map_err(|(index, e)| format!("fixture {index}: {e:?}"))?;
+    let mut addresses = crate::PendingAddresses::default();
+    let mut ordinal = (projection.origin() + projection.records().len()) as u64;
+    for (tx_index, (tx, batch)) in bound.iter().zip(admitted.iter()).enumerate() {
+        for (op_index, op) in tx.operations().iter().enumerate() {
+            if let StoreTransactionOp::Append(append) = op {
+                addresses
+                    .record_keys
+                    .push(crate::PendingRecordKey::tx_record(
+                        tx_index,
+                        op_index as u32,
+                        append.key().get().to_be_bytes(),
+                        *<crate::ProductTransaction as crate::TransactionSchema>::record_digest(
+                            append.record(),
+                        )
+                        .bytes(),
+                    ));
+            }
+        }
+        let appends = tx
+            .operations()
+            .iter()
+            .enumerate()
+            .filter_map(|(op_idx, op)| {
+                matches!(op, StoreTransactionOp::Append(_)).then_some(op_idx as u32)
+            })
+            .collect::<Vec<_>>();
+        let batch_records: Vec<_> = batch.rows().map(|row| row.record().clone()).collect();
+        for (&row_idx, record) in batch.additions().iter().zip(batch_records.iter()) {
+            let operation = appends[row_idx];
+            let current_ordinal = ordinal;
+            ordinal += 1;
+            addresses.record_keys.push(
+                crate::PendingRecordKey::surface(tx_index, operation, current_ordinal, record)
+                    .map_err(|e| format!("{e:?}"))?,
+            );
+            addresses.ordinals.push(
+                crate::PendingOrdinal::of(tx_index, operation, current_ordinal, record)
+                    .map_err(|e| format!("{e:?}"))?,
+            );
+            if let Some(key) = crate::PortKey::of(record).map_err(|e| format!("{e:?}"))? {
+                addresses.port_heads.push(crate::PendingPortHead {
+                    transaction: tx_index,
+                    operation,
+                    ordinal: current_ordinal + 1,
+                    key,
+                });
+            }
+        }
+    }
     let receipt = journal
-        .commit_group(&prepared.payloads)
+        .commit_prepared(&prepared, &addresses)
         .map_err(|e| e.to_string())?;
     if let Some(committed) = prepared.committed {
         committed(receipt.receipts());
+    }
+    for (admitted, receipt) in admitted.into_iter().zip(receipt.receipts()) {
+        projection.append_prepared(admitted.at_commit(receipt.sequence().get()));
     }
     Ok(())
 }
@@ -309,7 +403,7 @@ fn read_stamp(
         }
         _ => return Err(invalid()),
     };
-    if numbers[0] == 0 || numbers[3] == u64::MAX {
+    if numbers[3] == u64::MAX {
         return Err(invalid());
     }
     let value = StampValue {
@@ -369,7 +463,7 @@ fn read_bases(r: &mut Reader<'_>, state: &mut State) -> Result<(), Error> {
         for n in &mut numbers {
             *n = r.uint()?;
         }
-        if numbers[0] == 0 || numbers[3] == u64::MAX || state.stamps.insert(id, numbers).is_some() {
+        if numbers[3] == u64::MAX || state.stamps.insert(id, numbers).is_some() {
             return Err(invalid());
         }
     }
@@ -475,6 +569,7 @@ pub(crate) fn prepare(
     }
     Ok(crate::sqlite::PreparedSqliteBatch {
         payloads,
+        framed: true,
         committed: Some(Box::new(move |receipts| {
             for mut candidate in candidates {
                 if let Some((transaction, operation)) = candidate.pending_address {
@@ -580,4 +675,45 @@ pub(super) fn logical_operation(
         r.done()?;
     }
     Ok(out)
+}
+
+/// Derive physical decode addresses from the bytes committed in this transaction.
+/// This reads framing, not the logical record or its admission decision.
+/// The same envelope pass also yields the address of every approval operation
+/// (open, approve, settle) with its inline key bytes; a key field that does not
+/// read fails the whole batch.
+pub(crate) fn frame_addresses(
+    sequence: u64,
+    bytes: &[u8],
+) -> Result<
+    (
+        Vec<crate::sqlite::ColumnFrameAddress>,
+        Vec<crate::ApprovalOperationAddress>,
+    ),
+    crate::SqliteJournalError,
+> {
+    let error = |e| journal_error(sequence, e);
+    let mut frames = Vec::new();
+    let mut approvals = Vec::new();
+    for (operation, op) in operations(bytes).map_err(error)?.iter().enumerate() {
+        let operation = u32::try_from(operation).map_err(|_| error(invalid()))?;
+        if op.tag == APPEND {
+            let position = (sequence, operation);
+            let (_, frame) = append_frame(op).map_err(error)?;
+            frames.push(crate::sqlite::ColumnFrameAddress {
+                position,
+                segment: frame.address.position(position).map_err(error)?,
+                keyframe: frame.full,
+                defines: frame.defines().map_err(error)?,
+            });
+        } else if matches!(op.tag, OPEN_APPROVAL | APPROVE_APPROVAL | SETTLE_APPROVAL) {
+            approvals.push(crate::ApprovalOperationAddress {
+                sequence,
+                operation,
+                tag: op.tag,
+                key: reader::approval_key(op).map_err(error)?.to_vec(),
+            });
+        }
+    }
+    Ok((frames, approvals))
 }

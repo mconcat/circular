@@ -9,12 +9,14 @@ real from this checkout and a daemon asset built from it (python3 scripts/build-
 it runs only when dist/ holds that asset for this checkout's HEAD commit, because building the
 app takes minutes.
 """
+from datetime import date
 import hashlib
 import io
 import json
 import os
 from pathlib import Path
 import re
+import shlex
 import shutil
 import subprocess
 import tarfile
@@ -25,6 +27,9 @@ import unittest
 ROOT = Path(__file__).resolve().parents[1]
 INSTALLER = ROOT / 'scripts/install.sh'
 ASSET = 'circular-daemon-aarch64-apple-darwin'
+FIXTURE_DATE = date(2026, 1, 1).isoformat()
+# Where the installer writes the output of the build tools, relative to HOME.
+LOG = '.local/opt/circular/install.log'
 # A Finder or Dock launch has this PATH, with no node and no cargo on it.
 GUI_PATH = '/usr/bin:/bin:/usr/sbin:/sbin'
 RUNS = b'#!/bin/sh\n[ "$1" = --version ] && { echo "circular-daemon fixture"; exit 0; }\nexit 91\n'
@@ -45,14 +50,27 @@ def git(*args, cwd):
     return subprocess.run(['git', '-c', 'user.name=fixture', '-c', 'user.email=fixture@invalid',
                            *args], cwd=cwd, check=True, capture_output=True, text=True).stdout.strip()
 
-def fake_asset(directory, *, git_sha, git_dirty=False, daemon=RUNS, checksum=None, sha_file=True):
+def daemon_stand_in(git_sha, version='0.0.0'):
+    line = f'circular-daemon {version} ({git_sha} {FIXTURE_DATE} aarch64-apple-darwin)'
+    return f'#!/bin/sh\n[ "$1" = --version ] && {{ echo "{line}"; exit 0; }}\nexit 91\n'.encode()
+
+def fake_asset(directory, *, git_sha, git_dirty=False, daemon=None, checksum=None, sha_file=True):
     """A daemon asset in the shape build-artifact.py writes, with a stand-in daemon."""
     directory.mkdir(parents=True, exist_ok=True)
     archive = directory / f'{ASSET}.tar.gz'
+    daemon_bytes = daemon_stand_in(git_sha) if daemon is None else daemon
+    self_json = json.dumps({
+        'identity': {
+            'version': '0.0.0',
+            'git_sha': git_sha,
+            'commit_date': FIXTURE_DATE,
+            'target': 'aarch64-apple-darwin',
+            'git_dirty': git_dirty,
+        }
+    }).encode()
     members = {
-        'bin/circular-daemon': (daemon, 0o755),
-        'self.json': (json.dumps({'identity': {'version': '0.0.0', 'git_sha': git_sha,
-                                               'git_dirty': git_dirty}}).encode(), 0o644),
+        'bin/circular-daemon': (daemon_bytes, 0o755),
+        'self.json': (self_json, 0o644),
         'docs/index.json': (b'["pages/fixture.md"]', 0o644),
         'docs/pages/fixture.md': (b'# Fixture\n', 0o644),
     }
@@ -82,7 +100,9 @@ class InstallerTest(unittest.TestCase):
         self.environment = dict(os.environ, HOME=str(self.home), TMPDIR=str(self.root))
         self.installer = INSTALLER
 
-    def invoke(self, *args, expected, reason=None, environment=None, home_unchanged=None):
+    def invoke(self, *args, expected, reason=None, environment=None, home_unchanged=None,
+               logged=False):
+        """Run the installer. `logged`: it built, so it wrote its log and nothing else may change."""
         before = snapshot(self.home)
         result = subprocess.run(['sh', str(self.installer), *args], cwd=self.cwd,
                                 env=environment or self.environment, stdin=subprocess.DEVNULL,
@@ -91,7 +111,12 @@ class InstallerTest(unittest.TestCase):
         if reason is not None:
             self.assertIn(f'install: {reason}: ', result.stderr)
         if home_unchanged if home_unchanged is not None else expected != 0:
-            self.assertEqual(snapshot(self.home), before)
+            after = snapshot(self.home)
+            if logged:
+                self.assertIn(LOG, after)
+                after.pop(LOG)
+                before.pop(LOG, None)
+            self.assertEqual(after, before)
         self.assertEqual(list(self.cwd.iterdir()), [])
         # The work directory and any staging directory are removed on every exit.
         self.assertEqual(list(self.root.glob('circular-install.*')), [])
@@ -126,6 +151,177 @@ class InstallerTest(unittest.TestCase):
             if not (tools / name).exists():
                 (tools / name).symlink_to(shutil.which(name))
         return dict(self.environment, PATH=f'{tools}:{GUI_PATH}')
+
+    def link_failure_fixture(self, *, existing=False, first_install=False, fail_current=False,
+                             fail_restore=False):
+        """Run placement with local source/assets and stand-ins for the app build and npm.
+
+        The real installer still clones, assembles, checks and places the image. A Node
+        preload fails a filesystem rename, after the early location checks have passed.
+        No Electron, daemon, network or user installation is used.
+        """
+        checkout, _ = self.small_checkout()
+        launcher = (
+            '#!/bin/sh\n'
+            'if [ "$1" = --version ]; then\n'
+            '    root=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd -P)\n'
+            '    echo "circular 0.0.0 ($(cat "$root/src/sdk/typescript/build-info.json"))"\n'
+            '    exit 0\n'
+            'fi\n'
+            'exit 91\n'
+        )
+        files = {
+            'QUICKSTART.md': 'fixture\n',
+            'sdk/typescript/package.json': '{"version":"0.0.0"}\n',
+            'sdk/typescript/circular.mjs': '',
+            'sdk/typescript/scripts/write-build-info.mjs': (
+                'import fs from "node:fs";\n'
+                'import { execFileSync } from "node:child_process";\n'
+                'const sha = execFileSync("git", ["rev-parse", "--short=8", "HEAD"], { encoding: "utf8" }).trim();\n'
+                'fs.writeFileSync("build-info.json", sha);\n'
+            ),
+            'scripts/circular-launcher.sh': launcher,
+            'ui/app/package.json': '{"version":"0.0.0"}\n',
+        }
+        for name, content in files.items():
+            path = checkout / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(content)
+        git('add', '.', cwd=checkout)
+        git('commit', '-qm', 'installable fixture', cwd=checkout)
+        commit = git('rev-parse', 'HEAD', cwd=checkout)
+        cli_short = git('rev-parse', '--short=8', 'HEAD', cwd=checkout)
+        asset = fake_asset(self.root / 'asset', git_sha=commit[:12])
+        installations = self.home / '.local/opt/circular'
+        installations.mkdir(parents=True)
+        command = self.home / '.local/bin/circular'
+        app = self.home / 'Applications/Circular.app'
+        for link in (command, app):
+            link.parent.mkdir(parents=True)
+        current = installations / 'current'
+        if not first_install:
+            old = installations / 'previous'
+            old.mkdir()
+            (old / 'preserve').write_bytes(b'old installation\0')
+            current.symlink_to('previous')
+            command.symlink_to(old / 'bin/circular')
+            app.symlink_to(old / 'bin/Circular.app')
+        image = installations / f'0.0.0-{commit[:12]}'
+        if existing:
+            for name, content in files.items():
+                path = image / 'src' / name
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text(content)
+            binaries = {
+                'bin/circular': launcher.encode(),
+                'bin/circular-daemon': daemon_stand_in(commit[:12]),
+                'bin/Circular.app/Contents/MacOS/Circular': RUNS,
+            }
+            for name, payload in binaries.items():
+                path = image / name
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_bytes(payload)
+                path.chmod(0o755)
+            metadata = {
+                'share/circular/self.json': json.dumps({
+                    'identity': {
+                        'version': '0.0.0',
+                        'git_sha': commit[:12],
+                        'commit_date': FIXTURE_DATE,
+                        'target': 'aarch64-apple-darwin',
+                        'git_dirty': False,
+                    }
+                }),
+                'share/circular/docs/index.json': '["pages/fixture.md"]',
+                'src/sdk/typescript/build-info.json': cli_short,
+            }
+            for name, content in metadata.items():
+                path = image / name
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text(content)
+
+        tools = self.root / 'tools'
+        tools.mkdir()
+        npm = tools / 'npm'
+        npm.write_text('''#!/bin/sh
+case "$1" in
+    --version) echo fixture ;;
+    ci)
+        mkdir -p node_modules/.bin
+        printf '#!/bin/sh\\nexit 0\\n' > node_modules/.bin/install-electron
+        chmod 755 node_modules/.bin/install-electron ;;
+    run)
+        for out; do :; done
+        mkdir -p "$out/mac-arm64/Circular.app/Contents/MacOS"
+        printf '#!/bin/sh\\necho fixture\\n' > "$out/mac-arm64/Circular.app/Contents/MacOS/Circular"
+        chmod 755 "$out/mac-arm64/Circular.app/Contents/MacOS/Circular" ;;
+    *) exit 91 ;;
+esac
+''')
+        npm.chmod(0o755)
+        faults = self.root / 'faults.cjs'
+        failed_link = current if fail_current else app
+        faults.write_text('''const fs = require("node:fs");
+const rename = fs.renameSync;
+fs.renameSync = function (source, destination) {
+  const target = String(destination);
+  const restoring = fs.lstatSync(source).isSymbolicLink()
+    && fs.readlinkSync(source).includes("/previous/");
+  if (target === FAILED_LINK || (FAIL_RESTORE && target === COMMAND && restoring)) {
+    throw Object.assign(new Error(`injected rename failure at ${target}`), { code: "EACCES" });
+  }
+  return rename.apply(this, arguments);
+};
+'''.replace('FAILED_LINK', json.dumps(str(failed_link)))
+   .replace('FAIL_RESTORE', json.dumps(fail_restore))
+   .replace('COMMAND', json.dumps(str(command))))
+        node = tools / 'node'
+        node.write_text(f'#!/bin/sh\nexec {shlex.quote(shutil.which("node"))} '
+                        f'--require {shlex.quote(str(faults))} "$@"\n')
+        node.chmod(0o755)
+        environment = dict(self.environment, PATH=f'{tools}:{os.environ["PATH"]}')
+        return checkout, asset, image, environment
+
+    def test_link_failure_restores_previous_installation_and_removes_new_image(self):
+        checkout, asset, image, environment = self.link_failure_fixture()
+        result = self.invoke('--source', str(checkout), '--daemon', str(asset), expected=5,
+                             reason='LOCATION_OCCUPIED', environment=environment, logged=True)
+        self.assertIn('The previous installation was restored', result.stderr)
+        self.assertFalse(image.exists())
+        self.assertNotIn('Installed Circular', result.stdout)
+
+    def test_selection_failure_keeps_an_already_installed_image(self):
+        checkout, asset, image, environment = self.link_failure_fixture(existing=True,
+                                                                        fail_current=True)
+        result = self.invoke('--source', str(checkout), '--daemon', str(asset), expected=5,
+                             reason='LOCATION_OCCUPIED', environment=environment)
+        self.assertIn('is already installed', result.stdout)
+        self.assertIn('The previous installation was restored', result.stderr)
+        self.assertTrue(image.is_dir())
+
+    def test_first_install_link_failure_removes_created_links_and_image(self):
+        checkout, asset, image, environment = self.link_failure_fixture(first_install=True,
+                                                                        fail_current=True)
+        self.invoke('--source', str(checkout), '--daemon', str(asset), expected=5,
+                    reason='LOCATION_OCCUPIED', environment=environment, logged=True)
+        self.assertFalse(image.exists())
+
+    def test_failed_link_restoration_reports_partial_installation_and_keeps_recovery_files(self):
+        checkout, asset, image, environment = self.link_failure_fixture(fail_restore=True)
+        result = self.invoke('--source', str(checkout), '--daemon', str(asset), expected=8,
+                             reason='ROLLBACK_FAILED', environment=environment,
+                             home_unchanged=False)
+        installations = self.home / '.local/opt/circular'
+        self.assertEqual(os.readlink(installations / 'current'), 'previous')
+        self.assertEqual(os.readlink(self.home / 'Applications/Circular.app'),
+                         str(installations / 'previous/bin/Circular.app'))
+        self.assertTrue(image.is_dir())
+        self.assertIn('EACCES', result.stderr)
+        self.assertIn('Recovery files are in', result.stderr)
+        backups = [path for path in self.home.rglob('*') if path.name == 'previous-link']
+        self.assertTrue(any(os.readlink(path) == str(installations / 'previous/bin/circular')
+                            for path in backups), f'{backups}\n{result.stderr}')
+        self.assertNotIn('Installed Circular', result.stdout)
 
     def test_arguments(self):
         result = self.invoke('--help', expected=0)
@@ -176,7 +372,7 @@ class InstallerTest(unittest.TestCase):
                              expected=4, reason='ASSET_NOT_RUNNABLE')
         # What the daemon said is kept, not discarded.
         self.assertIn('circular-daemon --version: dyld: fixture library not loaded', result.stderr)
-        self.assertNotIn('Taking the source', result.stdout)
+        self.assertNotIn('Reading the source', result.stdout)
 
     def test_daemon_asset_and_source_must_be_one_clean_commit(self):
         checkout, commit = self.small_checkout()
@@ -214,19 +410,25 @@ class InstallerTest(unittest.TestCase):
         self.released_copy(repository, 'v0.1.0-fixture.1')
         result = self.invoke(expected=6, reason='BUILD_FAILED', home_unchanged=False)
         own = hashlib.sha256((releases / f'v0.1.0-fixture.1/{ASSET}.tar.gz').read_bytes()).hexdigest()
+        log = (self.home / LOG).read_text()
         self.assertIn('installing Circular v0.1.0-fixture.1', result.stdout)
-        self.assertIn(f'SHA-256 {own}', result.stdout)
-        self.assertIn('Downloading the source of v0.1.0-fixture.1', result.stdout)
-        self.assertIn(f'commit {first[:12]}', result.stdout)
-        self.assertNotIn('fixture.2', result.stdout + result.stderr)
-        self.assertNotIn('latest', result.stdout + result.stderr)
-        # It passed the commit check and failed only where the stand-in source has no SDK.
-        self.assertIn('npm ci failed in sdk/typescript', result.stderr)
-        self.assertEqual([p.name for p in (self.home / '.local/opt/circular').iterdir()], [])
+        self.assertIn(f'SHA-256 {own}', log)
+        self.assertIn('Downloading the source for v0.1.0-fixture.1', result.stdout)
+        self.assertIn(f'commit {first[:12]}', log)
+        self.assertNotIn('fixture.2', result.stdout + result.stderr + log)
+        self.assertNotIn('latest', result.stdout + result.stderr + log)
+        # It passed the commit check and failed only where the stand-in source has no SDK; the
+        # screen names that step and the log, and shows the end of the log.
+        self.assertIn('npm ci failed in sdk/typescript during "Installing the SDK', result.stderr)
+        self.assertIn(f'See {self.home / LOG} for the full output.', result.stderr)
+        self.assertRegex(result.stderr, r'(?m)^    .*sdk/typescript')
+        self.assertNotIn('    ==> ', result.stderr)
+        self.assertEqual([p.name for p in (self.home / '.local/opt/circular').iterdir()],
+                         ['install.log'])
 
         self.released_copy(repository, 'v0.1.0-fixture.2')
         result = self.invoke(expected=4, reason='ASSET_SOURCE_MISMATCH')
-        self.assertIn(f'built from commit {first[:12]} and the source is commit {second[:12]}',
+        self.assertIn(f'daemon asset commit {first[:12]} does not match source commit {second[:12]}',
                       result.stderr)
 
     def test_a_release_daemon_that_cannot_be_used_is_a_coded_fall_back(self):
@@ -249,7 +451,7 @@ class InstallerTest(unittest.TestCase):
                 lines = result.stderr.splitlines()
                 self.assertTrue(lines[0].startswith(f'install: {reason}: '), result.stderr)
                 self.assertTrue(lines[0].endswith('the daemon will be built from source'), lines[0])
-                self.assertIn(f'commit {commit[:12]}', result.stdout)
+                self.assertIn(f'Downloading the source for {tag}', result.stdout)
                 if reason == 'ASSET_NOT_RUNNABLE':
                     self.assertIn('circular-daemon --version: dyld: fixture library not loaded',
                                   result.stderr)
@@ -268,7 +470,7 @@ class InstallerTest(unittest.TestCase):
         identity_directory = f'{identity["version"]}-{head[:12]}'
         self.assertEqual(os.readlink(installations / 'current'), identity_directory)
         self.assertEqual(sorted(p.name for p in installations.iterdir()),
-                         sorted(['current', identity_directory]))
+                         sorted(['current', 'install.log', identity_directory]))
         image = installations / identity_directory
         command = self.home / '.local/bin/circular'
         self.assertEqual(os.readlink(command), str(installations / 'current/bin/circular'))
@@ -287,7 +489,7 @@ const m = await import(process.argv[1]);
 const agents = m.publicInstruction("AGENTS.md");
 const rows = m.referencedDocuments(agents.path && (await import("node:path")).dirname(agents.path), "");
 console.log(JSON.stringify({ origin: agents.origin, rows }));
-''', str(sdk / 'chat/session-instructions.mjs')], capture_output=True, text=True, check=True)
+''', str(sdk / 'edit/public-instructions.mjs')], capture_output=True, text=True, check=True)
         documents = json.loads(found.stdout)
         self.assertEqual(documents['origin'], 'checkout')
         actors = next(row['path'] for row in documents['rows'] if row['name'] == 'reference/actors/')
@@ -304,7 +506,7 @@ console.log(JSON.stringify({ origin: agents.origin, rows }));
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn(f'({head[:12]} ', result.stdout)
         # The installation carries every template of the committed source tree, not a subset.
-        committed = git('ls-files', 'sdk/typescript/templates/*/deploy.mjs', cwd=ROOT).splitlines()
+        committed = git('ls-files', 'sdk/typescript/templates/*/prepare.mjs', cwd=ROOT).splitlines()
         result = subprocess.run([str(command), 'template', 'list'], cwd=self.cwd, env=gui,
                                 capture_output=True, text=True, timeout=60)
         self.assertEqual([line.split('\t')[0] for line in result.stdout.splitlines()],
@@ -388,7 +590,7 @@ console.log(JSON.stringify({ origin: agents.origin, rows }));
         """The installed daemon registers itself as a LaunchAgent in an injected HOME: no launchctl.
 
         The state's socket path must fit in 103 bytes, so this HOME is a short directory of its
-        own under /tmp, as crates/engine/tests/launch_agent_registration.rs does.
+        own under /tmp to leave room for the state directory and socket name.
         """
         home = Path(tempfile.mkdtemp(prefix='a12r-', dir='/tmp')).resolve()
         self.addCleanup(shutil.rmtree, home, True)

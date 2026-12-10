@@ -1,8 +1,9 @@
 //! Owner-local establishment policy over state manifest authority.
+use circular_actors::FailureDetail;
 use circular_plan::ScopeId;
 use circular_protocol::{
     EstablishmentPolicy, SessionRole, SessionRoles, SessionToken, SessionTokenIssueError,
-    SessionTokenIssuer, TransportTrust,
+    SessionTokenIssuer, SessionTokenSource, TransportTrust,
 };
 use std::{
     num::NonZeroUsize,
@@ -41,13 +42,13 @@ impl DaemonScope {
 /// Neither arm is a wire tag or a persisted value.
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum SessionDecodeRejection {
-    Malformed,
+    Malformed(FailureDetail),
     MissingReader,
 }
 
 impl From<circular_protocol::declaration_payload::PayloadRejection> for SessionDecodeRejection {
-    fn from(_: circular_protocol::declaration_payload::PayloadRejection) -> Self {
-        Self::Malformed
+    fn from(error: circular_protocol::declaration_payload::PayloadRejection) -> Self {
+        Self::Malformed(FailureDetail::payload(&error))
     }
 }
 
@@ -63,7 +64,9 @@ pub(crate) fn decode_owner_hello(
         circular_core::Ceilings::for_boundary(circular_core::Boundary::Wire),
     )?;
     if decoded.protocol_version != header_version {
-        return Err(SessionDecodeRejection::Malformed);
+        return Err(SessionDecodeRejection::Malformed(
+            FailureDetail::SESSION_POLICY_PROTOCOL_VERSION_MISMATCH,
+        ));
     }
     let roles = decoded
         .requested_roles
@@ -80,6 +83,7 @@ pub(crate) fn decode_owner_hello(
         .collect::<Result<Vec<_>, PayloadRejection>>()?;
     let roles = Roles::try_from_roles(roles).map_err(|_| SessionDecodeRejection::MissingReader)?;
     Ok(circular_protocol::Hello::new(
+        decoded.target,
         decoded.protocol_version,
         decoded.features,
         roles,
@@ -92,18 +96,28 @@ pub(crate) struct DaemonSessionRegistry {
 }
 
 impl DaemonSessionRegistry {
-    fn issue(&mut self) -> Result<SessionToken, SessionPolicyError> {
-        let mut source = engine::OsSessionTokenSource;
-        let token = loop {
-            match self.issuer.issue(&mut source, NonZeroUsize::MIN) {
-                Ok(token) => break token,
-                Err(SessionTokenIssueError::Source(_)) => {
-                    return Err(SessionPolicyError::EntropyUnavailable);
-                }
-                Err(SessionTokenIssueError::Exhausted(_)) => continue,
+    /// Register one already-drawn candidate. No entropy IO runs under this lock.
+    fn issue(
+        &mut self,
+        candidate: [u8; circular_protocol::SESSION_TOKEN_BYTES],
+    ) -> Option<SessionToken> {
+        struct Candidate([u8; circular_protocol::SESSION_TOKEN_BYTES]);
+        impl SessionTokenSource for Candidate {
+            type Error = std::convert::Infallible;
+            fn draw(
+                &mut self,
+            ) -> Result<[u8; circular_protocol::SESSION_TOKEN_BYTES], Self::Error> {
+                Ok(self.0)
             }
-        };
-        Ok(token)
+        }
+        match self
+            .issuer
+            .issue(&mut Candidate(candidate), NonZeroUsize::MIN)
+        {
+            Ok(token) => Some(token),
+            Err(SessionTokenIssueError::Exhausted(_)) => None,
+            Err(SessionTokenIssueError::Source(never)) => match never {},
+        }
     }
 
     pub(crate) fn retire(&mut self, token: &SessionToken) {
@@ -121,16 +135,32 @@ impl DaemonSessionRegistry {
 pub(crate) enum SessionPolicyError {
     OwnerLocalRequired,
     EntropyUnavailable,
+    RoleInsufficient,
+    Unresolved,
+    /// The Hello names a site that did not open; its failure's number refuses the session.
+    Refused(circular_protocol::rejection_code::RejectionReason),
 }
 
-pub(crate) struct DaemonEstablishmentPolicy {
+pub(crate) enum TargetAuthority {
+    Requested,
+    ReaderOnly,
+}
+
+type Resolve<'a> = Box<
+    dyn FnOnce(circular_protocol::SessionTarget) -> Result<TargetAuthority, SessionPolicyError>
+        + 'a,
+>;
+
+pub(crate) struct DaemonEstablishmentPolicy<'a> {
+    resolve: Option<Resolve<'a>>,
     registry: Arc<Mutex<DaemonSessionRegistry>>,
     issued: Option<SessionToken>,
 }
 
-impl DaemonEstablishmentPolicy {
-    pub(crate) fn new(registry: Arc<Mutex<DaemonSessionRegistry>>) -> Self {
+impl<'a> DaemonEstablishmentPolicy<'a> {
+    pub(crate) fn new(registry: Arc<Mutex<DaemonSessionRegistry>>, resolve: Resolve<'a>) -> Self {
         Self {
+            resolve: Some(resolve),
             registry,
             issued: None,
         }
@@ -143,22 +173,42 @@ impl DaemonEstablishmentPolicy {
     }
 }
 
-impl EstablishmentPolicy<DaemonScope, SessionToken> for DaemonEstablishmentPolicy {
+impl EstablishmentPolicy<DaemonScope, SessionToken> for DaemonEstablishmentPolicy<'_> {
     type Error = SessionPolicyError;
 
     fn establish_roles(
         &mut self,
+        target: circular_protocol::SessionTarget,
         requested: &Roles,
         trust: TransportTrust,
     ) -> Result<Roles, Self::Error> {
         if trust != TransportTrust::LocalOwner {
             return Err(SessionPolicyError::OwnerLocalRequired);
         }
-        Ok(requested.clone())
+        if matches!(target, circular_protocol::SessionTarget::Daemon)
+            && requested
+                .iter()
+                .any(|role| matches!(role, SessionRole::Writer { .. }))
+        {
+            return Err(SessionPolicyError::RoleInsufficient);
+        }
+        match self.resolve.take().expect("one target resolution")(target)? {
+            TargetAuthority::Requested => Ok(requested.clone()),
+            TargetAuthority::ReaderOnly => Ok(Roles::reader_only()),
+        }
     }
 
     fn issue_token(&mut self) -> Result<SessionToken, Self::Error> {
-        let token = self.registry().issue()?;
+        let mut source = engine::OsSessionTokenSource;
+        let token = loop {
+            let candidate = source
+                .draw()
+                .map_err(|_| SessionPolicyError::EntropyUnavailable)?;
+            let registered = self.registry().issue(candidate);
+            if let Some(token) = registered {
+                break token;
+            }
+        };
         self.issued = Some(token);
         Ok(token)
     }
@@ -170,7 +220,7 @@ impl EstablishmentPolicy<DaemonScope, SessionToken> for DaemonEstablishmentPolic
     }
 }
 
-impl Drop for DaemonEstablishmentPolicy {
+impl Drop for DaemonEstablishmentPolicy<'_> {
     fn drop(&mut self) {
         if let Some(token) = self.issued.take() {
             self.registry().retire(&token);
@@ -187,6 +237,7 @@ mod tests {
 
     fn hello(roles: Roles) -> Hello<u16, u8, DaemonScope> {
         Hello::new(
+            circular_protocol::SessionTarget::Pipeline([1; 32]),
             1,
             FeatureSet::try_new(Partition::ALL.map(|p| (p, 0_u8))).unwrap(),
             roles,
@@ -221,6 +272,7 @@ mod tests {
             })
             .with_role(SessionRole::Operator);
         let wire = circular_protocol::session_payload::hello(
+            circular_protocol::SessionTarget::Pipeline([1; 32]),
             1,
             0,
             &[
@@ -241,24 +293,28 @@ mod tests {
     #[test]
     fn owner_local_trust_admits_and_os_tokens_are_real_and_distinct() {
         let registry = Arc::new(Mutex::new(DaemonSessionRegistry::default()));
-        let mut first = DaemonEstablishmentPolicy::new(registry.clone());
+        let mut first = DaemonEstablishmentPolicy::new(
+            registry.clone(),
+            Box::new(|_| Ok(TargetAuthority::Requested)),
+        );
         let roles = Roles::reader_only().with_role(SessionRole::Operator);
         let accepted = establish(&mut first, roles.clone());
         assert_eq!(accepted.roles(), &roles);
         assert_eq!(accepted.token().as_bytes().len(), 32);
         assert_eq!(format!("{:?}", accepted.token()), "SessionToken(..)");
 
-        let mut other = DaemonEstablishmentPolicy::new(registry.clone());
+        let mut other = DaemonEstablishmentPolicy::new(
+            registry.clone(),
+            Box::new(|_| Ok(TargetAuthority::Requested)),
+        );
         let second = establish(&mut other, Roles::reader_only());
         assert_ne!(accepted.token(), second.token());
         assert_eq!(registry.lock().unwrap().issuer.live_count(), 2);
 
         let declaration = circular_protocol::KindRegistration::<u8, DaemonScope, ()>::declaration(
-            circular_protocol::DeclarationVerb::UpsertActor,
             DaemonScope(ScopeId::root()),
             0,
-        )
-        .unwrap();
+        );
         assert!(!circular_protocol::accepts(
             &declaration,
             &Roles::reader_only(),
@@ -275,7 +331,10 @@ mod tests {
     #[test]
     fn a_remote_session_is_refused_before_a_token_is_issued() {
         let registry = Arc::new(Mutex::new(DaemonSessionRegistry::default()));
-        let mut policy = DaemonEstablishmentPolicy::new(registry.clone());
+        let mut policy = DaemonEstablishmentPolicy::new(
+            registry.clone(),
+            Box::new(|_| Ok(TargetAuthority::Requested)),
+        );
         let mut session = ServerSession::try_new(
             1_u16,
             FeatureSet::try_new(Partition::ALL.map(|p| (p, 0_u8))).unwrap(),

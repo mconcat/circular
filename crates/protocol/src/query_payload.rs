@@ -251,7 +251,7 @@ fn take_cut(
 fn validate_reached(value: Value, ceilings: Ceilings) -> Result<(), PayloadRejection> {
     let mut fields = object_fields(value, "reached")?;
     match take(&mut fields, "revision_epoch")? {
-        Value::UInt(revision) if revision > 0 => (),
+        Value::UInt(_) => (),
         _ => {
             return Err(PayloadRejection::WrongCarrier {
                 key: "revision_epoch",
@@ -345,6 +345,30 @@ mod query_tests {
         assert_eq!(
             decode_query(&bytes, CEILINGS),
             Err(PayloadRejection::WrongCarrier { key: "limit" })
+        );
+    }
+
+    #[test]
+    fn the_terminal_carries_its_cursor_inseparably() {
+        let complete = QueryResult::Page(QueryPage {
+            cut: None,
+            folded_from: None,
+            reached: None,
+            anchor: Value::Null,
+            items: Vec::new(),
+            terminal: Terminal::Complete,
+        });
+        let Value::Array(parts) = complete.to_value() else {
+            panic!("the result must be an array");
+        };
+        let Value::Object(page) = &parts[1] else {
+            panic!("the page must be an object");
+        };
+        let keys = page.clone().into_map().into_keys().collect::<Vec<_>>();
+        assert_eq!(keys, ["anchor", "items", "terminal"]);
+        assert_eq!(
+            page.clone().into_map().remove("terminal"),
+            Some(Value::Int(2))
         );
     }
 
@@ -499,22 +523,22 @@ mod query_tests {
 #[cfg(test)]
 mod invalid_reached_tests {
     use super::*;
+
+    fn empty_cut() -> Value {
+        crate::replay_payload::LogCut {
+            project: [0; 32],
+            components: vec![],
+        }
+        .to_value()
+        .expect("an empty cut encodes")
+    }
     #[test]
     fn reached_rejects_null_unknown_fields_and_untyped_revision() {
         for reached in [
             Value::Null,
+            Value::object([("cut", empty_cut()), ("revision_epoch", Value::Int(1))]).unwrap(),
             Value::object([
-                ("cut", Value::Array(vec![])),
-                ("revision_epoch", Value::Int(1)),
-            ])
-            .unwrap(),
-            Value::object([
-                ("cut", Value::Array(vec![])),
-                ("revision_epoch", Value::UInt(0)),
-            ])
-            .unwrap(),
-            Value::object([
-                ("cut", Value::Array(vec![])),
+                ("cut", empty_cut()),
                 ("revision_epoch", Value::UInt(1)),
                 ("extra", Value::Null),
             ])

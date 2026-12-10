@@ -12,20 +12,17 @@ burst of events produces one emission carrying the last payload of the burst.
 | Outlet | `event` **(primary)** | The pending payload, unchanged | — |
 
 Inlet and outlet share the name `event`; directions have separate name spaces. The inlet
-and outlet carry the same type, so `debounce` does not change what flows through it. There is
-no `_error` outlet.
+and outlet carry the same type, so `debounce` does not change what flows through it.
 
 ## Configuration
 
 | Key | Type | Required | Meaning |
 | --- | --- | --- | --- |
-| `quiet_window` | Integer milliseconds (`bigint`) | **Yes — no default** | How long the inlet must stay quiet before the pending payload is emitted. Zero is inside the value space. |
+| `quiet_window` | Integer milliseconds (`bigint`) | **Yes — no default** | How long the inlet must stay quiet before the pending payload is emitted. Zero is allowed. |
 
 ## State
 
-Either empty, or one pending payload together with the moment it is due. A new arrival
-replaces the pending payload, its cause, and its due moment all at once; at most one
-event is pending.
+The actor holds at most one pending payload, along with its cause and deadline. A new arrival replaces all three.
 
 The quiet window is measured from recorded arrivals, not from a wall clock. The actor does
 not read the current time.

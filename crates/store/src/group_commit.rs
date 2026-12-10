@@ -110,9 +110,9 @@ pub const ACCEPTED_GROUP_COMMIT: AcceptedGroupCommit = AcceptedGroupCommit {
     },
     max_wait_millis: 2,
     provenance: AcceptedValueProvenance {
-        decision: "store-apply group-commit tuning, accepted 2026-08-18",
+        decision: "store-apply group-commit tuning",
         evidence: "group-commit coordinator measurement",
-        measured_identity: "coordinator-group-commit-356-v1",
+        measured_identity: "coordinator-group-commit",
         surface: "circular_store::GroupCommitCoordinator",
     },
 };
@@ -132,6 +132,8 @@ pub enum SubmissionOutcome<S: TransactionSchema, E> {
     Committed {
         receipt: StoreTransactionReceipt<S>,
         commit: u64,
+        /// Append operation positions inserted by the approval outcome index.
+        approval_outcomes: Vec<u32>,
     },
     Rejected {
         operation: usize,
@@ -247,6 +249,10 @@ where
         &self.store
     }
 
+    pub fn store_mut(&mut self) -> &mut P {
+        &mut self.store
+    }
+
     pub fn into_parts(mut self) -> (P, UnsettledSubmissions<S>) {
         let pending = self
             .queue
@@ -295,6 +301,29 @@ where
         &mut self,
         stop: impl Fn(SubmissionId) -> bool,
     ) -> FlushResult<S, P::CodecError, P::BackendError> {
+        self.flush_stopping_on_with(stop, |store, submissions| {
+            store.commit_group(
+                submissions
+                    .into_iter()
+                    .map(|(_, transaction)| transaction)
+                    .collect(),
+            )
+        })
+    }
+
+    /// The owner may join its record admission to the backend's precommit decision.
+    /// It is called again only if the group changes or an unwritten group is retried.
+    pub fn flush_stopping_on_with(
+        &mut self,
+        stop: impl Fn(SubmissionId) -> bool,
+        mut commit: impl FnMut(
+            &mut P,
+            Vec<(SubmissionId, StoreTransaction<S>)>,
+        ) -> Result<
+            Box<[crate::transaction::CommittedTransaction<S>]>,
+            GroupCommitFailure<S, P::CodecError, P::BackendError>,
+        >,
+    ) -> FlushResult<S, P::CodecError, P::BackendError> {
         let take = self.queue.len().min(self.policy.max_batch_size().get());
         let mut pending = self.queue.drain(..take).collect::<Vec<_>>();
         let mut settled = Vec::with_capacity(take);
@@ -302,16 +331,20 @@ where
         while !pending.is_empty() {
             let transactions = pending
                 .iter()
-                .map(|queued| queued.transaction.clone())
+                .map(|queued| (queued.id, queued.transaction.clone()))
                 .collect::<Vec<_>>();
-            match self.store.commit_group(transactions) {
+            match commit(&mut self.store, transactions) {
                 Ok(receipts) => {
                     debug_assert_eq!(receipts.len(), pending.len());
                     for (queued, committed) in pending.drain(..).zip(receipts.into_vec()) {
-                        let (receipt, commit) = committed.into_parts();
+                        let (receipt, commit, approval_outcomes) = committed.into_parts();
                         settled.push(SettledSubmission {
                             id: queued.id,
-                            outcome: SubmissionOutcome::Committed { receipt, commit },
+                            outcome: SubmissionOutcome::Committed {
+                                receipt,
+                                commit,
+                                approval_outcomes,
+                            },
                         });
                     }
                 }
@@ -362,13 +395,6 @@ where
                             source,
                         });
                     }
-                    GroupCommitFailure::Contended => {
-                        for queued in pending.into_iter().rev() {
-                            self.queue.push_front(queued);
-                        }
-                        settled.sort_by_key(SettledSubmission::id);
-                        return Ok(settled);
-                    }
                 },
             }
         }
@@ -385,9 +411,9 @@ mod tests {
         RecoveredSqliteTransactionStore, RecoveringSqliteTransactionStore, SqliteTransactionCodec,
     };
     use crate::transaction::{
-        AtomicStoreTransactionPort, CheckpointOwners, RecoveredTransactionModel, RecoveryTerminal,
-        StoreTransactionFailure, StoreTransactionFailureReason, StoreTransactionOp,
-        TransactionAppend,
+        AtomicStoreTransactionPort, RecoveredTransactionModel, StoreTransactionFailure,
+        StoreTransactionFailureReason, StoreTransactionOp, TransactionAppend,
+        TransactionObservation,
     };
     use std::convert::Infallible;
     use std::num::NonZeroUsize;
@@ -414,11 +440,6 @@ mod tests {
         type ApprovalKey = u64;
         type Approval = u64;
         type ApprovalTicket = u64;
-        type ActorId = u64;
-        type Incarnation = u64;
-        type CheckpointStamp = u64;
-        type CheckpointState = u64;
-        type Outcome = u64;
         type ObservationKey = u64;
         type Observation = u64;
     }
@@ -510,6 +531,7 @@ mod tests {
                         receipts.push(crate::transaction::CommittedTransaction::new(
                             receipt,
                             self.committed,
+                            Vec::new(),
                         ));
                     }
                     Err(failure) => {
@@ -658,8 +680,7 @@ mod tests {
         let recovering = RecoveringSqliteTransactionStore::create(directory.database(), codec)
             .expect("create the group-commit fixture");
         let store = match recovering.recover(
-            &CheckpointOwners::default(),
-            |_, _| -> Result<RecoveryTerminal<TestSchema>, Infallible> {
+            |_, _| -> Result<TransactionObservation<TestSchema>, Infallible> {
                 unreachable!("the append-only fixture has no submitted outbox")
             },
         ) {

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Build the prebuilt daemon asset that a release publishes (macOS, Apple Silicon).
+"""Build the daemon release archive for macOS on Apple Silicon.
 
 Run from a clean checkout of the published repository at the release tag:
 
@@ -10,26 +10,19 @@ It writes two files to dist/:
     circular-daemon-<target>.tar.gz          the asset
     circular-daemon-<target>.tar.gz.sha256   its SHA-256, in `shasum -a 256` format
 
-The asset holds one directory, circular-daemon-<target>/, with the part of the image that
-is built from Rust and the specification: bin/circular-daemon, self.json (the build's
-identity and compatibility axes, projected by scripts/artifact-self.rs from the libraries
-the daemon was linked with) and docs/ (the offline document bundle). The three travel
-together.
+The archive contains one directory, circular-daemon-<target>/. It includes bin/circular-daemon, the offline documentation in docs/, and self.json. scripts/artifact-self.rs derives the build identity and compatibility information for self.json from the libraries linked into the daemon.
+The archive also includes NOTICE, LICENSE and vendor/cel/LICENSE.
 
-Nothing else is built here. The CLI and Circular.app are built on the user's machine by
-scripts/install.sh from the same source; install.sh also runs this script itself when a
-release has no asset for the machine. Requires Rust, the Xcode command-line tools and
+scripts/install.sh builds the CLI and Circular.app locally from the same source. If the release has no daemon asset for the machine, the installer also runs this script. Requires Rust, the Xcode command-line tools and
 Python 3.9 or newer (the macOS system python3). No signing or notarization happens here.
 
 The identity comes from git when the checkout has .git, otherwise from BUILD_INFO at the
-workspace root. A tree with uncommitted or untracked changes is refused before anything is
-built: install.sh refuses an asset built from one, so such an asset would install nowhere.
-Existing outputs are never overwritten. A failure prints one line in install.sh's form,
-`build-artifact: <REASON>: <sentence>`, with the reason word and exit code install.sh gives
-the same fact (ASSET_SOURCE_MISMATCH 4, LOCATION_OCCUPIED 5, BUILD_FAILED 6).
-docs/index.json is the file list
-of the unchanged reference Markdown pages (the approved first bundle projection, not a
-diagnostic-query index or a catalog/spec value copy).
+workspace root. The build stops if the source contains uncommitted changes or untracked files. The installer rejects daemon archives built from such sources.
+The build stops if the archive or its checksum file already exists. The final error line reads
+`build-artifact: <REASON>: <sentence>`. The exit codes match install.sh
+(ASSET_SOURCE_MISMATCH 4, LOCATION_OCCUPIED 5, BUILD_FAILED 6).
+If Cargo fails, its errors and up to 20 trailing non-JSON log lines appear first.
+docs/index.json lists the unchanged Markdown pages copied from reference into the offline bundle.
 """
 
 import argparse
@@ -85,13 +78,13 @@ def build_info(root):
     if (not re.fullmatch(r"[0-9a-f]{12,40}", info.get("git_sha", ""))
             or info.get("git_dirty") not in ("true", "false")
             or not re.fullmatch(r"\d{4}-\d{2}-\d{2}", info.get("commit_date", ""))):
-        raise ValueError("BUILD_INFO requires git_sha, git_dirty, commit_date provenance")
+        raise ValueError("BUILD_INFO must contain valid git_sha, git_dirty and commit_date values")
     if info["git_dirty"] == "true":
-        where = ("the checkout has uncommitted or untracked files (git status lists them)"
+        where = ("the checkout contains uncommitted changes or untracked files (see git status)"
                  if (root / ".git").exists() else "BUILD_INFO says the source has uncommitted changes")
         raise Refused(4, "ASSET_SOURCE_MISMATCH",
-                      f"{where}, and the installer refuses a daemon asset built from such a tree; "
-                      "build from a clean checkout of the commit")
+                      f"{where}. The installer rejects daemon assets built from this source. "
+                      "Build from a clean checkout of the commit.")
     # Rewriting also invalidates transport's build identity for dirty-only changes.
     path.write_text("".join(f"{key}={info[key]}\n" for key in ("git_sha", "git_dirty", "commit_date")))
     return info
@@ -99,7 +92,7 @@ def build_info(root):
 def build_image(stage, work, info, target):
     log = ROOT / "target/artifact-build.log"
     log.parent.mkdir(parents=True, exist_ok=True)
-    print(f"Building the daemon with cargo (release); its whole output goes to {log}", flush=True)
+    print(f"Building the daemon in release mode with cargo. Full output goes to {log}", flush=True)
     # Cargo's messages (JSON) and its progress lines both go to the log. A successful build
     # prints nothing more; a failed one prints its errors and names the log.
     args = ["cargo", "build", "--locked", "--release", "--target", target, "-p", "engine",
@@ -117,7 +110,7 @@ def build_image(stage, work, info, target):
                 print(item["message"]["rendered"], file=sys.stderr)
         for line in [line for line in lines if not line.startswith("{")][-20:]:
             print(line, file=sys.stderr)
-        raise ValueError(f"cargo build failed (exit {failed}); its whole output is {log}")
+        raise ValueError(f"cargo build failed with exit code {failed}. See {log} for the full output.")
     print(next((line.strip() for line in reversed(lines) if line.strip().startswith("Finished")),
                "cargo build finished"), flush=True)
     libraries = {}
@@ -156,7 +149,7 @@ def build_image(stage, work, info, target):
     expected = {"git_sha": info["git_sha"][:12], "git_dirty": info["git_dirty"] == "true",
                 "commit_date": info["commit_date"], "target": target}
     if any(identity[key] != value for key, value in expected.items()):
-        raise ValueError("compiled BuildIdentity disagrees with BUILD_INFO")
+        raise ValueError("The compiled BuildIdentity does not match BUILD_INFO.")
     # Read the linked image's deployment requirement, never the host OS version.
     minimums = []
     for binary in BINARIES:
@@ -182,8 +175,14 @@ def build_bundle(root, stage):
         shutil.copyfile(source, destination)
         pages.append(f"pages/{key}")
     if not pages:
-        raise ValueError("empty reference declaration set")
+        raise ValueError("No Markdown pages found in reference.")
     write_json(docs / "index.json", pages)
+
+def stage_notices(root, stage):
+    for name in ("NOTICE", "LICENSE", "vendor/cel/LICENSE"):
+        destination = stage / name
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(root / name, destination)
 
 def validate_asset(asset, description, pages):
     """No publication with a missing or partial component."""
@@ -194,13 +193,13 @@ def validate_asset(asset, description, pages):
     docs = asset / "docs"
     actual = json.loads((docs / "index.json").read_text())
     if not pages or actual != pages or len(set(actual)) != len(actual):
-        raise ValueError("bundle index differs from generated pages")
+        raise ValueError("The bundle index does not match the generated page list.")
     if sorted(p.relative_to(docs).as_posix() for p in (docs / "pages").rglob("*.md")) != sorted(pages):
-        raise ValueError("bundle pages differ from index")
+        raise ValueError("The bundled Markdown files do not match the index.")
     if json.loads((asset / "self.json").read_text()) != description:
-        raise ValueError("self differs from compiled compatibility projection")
+        raise ValueError("self.json does not match the compatibility information from the build.")
     if "identity" not in description or len(description) < 2:
-        raise ValueError("self has no identity or compatibility axes")
+        raise ValueError("self.json is missing the build identity or compatibility information.")
     # The installer copies these files into another tree; a link would point outside it.
     for path in asset.rglob("*"):
         if path.is_symlink():
@@ -212,7 +211,7 @@ def smoke(asset, description):
     expected = (f"circular-daemon {identity['version']} ({identity['git_sha']}"
                 f"{'-dirty' if identity['git_dirty'] else ''} {identity['commit_date']} {identity['target']})")
     if version.splitlines()[0] != expected:
-        raise ValueError("daemon --version disagrees with self identity")
+        raise ValueError("The daemon's --version output does not match the build identity in self.json.")
     print(version, flush=True)
 
 def anonymous(member):
@@ -241,13 +240,14 @@ def build_asset():
     for existing in (archive, archive.with_name(archive.name + ".sha256")):
         if existing.exists():
             raise Refused(5, "LOCATION_OCCUPIED",
-                          f"{existing} already exists; remove it or use a fresh checkout")
+                          f"{existing} already exists. Remove it or use a fresh checkout.")
     with tempfile.TemporaryDirectory(prefix=".asset-", dir=dist) as temporary:
         work = Path(temporary)
         stage = work / name
         stage.mkdir()
         description = build_image(stage, work, info, target)
         build_bundle(ROOT, stage)
+        stage_notices(ROOT, stage)
         write_json(stage / "self.json", description)
         pages = json.loads((stage / "docs/index.json").read_text())
         validate_asset(stage, description, pages)

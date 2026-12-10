@@ -2,13 +2,35 @@
 use crate::EvalMode;
 use crate::bridge::{LowerError, lift, lower};
 use crate::checker::{Rejection, check};
-use crate::surface::{PROFILE_ENV, SURFACE_NAMES};
+use crate::surface::PROFILE_ENV;
 use cel::common::ast::IdedExpr;
 use cel::{Context, Value as CelValue};
 use circular_core::{Value, ValueKind};
 use std::collections::{BTreeMap, BTreeSet};
 
-circular_core::closed_table! {
+macro_rules! evaluation_failures {
+    ($(#[$doc:meta])* pub enum EvaluationFailure {
+        $($(#[$arm_doc:meta])* $arm:ident => $spelling:literal),+ $(,)?
+    }) => {
+        circular_core::closed_table! {
+            $(#[$doc])*
+            pub enum EvaluationFailure {
+                $($(#[$arm_doc])* $arm => $spelling),+
+            }
+        }
+
+        impl EvaluationFailure {
+            #[must_use]
+            pub const fn detail_code(self) -> &'static str {
+                match self {
+                    $(Self::$arm => concat!("evaluation.", $spelling)),+
+                }
+            }
+        }
+    };
+}
+
+evaluation_failures! {
     pub enum EvaluationFailure {
         NoSuchKey => "no_such_key",
         NoSuchOverload => "no_such_overload",
@@ -111,7 +133,7 @@ pub fn evaluate(
     mode: EvalMode,
 ) -> Result<Value, EvalError> {
     let declared: BTreeSet<String> = bindings.keys().cloned().collect();
-    let rejections = check(term, &declared, &SURFACE_NAMES);
+    let rejections = check(term, &declared);
     if !rejections.is_empty() {
         return Err(EvalError::NotAccepted(rejections));
     }
@@ -146,7 +168,7 @@ fn accept_in_mode(value: Value, mode: EvalMode) -> Result<Value, EvalError> {
         },
         EvalMode::Transform => Ok(value),
         EvalMode::Number => match value.kind() {
-            ValueKind::Int | ValueKind::UInt | ValueKind::Float => Ok(value),
+            kind if kind.is_numeric() => Ok(value),
             got => Err(EvalError::ModeMismatch { mode, got }),
         },
         EvalMode::Reduce => Ok(value),
@@ -251,7 +273,7 @@ mod tests {
                 EvaluationFailure::NoSuchKey,
             ),
             (
-                "event.n < 1u",
+                "event.n < 'x'",
                 EvalMode::Predicate,
                 EvaluationFailure::NoSuchOverload,
             ),

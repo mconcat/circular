@@ -5,7 +5,6 @@ use crate::depth::{ParseRejection, parse_bounded};
 use crate::eval::{EvalError, evaluate_unchecked};
 use crate::printer::print;
 use crate::shapes::{ShapeEnv, shape_of};
-use crate::surface::SURFACE_NAMES;
 use cel::common::ast::IdedExpr;
 use circular_core::{BaseShape, Shape};
 use circular_core::{Value, ValueKind};
@@ -68,12 +67,12 @@ impl std::fmt::Display for AcceptError {
         match self {
             Self::NotText { got } => write!(
                 formatter,
-                "an expression position takes one CEL source string; got {got:?}"
+                "expected a single CEL source string for the expression, got {got:?}"
             ),
             Self::NotATerm(rejection) => write!(formatter, "{rejection}"),
             Self::ModeMismatch { mode, got } => write!(
                 formatter,
-                "{} requires a compatible result type; expression produces {got:?}",
+                "{} requires a compatible result type, but the expression produces {got:?}",
                 mode.as_str()
             ),
             Self::NotInScope(rejections, declared) => {
@@ -120,7 +119,7 @@ pub fn accept(
 ) -> Result<Snippet, AcceptError> {
     let term = parse_bounded(source).map_err(AcceptError::NotATerm)?;
 
-    let rejections = check(&term, declared, &SURFACE_NAMES);
+    let rejections = check(&term, declared);
     if !rejections.is_empty() {
         return Err(AcceptError::NotInScope(
             rejections,
@@ -131,10 +130,11 @@ pub fn accept(
     let got = shape_of(&term, &ShapeEnv::new());
     let compatible = match mode {
         EvalMode::Predicate => matches!(got, Shape::Any | Shape::Base(BaseShape::Bool)),
-        EvalMode::Number => matches!(
-            got,
-            Shape::Any | Shape::Base(BaseShape::Int | BaseShape::UInt | BaseShape::Float)
-        ),
+        EvalMode::Number => match got {
+            Shape::Any => true,
+            Shape::Base(base) => ValueKind::from(base).is_numeric(),
+            _ => false,
+        },
         EvalMode::Transform | EvalMode::Reduce => true,
     };
     if !compatible {
@@ -179,6 +179,25 @@ mod tests {
 
         assert_eq!(snippet.evaluate(&event(3)), Ok(Value::bool(true)));
         assert_eq!(snippet.evaluate(&event(-1)), Ok(Value::bool(false)));
+    }
+
+    #[test]
+    fn only_text_sits_in_an_expression_place() {
+        for rejected in [
+            Value::int(1),
+            Value::Null,
+            Value::array([Value::string("event.n > 0")]),
+            Value::object([("source", Value::string("event.n > 0"))]).unwrap(),
+        ] {
+            let kind = rejected.kind();
+            assert!(
+                matches!(
+                    from_config_value(&rejected, &declared(), EvalMode::Predicate),
+                    Err(AcceptError::NotText { got }) if got == kind
+                ),
+                "{rejected:?}"
+            );
+        }
     }
 
     #[test]
@@ -230,12 +249,12 @@ mod tests {
         );
         assert_eq!(
             message("['a', 'b'].join(',') == 'a,b'", &["event"]),
-            "ConfigRejected: `join` is not an available function; available functions: \
+            "ConfigRejected: `join` is unavailable. Available functions: \
              `size`, `startsWith`, `endsWith`, `contains`, `int`, `double`, `string`, `bytes`, `uint`"
         );
         assert_eq!(
             message("size(event, event) > 0", &["event"]),
-            "ConfigRejected: `size` was called with 2 argument(s) counting the receiver; it takes 1"
+            "ConfigRejected: argument count for `size`, including the receiver: 2. Expected: 1"
         );
         assert_eq!(
             message("Message{field: 1}", &["event"]),
@@ -245,7 +264,7 @@ mod tests {
             from_config_value(&Value::int(1), &declared(), EvalMode::Predicate)
                 .unwrap_err()
                 .to_string(),
-            "ConfigRejected: an expression position takes one CEL source string; got Int"
+            "ConfigRejected: expected a single CEL source string for the expression, got Int"
         );
     }
 

@@ -3,10 +3,10 @@ import ts from 'typescript';
 export const callbackSourceSegments = new WeakSet();
 
 export function lowerCallback(callback, reject) {
-  const fail = (part, reason) => reject(part, `${reason}; use a CEL string for expressions outside the supported arrow syntax`);
+  const fail = (part, reason) => reject(part, `${reason}. Use a CEL string for expressions outside the supported arrow syntax.`);
   if (!ts.isArrowFunction(callback) || callback.modifiers?.length || callback.typeParameters?.length
     || callback.parameters.length !== 1 || ts.isBlock(callback.body)) {
-    return fail(callback, 'expected one synchronous expression arrow with one payload parameter');
+    return fail(callback, 'expected a synchronous arrow function with one payload parameter and an expression body');
   }
   const parameter = callback.parameters[0];
   if (!ts.isIdentifier(parameter.name) || parameter.dotDotDotToken || parameter.initializer || parameter.questionToken) {
@@ -31,7 +31,7 @@ export function lowerCallback(callback, reject) {
     }
     if (ts.isBigIntLiteral(part)) {
       const value = BigInt(part.text.slice(0, -1));
-      if (value > 0x7fffffffffffffffn) return fail(part, 'an Int literal must fit signed 64 bits');
+      if (value > 0x7fffffffffffffffn) return fail(part, 'an Int literal must fit in a signed 64-bit integer');
       return String(value);
     }
     if (ts.isPropertyAccessExpression(part)) {

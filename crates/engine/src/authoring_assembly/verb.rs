@@ -5,7 +5,8 @@ use circular_protocol::declaration_payload::PresentationOwner;
 use circular_protocol::declaration_payload::{
     self as wire, ActorDeclaration, ActorFlags, AddressContext, AddressRef, AnnotationDeclaration,
     AuthoringEnvironment, DeclaredEdgeKey, EdgeDeclaration, ExportDeclaration, PayloadRejection,
-    PlanActorKey, PlanAnnotationKey, PlanExportKey, Presentation, ScopeDeclaration, ScopeSegment,
+    PlanActorKey, PlanAnnotationKey, PlanExportKey, PresentationPatch, ScopeDeclaration,
+    ScopeSegment,
 };
 
 use circular_protocol::authoring_snapshot::CompactedDeclarationRejection;
@@ -34,12 +35,6 @@ circular_core::closed_table! {
     }
 }
 
-#[derive(Clone, Copy)]
-enum AddressField {
-    One(&'static str),
-    Each(&'static str),
-}
-
 impl ContentKind {
     #[must_use]
     pub const fn of(verb: DeclarationVerb) -> Option<Self> {
@@ -60,26 +55,8 @@ impl ContentKind {
             V::SetFlags => Self::SetFlags,
             V::UpsertTemplate => Self::UpsertTemplate,
             V::RetireTemplate => Self::RetireTemplate,
-            V::BeginEpoch
-            | V::ValidateEpoch
-            | V::CommitEpoch
-            | V::AbortEpoch
-            | V::CommandResult => return None,
+            V::Edit | V::CommandResult => return None,
         })
-    }
-
-    const fn address_fields(self) -> &'static [AddressField] {
-        use AddressField::{Each, One};
-        match self {
-            Self::UpsertActor | Self::RetireActor | Self::SetFlags => &[One("actor")],
-            Self::UpsertEdge | Self::RetireEdge => &[One("edge")],
-            Self::UpsertScope | Self::RetireScope => &[One("scope")],
-            Self::MoveToScope => &[One("target"), Each("actors")],
-            Self::UpsertExportMount | Self::RetireExportMount => &[One("mount")],
-            Self::UpsertAnnotation | Self::RetireAnnotation => &[One("annotation")],
-            Self::SetPresentation => &[One("owner")],
-            Self::UpsertTemplate | Self::RetireTemplate | Self::ReplaceAuthoringEnvironment => &[],
-        }
     }
 }
 
@@ -91,72 +68,27 @@ pub fn accepted_item(verb: DeclarationVerb, payload: &[u8]) -> Result<Value, Pay
         return Err(PayloadRejection::NotAnObject);
     };
     let mut fields = object.into_map();
-    for field in kind.address_fields() {
-        match *field {
-            AddressField::One(key) => {
-                if key == "owner" {
-                    let owner = wire::presentation_owner_from_value(
-                        fields
-                            .remove(key)
-                            .ok_or(PayloadRejection::MissingKey(key))?,
-                        AddressContext::Mutation,
-                    )?;
-                    let actor = |address: &AddressRef<PlanActorKey>| {
-                        Ok::<_, PayloadRejection>(Value::array([
-                            Value::Int(1),
-                            wire::plan_actor_key_value(&identity(address.clone())),
-                        ]))
-                    };
-                    let annotation = |address: &AddressRef<PlanAnnotationKey>| {
-                        let key = identity(address.clone());
-                        Ok::<_, PayloadRejection>(Value::array([
-                            Value::Int(1),
-                            Value::object([
-                                ("local", Value::string(key.local)),
-                                ("scope", wire::scope_identity_value(&key.scope)),
-                            ])
-                            .expect("annotation identity"),
-                        ]))
-                    };
-                    fields.insert(
-                        key.to_owned(),
-                        wire::presentation_owner_value(&owner, actor, annotation)?,
-                    );
-                    continue;
-                }
-                absolute(
-                    fields
-                        .get_mut(key)
-                        .ok_or(PayloadRejection::MissingKey(key))?,
-                    key,
-                )?;
-            }
-            AddressField::Each(key) => {
-                let Value::Array(addresses) = fields
-                    .get_mut(key)
-                    .ok_or(PayloadRejection::MissingKey(key))?
-                else {
-                    return Err(PayloadRejection::WrongCarrier { key });
-                };
-                for address in addresses {
-                    absolute(address, key)?;
-                }
-            }
-        }
+    if fields
+        .insert("kind".to_owned(), Value::String(kind.as_str().to_owned()))
+        .is_some()
+    {
+        return Err(PayloadRejection::UnknownKey("kind".to_owned()));
     }
-    fields.insert("kind".to_owned(), Value::String(kind.as_str().to_owned()));
     Ok(Value::Object(fields.into()))
 }
 
-fn absolute(address: &mut Value, key: &'static str) -> Result<(), PayloadRejection> {
-    let Value::Array(parts) = address else {
-        return Err(PayloadRejection::WrongCarrier { key });
-    };
-    if parts.len() != 2 || !matches!(parts[0], Value::Int(1 | 2)) {
-        return Err(PayloadRejection::ArmNotAdmitted);
-    }
-    parts[0] = Value::Int(1);
-    Ok(())
+pub(crate) fn edit_contents(commands: &[Value]) -> Vec<(usize, ContentVerb)> {
+    commands
+        .iter()
+        .enumerate()
+        .filter_map(|(index, command)| {
+            let command = wire::decode_edit_command(command.clone()).ok()?;
+            let item = accepted_item(command.verb, &command.body).ok()?;
+            ContentVerb::from_accepted(&item)
+                .ok()
+                .map(|content| (index, content))
+        })
+        .collect()
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -201,7 +133,7 @@ pub enum ContentVerb {
     },
     SetPresentation {
         owner: PresentationOwner,
-        presentation: Presentation<PlanActorKey>,
+        presentation: PresentationPatch<PlanActorKey>,
     },
     SetFlags {
         actor: PlanActorKey,
@@ -220,6 +152,34 @@ pub enum ContentVerb {
 }
 
 impl ContentVerb {
+    pub(crate) fn authoring_scopes(&self) -> Vec<&[ScopeSegment]> {
+        match self {
+            Self::UpsertActor { actor, .. }
+            | Self::RetireActor { actor }
+            | Self::SetFlags { actor, .. } => vec![&actor.scope],
+            Self::UpsertEdge { declaration } => {
+                vec![&declaration.from.0.scope, &declaration.to.0.scope]
+            }
+            Self::RetireEdge { edge } => vec![&edge.from.0.scope, &edge.to.0.scope],
+            Self::UpsertScope { scope, .. } | Self::RetireScope { scope } => vec![scope],
+            Self::MoveToScope { actors, target } => actors
+                .iter()
+                .map(|actor| actor.scope.as_slice())
+                .chain(std::iter::once(target.as_slice()))
+                .collect(),
+            Self::UpsertExportMount { mount, .. } | Self::RetireExportMount { mount } => {
+                vec![&mount.scope]
+            }
+            Self::UpsertAnnotation { annotation, .. } | Self::RetireAnnotation { annotation } => {
+                vec![&annotation.scope]
+            }
+            Self::SetPresentation { owner, .. } => vec![owner.scope()],
+            Self::UpsertTemplate { .. }
+            | Self::RetireTemplate { .. }
+            | Self::ReplaceAuthoringEnvironment { .. } => vec![&[]],
+        }
+    }
+
     pub fn from_accepted(item: &Value) -> Result<Self, JournalEntryRejection> {
         let Value::Object(object) = item else {
             return Err(PersistedFault::CommandNotObject.into());
@@ -406,6 +366,13 @@ impl ContentVerb {
                     declaration: command.declaration,
                 }
             }
+            ContentKind::SetFlags => {
+                let command = wire::set_flags_from_value(body, snapshot)?;
+                Self::SetFlags {
+                    actor: identity(command.actor),
+                    flags: command.flags,
+                }
+            }
             ContentKind::SetPresentation => {
                 let command = wire::set_presentation_from_value(body, snapshot)?;
                 Self::SetPresentation {
@@ -419,7 +386,6 @@ impl ContentVerb {
             | ContentKind::MoveToScope
             | ContentKind::RetireExportMount
             | ContentKind::RetireAnnotation
-            | ContentKind::SetFlags
             | ContentKind::RetireTemplate
             | ContentKind::ReplaceAuthoringEnvironment => {
                 return Err(CompactedDeclarationRejection::UnknownKind(spelling));
@@ -430,8 +396,6 @@ impl ContentVerb {
 
 fn identity<I>(address: AddressRef<I>) -> I {
     match address {
-        AddressRef::Absolute(identity)
-        | AddressRef::EpochLocal(identity)
-        | AddressRef::Relative(identity) => identity,
+        AddressRef::Absolute(identity) | AddressRef::Relative(identity) => identity,
     }
 }

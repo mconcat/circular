@@ -102,11 +102,11 @@ impl Comparer for UInt {
                 .0
                 .try_into()
                 .map(|a: i64| a.cmp(rhs.inner()))
+                // If the u64 doesn't fit into a i64 it must be greater than i64::MAX.
                 .unwrap_or(Ordering::Greater))
         } else if let Some(rhs) = rhs.downcast_ref::<CelDouble>() {
-            Ok((*self.inner() as f64)
-                .partial_cmp(rhs.inner())
-                .ok_or(ExecutionError::NoSuchOverload)?)
+            rhs.compare_integer(i128::from(self.0))
+                .map(Ordering::reverse)
         } else {
             Err(ExecutionError::NoSuchOverload)
         }

@@ -81,14 +81,17 @@ impl fmt::Display for SecretVaultError {
                 formatter.write_str("secret vault root cannot be opened: permission denied")
             }
             Self::RootSymlink => {
-                formatter.write_str("secret vault root is a symlink; it is not followed")
+                formatter.write_str("secret vault root is a symlink. The vault does not follow it")
             }
             Self::RootNotDirectory => formatter.write_str("secret vault root is not a directory"),
             Self::RootReplaced => {
                 formatter.write_str("secret vault root was replaced while it was being loaded")
             }
             Self::RootIo { errno } => {
-                write!(formatter, "secret vault root failed with errno {errno}")
+                write!(
+                    formatter,
+                    "could not access the secret vault root (errno {errno})"
+                )
             }
             Self::EntryAccessDenied { name } => write!(
                 formatter,
@@ -96,7 +99,7 @@ impl fmt::Display for SecretVaultError {
             ),
             Self::EntryIo { name, errno } => write!(
                 formatter,
-                "secret vault entry {name:?} failed with errno {errno}"
+                "could not access secret vault entry {name:?} (errno {errno})"
             ),
             Self::RootPermissions { mode } => {
                 write!(
@@ -135,26 +138,39 @@ impl SecretVault {
     }
 
     fn load_owned(root: &Path, owner: u32) -> Result<Self, SecretVaultError> {
-        let root_file = std::fs::File::from(
-            open(
-                root,
-                OFlag::O_RDONLY | OFlag::O_DIRECTORY | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC,
-                Mode::empty(),
-            )
-            .map_err(|errno| root_open_failure(root, errno))?,
-        );
-        let root_metadata = root_file
-            .metadata()
-            .map_err(|error| root_failure(errno_of(&error)))?;
-        ensure_owner(&root_metadata, owner)?;
-        if !root_metadata.file_type().is_dir() {
-            return Err(SecretVaultError::RootNotDirectory);
-        }
-        let root_mode = permission_mode(&root_metadata);
-        if root_mode != 0o700 {
-            return Err(SecretVaultError::RootPermissions { mode: root_mode });
-        }
+        let directory = open_root(root, owner)?;
+        Self::load_directory(root, directory, owner)
+    }
 
+    /// A missing directory is the only case in which no vault is configured.
+    pub fn load_optional(root: &Path) -> Result<Option<Self>, SecretVaultError> {
+        let owner = nix::unistd::geteuid().as_raw();
+        match open_root(root, owner) {
+            Ok(directory) => Self::load_directory(root, directory, owner).map(Some),
+            Err(SecretVaultError::RootMissing) => Ok(None),
+            Err(error) => Err(error),
+        }
+    }
+
+    /// Open one named credential for an action, with the same checks as a full load.
+    pub fn read_secret(root: &Path, name: &str) -> Result<Self, SecretVaultError> {
+        let key = ResourceName::parse(name)
+            .filter(|_| Path::new(name).file_name().is_some_and(|file| file == name))
+            .ok_or_else(|| SecretVaultError::InvalidName { name: name.into() })?;
+        let owner = nix::unistd::geteuid().as_raw();
+        let directory = open_root(root, owner)?;
+        let secret = read_entry(&directory, name, owner)?;
+        check_root(root, &directory)?;
+        Ok(Self {
+            entries: BTreeMap::from([(key, secret)]),
+        })
+    }
+
+    fn load_directory(
+        root: &Path,
+        root_file: std::fs::File,
+        owner: u32,
+    ) -> Result<Self, SecretVaultError> {
         let directory = std::fs::read_dir(root).map_err(|error| root_failure(errno_of(&error)))?;
         let mut entries = BTreeMap::new();
         for entry in directory {
@@ -167,46 +183,9 @@ impl SecretVault {
             let Some(name) = ResourceName::parse(raw_name) else {
                 return Err(SecretVaultError::InvalidName { name: display_name });
             };
-            let fd = openat(
-                &root_file,
-                raw_name,
-                OFlag::O_RDONLY | OFlag::O_NOFOLLOW | OFlag::O_NONBLOCK | OFlag::O_CLOEXEC,
-                Mode::empty(),
-            )
-            .map_err(|errno| entry_failure(&display_name, errno))?;
-            let mut file = std::fs::File::from(fd);
-            let metadata = file
-                .metadata()
-                .map_err(|error| entry_failure(&display_name, errno_of(&error)))?;
-            ensure_owner(&metadata, owner)?;
-            if !metadata.file_type().is_file() {
-                return Err(SecretVaultError::EntryNotRegularFile { name: display_name });
-            }
-            let mode = permission_mode(&metadata);
-            if mode != 0o600 {
-                return Err(SecretVaultError::EntryPermissions {
-                    name: display_name,
-                    mode,
-                });
-            }
-            let mut value = Vec::new();
-            file.read_to_end(&mut value)
-                .map_err(|error| entry_failure(raw_name, errno_of(&error)))?;
-            if value.last() == Some(&b'\n') {
-                value.pop();
-            }
-            if value.is_empty() {
-                return Err(SecretVaultError::EmptyValue {
-                    name: raw_name.into(),
-                });
-            }
-            entries.insert(name, InMemorySecretBytes::new(value));
+            entries.insert(name, read_entry(&root_file, raw_name, owner)?);
         }
-        let current =
-            std::fs::symlink_metadata(root).map_err(|error| root_failure(errno_of(&error)))?;
-        if current.dev() != root_metadata.dev() || current.ino() != root_metadata.ino() {
-            return Err(SecretVaultError::RootReplaced);
-        }
+        check_root(root, &root_file)?;
         Ok(Self { entries })
     }
 
@@ -233,6 +212,81 @@ impl SecretVault {
     pub fn is_empty(&self) -> bool {
         self.entries.is_empty()
     }
+}
+
+fn open_root(root: &Path, owner: u32) -> Result<std::fs::File, SecretVaultError> {
+    let root_file = std::fs::File::from(
+        open(
+            root,
+            OFlag::O_RDONLY | OFlag::O_DIRECTORY | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC,
+            Mode::empty(),
+        )
+        .map_err(|errno| root_open_failure(root, errno))?,
+    );
+    let root_metadata = root_file
+        .metadata()
+        .map_err(|error| root_failure(errno_of(&error)))?;
+    ensure_owner(&root_metadata, owner)?;
+    if !root_metadata.file_type().is_dir() {
+        return Err(SecretVaultError::RootNotDirectory);
+    }
+    let root_mode = permission_mode(&root_metadata);
+    if root_mode != 0o700 {
+        return Err(SecretVaultError::RootPermissions { mode: root_mode });
+    }
+    Ok(root_file)
+}
+
+fn check_root(root: &Path, directory: &std::fs::File) -> Result<(), SecretVaultError> {
+    let opened = directory
+        .metadata()
+        .map_err(|error| root_failure(errno_of(&error)))?;
+    let current =
+        std::fs::symlink_metadata(root).map_err(|error| root_failure(errno_of(&error)))?;
+    if current.dev() != opened.dev() || current.ino() != opened.ino() {
+        return Err(SecretVaultError::RootReplaced);
+    }
+    Ok(())
+}
+
+fn read_entry(
+    directory: &std::fs::File,
+    name: &str,
+    owner: u32,
+) -> Result<InMemorySecretBytes, SecretVaultError> {
+    let fd = openat(
+        directory,
+        name,
+        OFlag::O_RDONLY | OFlag::O_NOFOLLOW | OFlag::O_NONBLOCK | OFlag::O_CLOEXEC,
+        Mode::empty(),
+    )
+    .map_err(|errno| entry_failure(name, errno))?;
+    let mut file = std::fs::File::from(fd);
+    let metadata = file
+        .metadata()
+        .map_err(|error| entry_failure(name, errno_of(&error)))?;
+    ensure_owner(&metadata, owner)?;
+    if !metadata.is_file() {
+        return Err(SecretVaultError::EntryNotRegularFile { name: name.into() });
+    }
+    let mode = permission_mode(&metadata);
+    if mode != 0o600 {
+        return Err(SecretVaultError::EntryPermissions {
+            name: name.into(),
+            mode,
+        });
+    }
+    let mut value = Zeroizing::new(Vec::new());
+    file.read_to_end(&mut value)
+        .map_err(|error| entry_failure(name, errno_of(&error)))?;
+    if value.last() == Some(&b'\n') {
+        value.pop();
+    }
+    if value.is_empty() {
+        return Err(SecretVaultError::EmptyValue { name: name.into() });
+    }
+    std::str::from_utf8(&value).map_err(|_| entry_failure(name, Errno::EILSEQ))?;
+    Ok(InMemorySecretBytes { bytes: value })
 }
 
 fn ensure_owner(metadata: &std::fs::Metadata, owner: u32) -> Result<(), SecretVaultError> {
@@ -354,6 +408,41 @@ mod tests {
             SecretVault::load(&alias).err(),
             Some(SecretVaultError::RootSymlink)
         );
+    }
+
+    #[test]
+    fn optional_load_distinguishes_absent_roots_and_invalid_entries() {
+        let root = FixtureDirectory::new();
+        assert!(matches!(
+            SecretVault::load_optional(&root.0.join("absent")),
+            Ok(None)
+        ));
+        root.file("bearer", b"credential\n", 0o600);
+        root.file("other", &[0xff], 0o600);
+        assert!(
+            matches!(SecretVault::load_optional(&root.0), Err(SecretVaultError::EntryIo { errno, .. }) if errno == Errno::EILSEQ as i32)
+        );
+        assert!(
+            SecretVault::read_secret(&root.0, "bearer")
+                .unwrap()
+                .contains_material(b"credential")
+        );
+        for name in ["", ".", "..", "/bearer", "bearer/", "./bearer", "../bearer"] {
+            assert!(matches!(
+                SecretVault::read_secret(&root.0, name),
+                Err(SecretVaultError::InvalidName { .. })
+            ));
+        }
+        symlink(root.0.join("bearer"), root.0.join("alias")).unwrap();
+        assert!(matches!(
+            SecretVault::read_secret(&root.0, "alias"),
+            Err(SecretVaultError::EntrySymlink { .. })
+        ));
+        root.file("public", b"value", 0o644);
+        assert!(matches!(
+            SecretVault::read_secret(&root.0, "public"),
+            Err(SecretVaultError::EntryPermissions { .. })
+        ));
     }
 
     #[test]

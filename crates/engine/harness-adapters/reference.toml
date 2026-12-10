@@ -1,0 +1,9 @@
+# Test harness; the reference executor is installed explicitly by the test profile.
+name = "reference"
+[invoke]
+new = []
+resume = []
+prompt = "stdin"
+[output]
+format = "text"
+[boundary]

@@ -1,5 +1,5 @@
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::convert::Infallible;
 use std::fmt::Debug;
 
@@ -16,6 +16,16 @@ impl RecordDigest {
                 .expect("SHA-256 has 32 bytes"),
         )
     }
+
+    #[must_use]
+    pub const fn bytes(&self) -> &[u8; 32] {
+        &self.0
+    }
+
+    #[must_use]
+    pub const fn from_digest_bytes(bytes: [u8; 32]) -> Self {
+        Self(bytes)
+    }
 }
 
 pub trait TransactionSchema: Clone + Debug + Eq {
@@ -25,6 +35,38 @@ pub trait TransactionSchema: Clone + Debug + Eq {
 
     fn observation_digest(observation: &Self::Observation) -> RecordDigest;
 
+    /// Canonical key bytes when this schema indexes transaction record keys in SQLite.
+    #[must_use]
+    fn indexed_record_key(_key: &Self::RecordKey) -> Option<[u8; 8]> {
+        None
+    }
+
+    /// Canonical key bytes when this schema indexes transaction observation keys in SQLite.
+    #[must_use]
+    fn indexed_observation_key(_key: &Self::ObservationKey) -> Option<[u8; 8]> {
+        None
+    }
+
+    #[must_use]
+    fn encode_effect_id(_id: &Self::EffectId) -> Option<Vec<u8>> {
+        None
+    }
+
+    #[must_use]
+    fn decode_effect_id(_bytes: &[u8]) -> Option<Self::EffectId> {
+        None
+    }
+
+    #[must_use]
+    fn encode_approval_key(_key: &Self::ApprovalKey) -> Option<Vec<u8>> {
+        None
+    }
+
+    #[must_use]
+    fn decode_approval_key(_bytes: &[u8]) -> Option<Self::ApprovalKey> {
+        None
+    }
+
     type RecordKey: Clone + Debug + Eq + Ord;
     type Record: Clone + Debug + Eq;
     type EffectId: Clone + Debug + Eq + Ord;
@@ -32,11 +74,6 @@ pub trait TransactionSchema: Clone + Debug + Eq {
     type ApprovalKey: Clone + Debug + Eq + Ord;
     type Approval: Clone + Debug + Eq;
     type ApprovalTicket: Clone + Debug + Eq;
-    type ActorId: Clone + Debug + Eq + Ord;
-    type Incarnation: Clone + Debug + Eq;
-    type CheckpointStamp: Clone + Debug + Eq + Ord;
-    type CheckpointState: Clone + Debug + Eq;
-    type Outcome: Clone + Debug + Eq;
     type ObservationKey: Clone + Debug + Eq + Ord;
     type Observation: Clone + Debug + Eq;
 }
@@ -84,59 +121,6 @@ impl<S: TransactionSchema> TransactionObservation<S> {
     #[must_use]
     pub const fn value(&self) -> &S::Observation {
         &self.value
-    }
-}
-
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct TransactionCheckpoint<S: TransactionSchema> {
-    actor: S::ActorId,
-    owner: S::Incarnation,
-    at: S::CheckpointStamp,
-    state: S::CheckpointState,
-    pending: BTreeSet<S::EffectId>,
-}
-
-impl<S: TransactionSchema> TransactionCheckpoint<S> {
-    #[must_use]
-    pub fn new(
-        actor: S::ActorId,
-        owner: S::Incarnation,
-        at: S::CheckpointStamp,
-        state: S::CheckpointState,
-        pending: impl IntoIterator<Item = S::EffectId>,
-    ) -> Self {
-        Self {
-            actor,
-            owner,
-            at,
-            state,
-            pending: pending.into_iter().collect(),
-        }
-    }
-
-    #[must_use]
-    pub const fn actor(&self) -> &S::ActorId {
-        &self.actor
-    }
-
-    #[must_use]
-    pub const fn owner(&self) -> &S::Incarnation {
-        &self.owner
-    }
-
-    #[must_use]
-    pub const fn at(&self) -> &S::CheckpointStamp {
-        &self.at
-    }
-
-    #[must_use]
-    pub const fn state(&self) -> &S::CheckpointState {
-        &self.state
-    }
-
-    #[must_use]
-    pub const fn pending(&self) -> &BTreeSet<S::EffectId> {
-        &self.pending
     }
 }
 
@@ -211,21 +195,19 @@ pub enum StoreTransactionOp<S: TransactionSchema> {
     },
     SettleOutbox {
         effect: S::EffectId,
-        outcome: S::Outcome,
         observation: TransactionObservation<S>,
     },
     /// Terminally cancel a `Committed` outbox row without claiming that an
     /// external adapter was contacted.
     ///
     /// This is the stop/drain counterpart of [`SettleOutbox`](Self::SettleOutbox).
-    /// It accepts only the pre-submission phase, records the semantic terminal
-    /// outcome and Observation atomically, and removes custody. A `Submitted`
+    /// It accepts only the pre-submission phase, records the terminal
+    /// Observation atomically, and removes custody. A `Submitted`
     /// row must continue through `SettleOutbox`, where the semantic owner can
     /// account for the ambiguous external boundary instead of relabelling it
     /// as an unsubmitted cancellation.
     CancelCommittedOutbox {
         effect: S::EffectId,
-        outcome: S::Outcome,
         observation: TransactionObservation<S>,
     },
     OpenApproval {
@@ -238,12 +220,6 @@ pub enum StoreTransactionOp<S: TransactionSchema> {
     },
     SettleApproval {
         key: S::ApprovalKey,
-        observation: TransactionObservation<S>,
-    },
-    ReplaceCheckpoint(TransactionCheckpoint<S>),
-    SettleCheckpoint {
-        actor: S::ActorId,
-        at: S::CheckpointStamp,
         observation: TransactionObservation<S>,
     },
 }
@@ -300,15 +276,6 @@ pub enum StoreTransactionRef<S: TransactionSchema> {
     ApprovalOpened(S::ApprovalKey),
     ApprovalApproved(S::ApprovalKey),
     ApprovalSettled(S::ApprovalKey),
-    CheckpointCurrent {
-        actor: S::ActorId,
-        at: S::CheckpointStamp,
-    },
-    CheckpointSettled {
-        actor: S::ActorId,
-        at: S::CheckpointStamp,
-    },
-    Outcome(S::EffectId),
     Observation(S::ObservationKey),
 }
 
@@ -333,6 +300,10 @@ impl<S: TransactionSchema> StoreTransactionReceipt<S> {
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum StoreTransactionReject<S: TransactionSchema> {
+    /// This append has no accepting record-owner decision.
+    RecordRejected {
+        key: S::RecordKey,
+    },
     AppendConflict {
         key: S::RecordKey,
     },
@@ -351,9 +322,6 @@ pub enum StoreTransactionReject<S: TransactionSchema> {
     OutboxNotSubmitted {
         effect: S::EffectId,
     },
-    OutcomeConflict {
-        effect: S::EffectId,
-    },
     ApprovalConflict {
         key: S::ApprovalKey,
     },
@@ -362,20 +330,6 @@ pub enum StoreTransactionReject<S: TransactionSchema> {
     },
     ApprovalDecisionConflict {
         key: S::ApprovalKey,
-    },
-    CheckpointStale {
-        actor: S::ActorId,
-        attempted: S::CheckpointStamp,
-        current: S::CheckpointStamp,
-    },
-    CheckpointConflict {
-        actor: S::ActorId,
-        at: S::CheckpointStamp,
-    },
-    CheckpointNotCurrent {
-        actor: S::ActorId,
-        attempted: S::CheckpointStamp,
-        current: Option<S::CheckpointStamp>,
     },
     ObservationConflict {
         key: S::ObservationKey,
@@ -465,19 +419,27 @@ pub enum GroupCommitFailure<S: TransactionSchema, CE, BE> {
     },
     Codec { transaction: usize, source: CE },
     Backend(BE),
-    Contended,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct CommittedTransaction<S: TransactionSchema> {
     receipt: StoreTransactionReceipt<S>,
     commit: u64,
+    approval_outcomes: Vec<u32>,
 }
 
 impl<S: TransactionSchema> CommittedTransaction<S> {
     #[must_use]
-    pub const fn new(receipt: StoreTransactionReceipt<S>, commit: u64) -> Self {
-        Self { receipt, commit }
+    pub const fn new(
+        receipt: StoreTransactionReceipt<S>,
+        commit: u64,
+        approval_outcomes: Vec<u32>,
+    ) -> Self {
+        Self {
+            receipt,
+            commit,
+            approval_outcomes,
+        }
     }
 
     #[must_use]
@@ -491,8 +453,8 @@ impl<S: TransactionSchema> CommittedTransaction<S> {
     }
 
     #[must_use]
-    pub fn into_parts(self) -> (StoreTransactionReceipt<S>, u64) {
-        (self.receipt, self.commit)
+    pub fn into_parts(self) -> (StoreTransactionReceipt<S>, u64, Vec<u32>) {
+        (self.receipt, self.commit, self.approval_outcomes)
     }
 }
 
@@ -511,11 +473,37 @@ pub trait GroupTransactionPort<S: TransactionSchema>: AtomicStoreTransactionPort
 pub trait CrashDurableTransactionPort<S: TransactionSchema>: AtomicStoreTransactionPort<S> {}
 
 #[derive(Clone, Debug, Eq, PartialEq)]
-enum ObservationOwner<S: TransactionSchema> {
+pub(crate) enum ObservationOwner<S: TransactionSchema> {
     Independent,
     Outbox(S::EffectId),
     Approval(S::ApprovalKey),
-    Checkpoint(S::ActorId, S::CheckpointStamp),
+}
+
+impl<S: TransactionSchema> ObservationOwner<S> {
+    pub(crate) fn encode(&self) -> Option<Vec<u8>> {
+        match self {
+            Self::Independent => Some(vec![0]),
+            Self::Outbox(id) => {
+                let mut bytes = vec![1];
+                bytes.extend_from_slice(&S::encode_effect_id(id)?);
+                Some(bytes)
+            }
+            Self::Approval(key) => {
+                let mut bytes = vec![2];
+                bytes.extend_from_slice(&S::encode_approval_key(key)?);
+                Some(bytes)
+            }
+        }
+    }
+
+    pub(crate) fn decode(bytes: &[u8]) -> Option<Self> {
+        match bytes {
+            [0] => Some(Self::Independent),
+            [1, rest @ ..] => S::decode_effect_id(rest).map(Self::Outbox),
+            [2, rest @ ..] => S::decode_approval_key(rest).map(Self::Approval),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -778,12 +766,7 @@ struct TransactionImage<S: TransactionSchema> {
         TransactionApprovalPhase<S::ApprovalTicket>,
         S::ObservationKey,
     >,
-    checkpoints: BTreeMap<S::ActorId, TransactionCheckpoint<S>>,
-    checkpoint_high_water: BTreeMap<S::ActorId, TransactionCheckpoint<S>>,
-    checkpoint_settlements: BTreeMap<(S::ActorId, S::CheckpointStamp), S::ObservationKey>,
-    outcomes: BTreeMap<S::EffectId, S::Outcome>,
     observations: BTreeMap<S::ObservationKey, (ObservationOwner<S>, RecordDigest)>,
-    after_horizon: bool,
 }
 
 type OutboxLaneEntry<S> = LaneEntry<
@@ -814,11 +797,7 @@ enum ImageUndo<S: TransactionSchema> {
         Option<(ObservationOwner<S>, RecordDigest)>,
     ),
     Outbox(S::EffectId, Option<OutboxLaneEntry<S>>),
-    Outcome(S::EffectId, Option<S::Outcome>),
     Approval(S::ApprovalKey, Option<ApprovalLaneEntry<S>>),
-    Checkpoint(S::ActorId, Option<TransactionCheckpoint<S>>),
-    CheckpointHighWater(S::ActorId, Option<TransactionCheckpoint<S>>),
-    CheckpointSettlement((S::ActorId, S::CheckpointStamp), Option<S::ObservationKey>),
 }
 
 impl<S: TransactionSchema> Default for TransactionImage<S> {
@@ -827,12 +806,7 @@ impl<S: TransactionSchema> Default for TransactionImage<S> {
             records: BTreeMap::new(),
             outbox: CustodyLane::default(),
             approvals: CustodyLane::default(),
-            checkpoints: BTreeMap::new(),
-            checkpoint_high_water: BTreeMap::new(),
-            checkpoint_settlements: BTreeMap::new(),
-            outcomes: BTreeMap::new(),
             observations: BTreeMap::new(),
-            after_horizon: false,
         }
     }
 }
@@ -866,15 +840,6 @@ impl<S: TransactionSchema> RecoveredTransactionModel<S> {
     pub(crate) fn empty_for_journal_replay() -> Self {
         Self {
             image: TransactionImage::default(),
-        }
-    }
-
-    pub(crate) fn empty_after_horizon() -> Self {
-        Self {
-            image: TransactionImage {
-                after_horizon: true,
-                ..TransactionImage::default()
-            },
         }
     }
 
@@ -942,25 +907,41 @@ impl<S: TransactionSchema> RecoveredTransactionModel<S> {
     }
 
     #[must_use]
-    pub fn checkpoint(&self, actor: &S::ActorId) -> Option<&TransactionCheckpoint<S>> {
-        self.image.checkpoints.get(actor)
-    }
-
-    /// Current checkpoint custody in deterministic actor order.
-    pub fn current_checkpoints(
-        &self,
-    ) -> impl ExactSizeIterator<Item = (&S::ActorId, &TransactionCheckpoint<S>)> {
-        self.image.checkpoints.iter()
-    }
-
-    #[must_use]
-    pub fn outcome(&self, effect: &S::EffectId) -> Option<&S::Outcome> {
-        self.image.outcomes.get(effect)
-    }
-
-    #[must_use]
     pub fn observation_digest(&self, key: &S::ObservationKey) -> Option<RecordDigest> {
         self.image.observations.get(key).map(|(_, digest)| *digest)
+    }
+
+    pub(crate) fn transaction_key_count(&self) -> usize {
+        self.image.records.len() + self.image.observations.len()
+    }
+
+    /// Drop committed record and observation digests strictly below the checkpointed
+    /// cutoffs once those keys are backed by the durable SQLite key index.
+    pub fn prune_keys_below(
+        &mut self,
+        record_cutoff: &S::RecordKey,
+        observation_cutoff: &S::ObservationKey,
+    ) {
+        self.image.records = self.image.records.split_off(record_cutoff);
+        self.image.observations = self.image.observations.split_off(observation_cutoff);
+    }
+
+    /// Seed one prior committed record digest resolved from the SQLite key index.
+    pub(crate) fn seed_committed_record(&mut self, key: S::RecordKey, digest: RecordDigest) {
+        self.image.records.entry(key).or_insert(digest);
+    }
+
+    /// Seed one prior committed observation owner and digest resolved from the SQLite key index.
+    pub(crate) fn seed_committed_observation(
+        &mut self,
+        key: S::ObservationKey,
+        owner: ObservationOwner<S>,
+        digest: RecordDigest,
+    ) {
+        self.image
+            .observations
+            .entry(key)
+            .or_insert((owner, digest));
     }
 }
 
@@ -1010,20 +991,14 @@ impl<S: TransactionSchema> TransactionImage<S> {
             StoreTransactionOp::SettleOutbox {
                 effect,
                 observation,
-                ..
             }
             | StoreTransactionOp::CancelCommittedOutbox {
                 effect,
                 observation,
-                ..
             } => {
                 into.push(ImageUndo::Outbox(
                     effect.clone(),
                     self.outbox.entry(effect).cloned(),
-                ));
-                into.push(ImageUndo::Outcome(
-                    effect.clone(),
-                    self.outcomes.get(effect).cloned(),
                 ));
                 observation_slot(into, observation.key());
             }
@@ -1036,33 +1011,6 @@ impl<S: TransactionSchema> TransactionImage<S> {
                 into.push(ImageUndo::Approval(
                     key.clone(),
                     self.approvals.entry(key).cloned(),
-                ));
-                observation_slot(into, observation.key());
-            }
-            StoreTransactionOp::ReplaceCheckpoint(checkpoint) => {
-                let actor = checkpoint.actor();
-                into.push(ImageUndo::Checkpoint(
-                    actor.clone(),
-                    self.checkpoints.get(actor).cloned(),
-                ));
-                into.push(ImageUndo::CheckpointHighWater(
-                    actor.clone(),
-                    self.checkpoint_high_water.get(actor).cloned(),
-                ));
-            }
-            StoreTransactionOp::SettleCheckpoint {
-                actor,
-                at,
-                observation,
-            } => {
-                into.push(ImageUndo::Checkpoint(
-                    actor.clone(),
-                    self.checkpoints.get(actor).cloned(),
-                ));
-                let settlement = (actor.clone(), at.clone());
-                into.push(ImageUndo::CheckpointSettlement(
-                    settlement.clone(),
-                    self.checkpoint_settlements.get(&settlement).cloned(),
                 ));
                 observation_slot(into, observation.key());
             }
@@ -1087,15 +1035,7 @@ impl<S: TransactionSchema> TransactionImage<S> {
                     restore_map(&mut self.observations, key, value);
                 }
                 ImageUndo::Outbox(key, entry) => self.outbox.restore(key, entry),
-                ImageUndo::Outcome(key, value) => restore_map(&mut self.outcomes, key, value),
                 ImageUndo::Approval(key, entry) => self.approvals.restore(key, entry),
-                ImageUndo::Checkpoint(key, value) => restore_map(&mut self.checkpoints, key, value),
-                ImageUndo::CheckpointHighWater(key, value) => {
-                    restore_map(&mut self.checkpoint_high_water, key, value);
-                }
-                ImageUndo::CheckpointSettlement(key, value) => {
-                    restore_map(&mut self.checkpoint_settlements, key, value);
-                }
             }
         }
     }
@@ -1119,14 +1059,12 @@ impl<S: TransactionSchema> TransactionImage<S> {
             }
             StoreTransactionOp::SettleOutbox {
                 effect,
-                outcome,
                 observation,
-            } => self.settle_outbox(effect, outcome, observation, refs),
+            } => self.settle_outbox(effect, observation, refs),
             StoreTransactionOp::CancelCommittedOutbox {
                 effect,
-                outcome,
                 observation,
-            } => self.cancel_committed_outbox(effect, outcome, observation, refs),
+            } => self.cancel_committed_outbox(effect, observation, refs),
             StoreTransactionOp::OpenApproval { key, approval } => {
                 self.open_approval(key, approval, refs)
             }
@@ -1136,14 +1074,6 @@ impl<S: TransactionSchema> TransactionImage<S> {
             StoreTransactionOp::SettleApproval { key, observation } => {
                 self.settle_approval(key, observation, refs)
             }
-            StoreTransactionOp::ReplaceCheckpoint(checkpoint) => {
-                self.replace_checkpoint(checkpoint, refs)
-            }
-            StoreTransactionOp::SettleCheckpoint {
-                actor,
-                at,
-                observation,
-            } => self.settle_checkpoint(actor, at, observation, refs),
         }
     }
 
@@ -1265,7 +1195,6 @@ impl<S: TransactionSchema> TransactionImage<S> {
     fn settle_outbox(
         &mut self,
         effect: &S::EffectId,
-        outcome: &S::Outcome,
         observation: &TransactionObservation<S>,
         refs: &mut Vec<StoreTransactionRef<S>>,
     ) -> Result<(), StoreTransactionReject<S>> {
@@ -1286,11 +1215,9 @@ impl<S: TransactionSchema> TransactionImage<S> {
             }
             _ => OutboxTerminal::Settled,
         };
-        let (outbox, outcomes, observations) =
-            (&mut self.outbox, &mut self.outcomes, &mut self.observations);
-        outbox
+        let observations = &mut self.observations;
+        self.outbox
             .settle(effect, terminal, observation.key().clone(), |_request| {
-                Self::insert_outcome(outcomes, effect, outcome)?;
                 Self::insert_observation(observations, observation, owner)
             })
             .map_err(|reject| match reject {
@@ -1300,7 +1227,6 @@ impl<S: TransactionSchema> TransactionImage<S> {
                 LaneSettleReject::Effects(reason) => reason,
             })?;
         refs.push(StoreTransactionRef::OutboxSettled(effect.clone()));
-        refs.push(StoreTransactionRef::Outcome(effect.clone()));
         refs.push(StoreTransactionRef::Observation(observation.key().clone()));
         Ok(())
     }
@@ -1308,7 +1234,6 @@ impl<S: TransactionSchema> TransactionImage<S> {
     fn cancel_committed_outbox(
         &mut self,
         effect: &S::EffectId,
-        outcome: &S::Outcome,
         observation: &TransactionObservation<S>,
         refs: &mut Vec<StoreTransactionRef<S>>,
     ) -> Result<(), StoreTransactionReject<S>> {
@@ -1328,17 +1253,13 @@ impl<S: TransactionSchema> TransactionImage<S> {
                 });
             }
         }
-        let (outbox, outcomes, observations) =
-            (&mut self.outbox, &mut self.outcomes, &mut self.observations);
-        outbox
+        let observations = &mut self.observations;
+        self.outbox
             .settle(
                 effect,
                 OutboxTerminal::Cancelled,
                 observation.key().clone(),
-                |_request| {
-                    Self::insert_outcome(outcomes, effect, outcome)?;
-                    Self::insert_observation(observations, observation, owner)
-                },
+                |_request| Self::insert_observation(observations, observation, owner),
             )
             .map_err(|reject| match reject {
                 LaneSettleReject::Missing { key } => {
@@ -1347,7 +1268,6 @@ impl<S: TransactionSchema> TransactionImage<S> {
                 LaneSettleReject::Effects(reason) => reason,
             })?;
         refs.push(StoreTransactionRef::OutboxCancelled(effect.clone()));
-        refs.push(StoreTransactionRef::Outcome(effect.clone()));
         refs.push(StoreTransactionRef::Observation(observation.key().clone()));
         Ok(())
     }
@@ -1447,106 +1367,6 @@ impl<S: TransactionSchema> TransactionImage<S> {
         Ok(())
     }
 
-    fn replace_checkpoint(
-        &mut self,
-        checkpoint: &TransactionCheckpoint<S>,
-        refs: &mut Vec<StoreTransactionRef<S>>,
-    ) -> Result<(), StoreTransactionReject<S>> {
-        let current = self.checkpoint_high_water.get(checkpoint.actor());
-        let replace = match current.map(|row| (checkpoint.at().cmp(row.at()), row)) {
-            None | Some((std::cmp::Ordering::Greater, _)) => true,
-            Some((std::cmp::Ordering::Equal, row)) if row == checkpoint => false,
-            Some((std::cmp::Ordering::Equal, _)) => {
-                return Err(StoreTransactionReject::CheckpointConflict {
-                    actor: checkpoint.actor().clone(),
-                    at: checkpoint.at().clone(),
-                });
-            }
-            Some((std::cmp::Ordering::Less, row)) => {
-                return Err(StoreTransactionReject::CheckpointStale {
-                    actor: checkpoint.actor().clone(),
-                    attempted: checkpoint.at().clone(),
-                    current: row.at().clone(),
-                });
-            }
-        };
-        if replace {
-            self.checkpoint_high_water
-                .insert(checkpoint.actor().clone(), checkpoint.clone());
-            self.checkpoints
-                .insert(checkpoint.actor().clone(), checkpoint.clone());
-        }
-        refs.push(StoreTransactionRef::CheckpointCurrent {
-            actor: checkpoint.actor().clone(),
-            at: checkpoint.at().clone(),
-        });
-        Ok(())
-    }
-
-    fn settle_checkpoint(
-        &mut self,
-        actor: &S::ActorId,
-        at: &S::CheckpointStamp,
-        observation: &TransactionObservation<S>,
-        refs: &mut Vec<StoreTransactionRef<S>>,
-    ) -> Result<(), StoreTransactionReject<S>> {
-        let settlement_key = (actor.clone(), at.clone());
-        let owner = ObservationOwner::Checkpoint(actor.clone(), at.clone());
-        match self.checkpoints.get(actor) {
-            Some(current) if current.at() == at => {
-                Self::insert_observation(&mut self.observations, observation, owner)?;
-                self.checkpoints.remove(actor);
-                self.checkpoint_settlements
-                    .insert(settlement_key, observation.key().clone());
-            }
-            Some(current) => {
-                return Err(StoreTransactionReject::CheckpointNotCurrent {
-                    actor: actor.clone(),
-                    attempted: at.clone(),
-                    current: Some(current.at().clone()),
-                });
-            }
-            None if self.checkpoint_settlements.get(&settlement_key) == Some(observation.key()) => {
-                Self::insert_observation(&mut self.observations, observation, owner)?;
-            }
-            None if self.after_horizon && !self.checkpoint_high_water.contains_key(actor) => {
-                Self::insert_observation(&mut self.observations, observation, owner)?;
-                self.checkpoint_settlements
-                    .insert(settlement_key, observation.key().clone());
-            }
-            None => {
-                return Err(StoreTransactionReject::CheckpointNotCurrent {
-                    actor: actor.clone(),
-                    attempted: at.clone(),
-                    current: None,
-                });
-            }
-        }
-        refs.push(StoreTransactionRef::CheckpointSettled {
-            actor: actor.clone(),
-            at: at.clone(),
-        });
-        refs.push(StoreTransactionRef::Observation(observation.key().clone()));
-        Ok(())
-    }
-
-    fn insert_outcome(
-        outcomes: &mut BTreeMap<S::EffectId, S::Outcome>,
-        effect: &S::EffectId,
-        outcome: &S::Outcome,
-    ) -> Result<(), StoreTransactionReject<S>> {
-        match outcomes.get(effect) {
-            Some(current) if current != outcome => Err(StoreTransactionReject::OutcomeConflict {
-                effect: effect.clone(),
-            }),
-            Some(_) => Ok(()),
-            None => {
-                outcomes.insert(effect.clone(), outcome.clone());
-                Ok(())
-            }
-        }
-    }
-
     fn insert_observation(
         observations: &mut BTreeMap<S::ObservationKey, (ObservationOwner<S>, RecordDigest)>,
         observation: &TransactionObservation<S>,
@@ -1571,87 +1391,10 @@ impl<S: TransactionSchema> TransactionImage<S> {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub struct CheckpointOwners<S: TransactionSchema>(BTreeMap<S::ActorId, S::Incarnation>);
-
-impl<S: TransactionSchema> CheckpointOwners<S> {
-    pub fn try_new(
-        owners: impl IntoIterator<Item = (S::ActorId, S::Incarnation)>,
-    ) -> Result<Self, CheckpointOwnerConflict<S>> {
-        let mut result = BTreeMap::new();
-        for (actor, owner) in owners {
-            if let Some(current) = result.get(&actor) {
-                if current != &owner {
-                    return Err(CheckpointOwnerConflict { actor });
-                }
-            } else {
-                result.insert(actor, owner);
-            }
-        }
-        Ok(Self(result))
-    }
-
-    #[must_use]
-    pub fn owner(&self, actor: &S::ActorId) -> Option<&S::Incarnation> {
-        self.0.get(actor)
-    }
-}
-
-impl<S: TransactionSchema> Default for CheckpointOwners<S> {
-    fn default() -> Self {
-        Self(BTreeMap::new())
-    }
-}
-
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct CheckpointOwnerConflict<S: TransactionSchema> {
-    actor: S::ActorId,
-}
-
-impl<S: TransactionSchema> CheckpointOwnerConflict<S> {
-    #[must_use]
-    pub const fn actor(&self) -> &S::ActorId {
-        &self.actor
-    }
-}
-
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct RecoveryTerminal<S: TransactionSchema> {
-    outcome: S::Outcome,
-    observation: TransactionObservation<S>,
-}
-
-impl<S: TransactionSchema> RecoveryTerminal<S> {
-    #[must_use]
-    pub const fn new(outcome: S::Outcome, observation: TransactionObservation<S>) -> Self {
-        Self {
-            outcome,
-            observation,
-        }
-    }
-
-    #[must_use]
-    pub const fn outcome(&self) -> &S::Outcome {
-        &self.outcome
-    }
-
-    #[must_use]
-    pub const fn observation(&self) -> &TransactionObservation<S> {
-        &self.observation
-    }
-
-    #[must_use]
-    pub fn into_parts(self) -> (S::Outcome, TransactionObservation<S>) {
-        (self.outcome, self.observation)
-    }
-}
-
-#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct TransactionRecoveryPlan<S: TransactionSchema> {
     resubmit_outbox: Box<[S::EffectId]>,
     terminal_outbox: Box<[S::EffectId]>,
     preserve_approvals: Box<[S::ApprovalKey]>,
-    restore_checkpoints: Box<[(S::ActorId, S::CheckpointStamp)]>,
-    withhold_checkpoints: Box<[(S::ActorId, S::CheckpointStamp)]>,
 }
 
 impl<S: TransactionSchema> TransactionRecoveryPlan<S> {
@@ -1668,16 +1411,6 @@ impl<S: TransactionSchema> TransactionRecoveryPlan<S> {
     #[must_use]
     pub const fn preserve_approvals(&self) -> &[S::ApprovalKey] {
         &self.preserve_approvals
-    }
-
-    #[must_use]
-    pub const fn restore_checkpoints(&self) -> &[(S::ActorId, S::CheckpointStamp)] {
-        &self.restore_checkpoints
-    }
-
-    #[must_use]
-    pub const fn withhold_checkpoints(&self) -> &[(S::ActorId, S::CheckpointStamp)] {
-        &self.withhold_checkpoints
     }
 }
 
@@ -1747,24 +1480,22 @@ impl<S: TransactionSchema> TransactionRecoveryResult<S> {
 impl<S: TransactionSchema> RecoveringTransactionModel<S> {
     pub fn recover<E, F>(
         self,
-        owners: &CheckpointOwners<S>,
         mut terminal: F,
     ) -> Result<TransactionRecoveryResult<S>, TransactionRecoveryError<S, E>>
     where
-        F: FnMut(&S::EffectId, &S::Outbox) -> Result<RecoveryTerminal<S>, E>,
+        F: FnMut(&S::EffectId, &S::Outbox) -> Result<TransactionObservation<S>, E>,
     {
-        self.recover_outboxes(owners, |key, request| terminal(key, request).map(Some))
+        self.recover_outboxes(|key, request| terminal(key, request).map(Some))
     }
 
     /// The request owner may retain a Submitted request for at-least-once retry.
     /// None preserves its exact phase/body and grants no live dispatch authority.
     pub fn recover_outboxes<E, F>(
         self,
-        owners: &CheckpointOwners<S>,
         mut terminal: F,
     ) -> Result<TransactionRecoveryResult<S>, TransactionRecoveryError<S, E>>
     where
-        F: FnMut(&S::EffectId, &S::Outbox) -> Result<Option<RecoveryTerminal<S>>, E>,
+        F: FnMut(&S::EffectId, &S::Outbox) -> Result<Option<TransactionObservation<S>>, E>,
     {
         let mut candidate = self.image.clone();
         let preserve_approvals = candidate
@@ -1802,8 +1533,7 @@ impl<S: TransactionSchema> RecoveringTransactionModel<S> {
                     };
                     let operation = StoreTransactionOp::SettleOutbox {
                         effect: effect.clone(),
-                        outcome: settlement.outcome,
-                        observation: settlement.observation,
+                        observation: settlement,
                     };
                     if let Err(reason) = candidate.apply(&operation, &mut Vec::new()) {
                         return Err(TransactionRecoveryError {
@@ -1819,25 +1549,12 @@ impl<S: TransactionSchema> RecoveringTransactionModel<S> {
             }
         }
 
-        let mut restore_checkpoints = Vec::new();
-        let mut withhold_checkpoints = Vec::new();
-        for checkpoint in candidate.checkpoints.values() {
-            let item = (checkpoint.actor().clone(), checkpoint.at().clone());
-            if owners.owner(checkpoint.actor()) == Some(checkpoint.owner()) {
-                restore_checkpoints.push(item);
-            } else {
-                withhold_checkpoints.push(item);
-            }
-        }
-
         Ok(TransactionRecoveryResult {
             store: RecoveredTransactionModel { image: candidate },
             plan: TransactionRecoveryPlan {
                 resubmit_outbox: resubmit_outbox.into_boxed_slice(),
                 terminal_outbox: terminal_outbox.into_boxed_slice(),
                 preserve_approvals: preserve_approvals.into_boxed_slice(),
-                restore_checkpoints: restore_checkpoints.into_boxed_slice(),
-                withhold_checkpoints: withhold_checkpoints.into_boxed_slice(),
             },
         })
     }
@@ -1867,20 +1584,13 @@ mod tests {
         type ApprovalKey = u8;
         type Approval = &'static str;
         type ApprovalTicket = &'static str;
-        type ActorId = u8;
-        type Incarnation = u8;
-        type CheckpointStamp = u8;
-        type CheckpointState = &'static str;
-        type Outcome = &'static str;
         type ObservationKey = u8;
         type Observation = &'static str;
     }
 
     fn recover_empty() -> RecoveredTransactionModel<TestSchema> {
         RecoveringTransactionModel::empty()
-            .recover(&CheckpointOwners::default(), |_, _| {
-                Err::<RecoveryTerminal<TestSchema>, _>("unreachable")
-            })
+            .recover(|_, _| Err::<TransactionObservation<TestSchema>, _>("unreachable"))
             .expect("empty recovery cannot call the terminalizer")
             .into_parts()
             .0
@@ -1890,15 +1600,6 @@ mod tests {
         operations: Vec<StoreTransactionOp<TestSchema>>,
     ) -> StoreTransaction<TestSchema> {
         StoreTransaction::try_new(operations).expect("fixture transaction is non-empty")
-    }
-
-    fn checkpoint(
-        actor: u8,
-        owner: u8,
-        at: u8,
-        state: &'static str,
-    ) -> TransactionCheckpoint<TestSchema> {
-        TransactionCheckpoint::new(actor, owner, at, state, [at, at.saturating_add(10)])
     }
 
     #[test]
@@ -1981,7 +1682,7 @@ mod tests {
     }
 
     #[test]
-    fn outbox_outcome_and_observation_never_become_partial() {
+    fn outbox_settlement_and_observation_never_become_partial() {
         let mut store = recover_empty();
         store
             .commit(transaction(vec![
@@ -2004,7 +1705,6 @@ mod tests {
         let before = store.clone();
         let rejected = transaction(vec![StoreTransactionOp::SettleOutbox {
             effect: 7,
-            outcome: "success",
             observation: TransactionObservation::new(90, "different-owner"),
         }]);
         assert!(store.commit(rejected).is_err());
@@ -2013,16 +1713,13 @@ mod tests {
             store.outbox(&7).map(TransactionOutbox::phase),
             Some(TransactionOutboxPhase::Submitted)
         );
-        assert_eq!(store.outcome(&7), None);
 
         let settlement = transaction(vec![StoreTransactionOp::SettleOutbox {
             effect: 7,
-            outcome: "success",
             observation: TransactionObservation::new(91, "outbox-settled"),
         }]);
         let receipt = store.commit(settlement.clone()).expect("atomic settlement");
         assert_eq!(store.outbox(&7), None);
-        assert_eq!(store.outcome(&7), Some(&"success"));
         assert_eq!(
             store.observation_digest(&91),
             Some(TestSchema::observation_digest(&"outbox-settled"))
@@ -2050,7 +1747,6 @@ mod tests {
 
         let cancellation = transaction(vec![StoreTransactionOp::CancelCommittedOutbox {
             effect: 21,
-            outcome: "cancelled-by-stop",
             observation: TransactionObservation::new(121, "outbox-cancelled"),
         }]);
         let receipt = store
@@ -2060,12 +1756,14 @@ mod tests {
             receipt.refs(),
             &[
                 StoreTransactionRef::OutboxCancelled(21),
-                StoreTransactionRef::Outcome(21),
                 StoreTransactionRef::Observation(121),
             ]
         );
         assert!(store.outbox(&21).is_none());
-        assert_eq!(store.outcome(&21), Some(&"cancelled-by-stop"));
+        assert_eq!(
+            store.observation_digest(&121),
+            Some(TestSchema::observation_digest(&"outbox-cancelled"))
+        );
         assert_eq!(
             store
                 .commit(cancellation)
@@ -2087,7 +1785,6 @@ mod tests {
             .commit(transaction(vec![
                 StoreTransactionOp::CancelCommittedOutbox {
                     effect: 22,
-                    outcome: "must-not-be-relabeled",
                     observation: TransactionObservation::new(122, "wrong-terminal"),
                 },
             ]))
@@ -2183,7 +1880,6 @@ mod tests {
             StoreTransactionOp::SubmitOutbox { effect: 8 },
             StoreTransactionOp::SettleOutbox {
                 effect: 8,
-                outcome: "success",
                 observation: TransactionObservation::new(80, "settled"),
             },
         ]);
@@ -2193,7 +1889,10 @@ mod tests {
         assert_eq!(retry, first);
         assert_eq!(store, settled);
         assert_eq!(store.outbox(&8), None);
-        assert_eq!(store.outcome(&8), Some(&"success"));
+        assert_eq!(
+            store.observation_digest(&80),
+            Some(TestSchema::observation_digest(&"settled"))
+        );
     }
 
     #[test]
@@ -2263,50 +1962,7 @@ mod tests {
     }
 
     #[test]
-    fn checkpoint_state_and_pending_replace_as_one_monotone_row() {
-        let permutations = [
-            [1, 2, 3],
-            [1, 3, 2],
-            [2, 1, 3],
-            [2, 3, 1],
-            [3, 1, 2],
-            [3, 2, 1],
-        ];
-        for order in permutations {
-            let mut store = recover_empty();
-            for at in order {
-                let state = match at {
-                    1 => "one",
-                    2 => "two",
-                    3 => "three",
-                    _ => unreachable!(),
-                };
-                let _ = store.commit(transaction(vec![StoreTransactionOp::ReplaceCheckpoint(
-                    checkpoint(4, 8, at, state),
-                )]));
-            }
-            let current = store.checkpoint(&4).expect("maximum checkpoint remains");
-            assert_eq!(current.at(), &3);
-            assert_eq!(current.state(), &"three");
-            assert_eq!(current.pending(), &BTreeSet::from([3, 13]));
-
-            let exact = transaction(vec![StoreTransactionOp::ReplaceCheckpoint(checkpoint(
-                4, 8, 3, "three",
-            ))]);
-            let first = store.commit(exact.clone()).expect("exact latest retry");
-            assert_eq!(store.commit(exact).expect("same retry"), first);
-
-            let before = store.clone();
-            let conflict = transaction(vec![StoreTransactionOp::ReplaceCheckpoint(
-                TransactionCheckpoint::new(4, 8, 3, "conflict", [99]),
-            )]);
-            assert!(store.commit(conflict).is_err());
-            assert_eq!(store, before);
-        }
-    }
-
-    #[test]
-    fn append_checkpoint_and_outcome_share_one_commit_point() {
+    fn append_and_outbox_settlement_share_one_commit_point() {
         let mut store = recover_empty();
         store
             .commit(transaction(vec![
@@ -2329,42 +1985,37 @@ mod tests {
         let before = store.clone();
         let rejected = transaction(vec![
             StoreTransactionOp::Append(TransactionAppend::new(4, "boundary")),
-            StoreTransactionOp::ReplaceCheckpoint(checkpoint(3, 9, 6, "state")),
             StoreTransactionOp::SettleOutbox {
                 effect: 5,
-                outcome: "outcome",
                 observation: TransactionObservation::new(1, "conflict"),
             },
         ]);
         assert!(store.commit(rejected).is_err());
         assert_eq!(store, before);
         assert_eq!(store.record_digest(&4), None);
-        assert_eq!(store.checkpoint(&3), None);
-        assert_eq!(store.outcome(&5), None);
+        assert!(store.outbox(&5).is_some());
 
         let committed = transaction(vec![
             StoreTransactionOp::Append(TransactionAppend::new(4, "boundary")),
-            StoreTransactionOp::ReplaceCheckpoint(checkpoint(3, 9, 6, "state")),
             StoreTransactionOp::SettleOutbox {
                 effect: 5,
-                outcome: "outcome",
                 observation: TransactionObservation::new(2, "settled"),
             },
         ]);
-        store.commit(committed).expect("all three changes commit");
+        store.commit(committed).expect("both changes commit");
         assert_eq!(
             store.record_digest(&4),
             Some(TestSchema::record_digest(&"boundary"))
         );
+        assert_eq!(store.outbox(&5), None);
         assert_eq!(
-            store.checkpoint(&3).map(TransactionCheckpoint::at),
-            Some(&6)
+            store.observation_digest(&2),
+            Some(TestSchema::observation_digest(&"settled"))
         );
-        assert_eq!(store.outcome(&5), Some(&"outcome"));
     }
 
     #[test]
-    fn recovery_is_idempotent_and_decomposes_the_three_subjects() {
+    fn recovery_is_idempotent_and_decomposes_the_custody_subjects() {
         let mut store = recover_empty();
         store
             .commit(transaction(vec![
@@ -2389,18 +2040,15 @@ mod tests {
                     key: 8,
                     ticket: "ticket",
                 },
-                StoreTransactionOp::ReplaceCheckpoint(checkpoint(7, 11, 8, "current")),
-                StoreTransactionOp::ReplaceCheckpoint(checkpoint(9, 12, 10, "stale-owner")),
             ]))
-            .expect("open all three custody subjects");
+            .expect("open the custody subjects");
 
-        let owners = CheckpointOwners::try_new([(7, 11)]).expect("one current owner");
         let recovered = store
             .reopen()
-            .recover(&owners, |effect, _| {
-                Ok::<_, Infallible>(RecoveryTerminal::new(
-                    "terminal",
-                    TransactionObservation::new(100 + *effect, "terminal-observation"),
+            .recover(|effect, _| {
+                Ok::<_, Infallible>(TransactionObservation::new(
+                    100 + *effect,
+                    "terminal-observation",
                 ))
             })
             .expect("recovery succeeds");
@@ -2421,18 +2069,18 @@ mod tests {
                 .map(TransactionApproval::phase),
             Some(&TransactionApprovalPhase::Approved("ticket"))
         );
-        assert_eq!(recovered.plan().restore_checkpoints(), &[(7, 8)]);
-        assert_eq!(recovered.plan().withhold_checkpoints(), &[(9, 10)]);
         assert_eq!(recovered.store().outbox(&5), None);
-        assert_eq!(recovered.store().outcome(&5), Some(&"terminal"));
+        assert_eq!(
+            recovered.store().observation_digest(&105),
+            Some(TestSchema::observation_digest(&"terminal-observation"))
+        );
 
         let (once, _) = recovered.into_parts();
         let twice = once
             .clone()
             .reopen()
             .recover(
-                &owners,
-                |_, _| -> Result<RecoveryTerminal<TestSchema>, Infallible> {
+                |_, _| -> Result<TransactionObservation<TestSchema>, Infallible> {
                     panic!("a settled Submitted row cannot be terminalized twice")
                 },
             )
@@ -2461,13 +2109,13 @@ mod tests {
 
         let error = store
             .reopen()
-            .recover(&CheckpointOwners::default(), |effect, _| {
+            .recover(|effect, _| {
                 if *effect == 2 {
                     return Err("injected terminal materialization failure");
                 }
-                Ok(RecoveryTerminal::new(
-                    "terminal",
-                    TransactionObservation::new(100 + *effect, "terminal-observation"),
+                Ok(TransactionObservation::new(
+                    100 + *effect,
+                    "terminal-observation",
                 ))
             })
             .expect_err("second row aborts the whole recovery");
@@ -2482,18 +2130,22 @@ mod tests {
         let mut materialized = Vec::new();
         let recovered = error
             .into_recovering()
-            .recover(&CheckpointOwners::default(), |effect, _| {
+            .recover(|effect, _| {
                 materialized.push(*effect);
-                Ok::<_, Infallible>(RecoveryTerminal::new(
-                    "terminal",
-                    TransactionObservation::new(100 + *effect, "terminal-observation"),
+                Ok::<_, Infallible>(TransactionObservation::new(
+                    100 + *effect,
+                    "terminal-observation",
                 ))
             })
             .expect("retry sees both original submitted rows");
         assert_eq!(materialized, vec![1, 2]);
         assert_eq!(recovered.plan().terminal_outbox(), &[1, 2]);
-        assert_eq!(recovered.store().outcome(&1), Some(&"terminal"));
-        assert_eq!(recovered.store().outcome(&2), Some(&"terminal"));
+        for key in [101, 102] {
+            assert_eq!(
+                recovered.store().observation_digest(&key),
+                Some(TestSchema::observation_digest(&"terminal-observation"))
+            );
+        }
     }
 
     #[test]
@@ -2508,7 +2160,6 @@ mod tests {
         let base = recover_empty();
         let change = transaction(vec![
             StoreTransactionOp::Append(TransactionAppend::new(1, "record")),
-            StoreTransactionOp::ReplaceCheckpoint(checkpoint(3, 4, 5, "state")),
             StoreTransactionOp::OpenOutbox {
                 effect: 6,
                 request: "request",
@@ -2532,9 +2183,7 @@ mod tests {
             }
             let (mut reopened, _) = crashed
                 .reopen()
-                .recover(&CheckpointOwners::default(), |_, _| {
-                    Err::<RecoveryTerminal<TestSchema>, _>("no submitted row")
-                })
+                .recover(|_, _| Err::<TransactionObservation<TestSchema>, _>("no submitted row"))
                 .expect("recovery does not invent work")
                 .into_parts();
             let retried = reopened
@@ -2561,7 +2210,6 @@ mod tests {
             ]),
             transaction(vec![StoreTransactionOp::SettleOutbox {
                 effect: 7,
-                outcome: "success",
                 observation: TransactionObservation::new(12, "settled"),
             }]),
             transaction(vec![
@@ -2577,14 +2225,6 @@ mod tests {
             transaction(vec![StoreTransactionOp::SettleApproval {
                 key: 9,
                 observation: TransactionObservation::new(13, "approved"),
-            }]),
-            transaction(vec![StoreTransactionOp::ReplaceCheckpoint(checkpoint(
-                4, 5, 6, "state",
-            ))]),
-            transaction(vec![StoreTransactionOp::SettleCheckpoint {
-                actor: 4,
-                at: 6,
-                observation: TransactionObservation::new(14, "checkpointed"),
             }]),
             transaction(vec![StoreTransactionOp::Append(TransactionAppend::new(
                 2,

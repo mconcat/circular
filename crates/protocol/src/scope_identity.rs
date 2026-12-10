@@ -82,7 +82,6 @@ pub fn plan_actor_key_value(actor: &PlanActorKey) -> Value {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum AddressRef<I> {
     Absolute(I),
-    EpochLocal(I),
     Relative(I),
 }
 
@@ -91,7 +90,6 @@ impl<I> AddressRef<I> {
     pub fn to_value_with(&self, identity: impl FnOnce(&I) -> Value) -> Value {
         match self {
             Self::Absolute(value) => arm(1, identity(value)),
-            Self::EpochLocal(value) => arm(2, identity(value)),
             Self::Relative(value) => arm(3, identity(value)),
         }
     }
@@ -112,10 +110,9 @@ impl AddressContext {
         matches!(
             (self, address),
             (
-                Self::Mutation,
-                AddressRef::Absolute(_) | AddressRef::EpochLocal(_)
-            ) | (Self::AcceptedHistory, AddressRef::Absolute(_))
-                | (Self::AuthoringSnapshot, AddressRef::Relative(_))
+                Self::Mutation | Self::AcceptedHistory,
+                AddressRef::Absolute(_)
+            ) | (Self::AuthoringSnapshot, AddressRef::Relative(_))
         )
     }
 }
@@ -182,7 +179,6 @@ pub(crate) fn decode_address<I>(
     };
     match tag {
         1 => Ok(AddressRef::Absolute(identity)),
-        2 => Ok(AddressRef::EpochLocal(identity)),
         3 => Ok(AddressRef::Relative(identity)),
         other => Err(PayloadRejection::UnknownArm { tag: other }),
     }
@@ -406,5 +402,151 @@ mod actor_local_tests {
             crate::boundary_port::decode_boundary_actor_key(synth_wire),
             Ok(synth)
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use circular_core::{Boundary, Ceilings, encode};
+
+    const CEILINGS: Ceilings = Ceilings::for_boundary(Boundary::Wire);
+
+    fn segments(names: &[&str]) -> Value {
+        Value::Array(
+            names
+                .iter()
+                .map(|name| Value::Array(vec![Value::Int(1), Value::String((*name).to_owned())]))
+                .collect(),
+        )
+    }
+
+    #[test]
+    fn generated_scope_identities_round_trip_canonically() {
+        for seed in 0_u64..64 {
+            let identity = (0..seed % 8)
+                .map(|i| {
+                    let n = seed.wrapping_mul(0x9e3779b97f4a7c15).rotate_left(i as u32);
+                    let kind = (seed / 8 + i) % 4;
+                    if kind == 0 {
+                        return ScopeSegment::Child(format!("child{n}"));
+                    }
+                    ScopeSegment::Instance {
+                        of: format!("worker{i}"),
+                        key: InstanceKey::Scalar(match kind {
+                            1 => ScalarKey::Int(n as i64),
+                            2 => ScalarKey::Text(format!("Ω{n}")),
+                            _ => ScalarKey::Bool(n & 8 == 0),
+                        }),
+                    }
+                })
+                .collect::<Vec<_>>();
+            let context = format!("seed={seed} input={identity:?}");
+            let value = scope_identity_value(&identity);
+            let bytes = encode(&value, CEILINGS).expect(&context);
+            let decoded = decode_scope_identity(value).expect(&context);
+            assert_eq!(decoded, identity, "{context}");
+            assert_eq!(
+                encode(&scope_identity_value(&decoded), CEILINGS),
+                Ok(bytes),
+                "{context}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_two_address_arms_open_by_their_tags() {
+        let one = vec![ScopeSegment::Child("a".to_owned())];
+        for (tag, expected) in [
+            (1, AddressRef::Absolute(one.clone())),
+            (3, AddressRef::Relative(one.clone())),
+        ] {
+            assert_eq!(
+                decode_scope_address(arm(tag, &["a"])).expect("opens"),
+                expected
+            );
+        }
+    }
+
+    fn arm(tag: i64, names: &[&str]) -> Value {
+        Value::Array(vec![Value::Int(tag), segments(names)])
+    }
+
+    #[test]
+    fn a_nested_scope_keeps_its_segments() {
+        let decoded = decode_scope_address(arm(1, &["outer", "inner"])).expect("opens");
+        assert_eq!(
+            decoded,
+            AddressRef::Absolute(vec![
+                ScopeSegment::Child("outer".to_owned()),
+                ScopeSegment::Child("inner".to_owned()),
+            ])
+        );
+    }
+
+    #[test]
+    fn segment_order_is_the_hierarchy() {
+        let forward = decode_scope_address(arm(1, &["a", "b"])).expect("opens");
+        let backward = decode_scope_address(arm(1, &["b", "a"])).expect("opens");
+        assert_ne!(forward, backward, "sorting merges the two scopes into one");
+    }
+
+    #[test]
+    fn a_segment_name_must_be_text() {
+        let value = Value::Array(vec![
+            Value::Int(1),
+            Value::Array(vec![Value::Array(vec![
+                Value::Int(1),
+                Value::bytes(b"a".to_vec()),
+            ])]),
+        ]);
+        assert_eq!(
+            decode_scope_address(value),
+            Err(PayloadRejection::WrongCarrier { key: "segment" })
+        );
+    }
+
+    #[test]
+    fn an_instance_segment_carries_a_scalar_key() {
+        let value = Value::Array(vec![
+            Value::Int(1),
+            Value::Array(vec![Value::Array(vec![
+                Value::Int(2),
+                Value::String("grid".to_owned()),
+                Value::Int(7),
+            ])]),
+        ]);
+        assert_eq!(
+            decode_scope_address(value).expect("opens"),
+            AddressRef::Absolute(vec![ScopeSegment::Instance {
+                of: "grid".to_owned(),
+                key: InstanceKey::Scalar(ScalarKey::Int(7)),
+            }])
+        );
+    }
+
+    #[test]
+    fn each_context_admits_its_arm() {
+        let arms = [(1, "absolute"), (3, "relative")];
+        let expected = [
+            (AddressContext::Mutation, [true, false]),
+            (AddressContext::AcceptedHistory, [true, false]),
+            (AddressContext::AuthoringSnapshot, [false, true]),
+        ];
+        for (context, admits) in expected {
+            for ((tag, name), admitted) in arms.iter().zip(admits) {
+                let address = decode_scope_address(arm(*tag, &["a"])).expect("opens");
+                assert_eq!(
+                    context.admits(&address),
+                    admitted,
+                    "{context:?} {} {name}",
+                    if admitted {
+                        "must accept"
+                    } else {
+                        "must refuse"
+                    }
+                );
+            }
+        }
     }
 }

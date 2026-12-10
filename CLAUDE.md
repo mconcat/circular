@@ -1,14 +1,13 @@
 # Circular
 
-**[AGENTS.md](AGENTS.md) is how you author a pipeline here. Read it.** This file is a
-short pointer to those authoring instructions.
+**[AGENTS.md](AGENTS.md) explains how to author a Circular pipeline. Read it.**
 
-It covers the execution model you have to hold before writing code (active actors running
-as tasks, no end, branching by fan-out and filter, transforms belonging to the destination inlet,
-ordinary cycles, the journal as the authority), what you are connected to, binding an agent
-harness, authoring with two worked examples, deploying, observing, pausing and replaying,
-the limits you work under, and the models that most often mislead someone arriving from a
-workflow engine.
+Before writing code, learn the execution model in [AGENTS.md](AGENTS.md). Active actors run as
+tasks, pipelines have no built-in end, branches use fan-out and filters, transforms belong to
+the destination inlet, cycles are allowed, and the journal defines the current state. The guide
+also covers connections, harness binding, two worked authoring examples, deployment,
+observation, pause and replay, operating limits, and assumptions from workflow engines that do
+not apply here.
 
-If a human is setting the machine up rather than authoring, [README.md](README.md) and
-[QUICKSTART.md](QUICKSTART.md) are theirs.
+For help setting up the machine, the user can consult [README.md](README.md) and
+[QUICKSTART.md](QUICKSTART.md).

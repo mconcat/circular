@@ -1,23 +1,23 @@
 import type { CircularValue } from "./index.js";
 
-/** A refusal while building a session-establishment value. */
+/** An error raised when building a session-establishment value. */
 export declare class EstablishmentValueError extends Error {
-  /** Names the exact refusal. */
+  /** The code identifying the reason for the error. */
   readonly code: string;
 }
 
-/** The transport trust grades; all are argument-free. */
+/** Numeric tags for transport trust grades. These grades take no arguments. */
 export declare const TRANSPORT_TRUST_TAGS: Readonly<Record<string, number>>;
 
-/** One session role's assigned tag and the argument its arm carries, if any. */
+/** The tag assigned to a session role and the name of its argument, if any. */
 export interface SessionRoleArm {
-  /** The integer that names this arm. */
+  /** The integer tag for this role. */
   readonly tag: number;
   /** The argument's published name, or `null` for an argument-free arm. */
   readonly argument: string | null;
 }
 
-/** The session roles with their argument order. */
+/** Maps each session role to its tag and identifies its argument, if it takes one. */
 export declare const SESSION_ROLE_ARMS: Readonly<Record<string, SessionRoleArm>>;
 
 /** Scope segment arms: a named segment and an instance segment. */
@@ -29,13 +29,13 @@ export declare function canonicalValueSequence(
   resourceCeilings: unknown,
 ): readonly CircularValue[];
 
-/** The value of one session role: the tag alone, or a sequence whose head is the tag. */
+/** Encodes a session role as its tag alone or as a sequence beginning with the tag. */
 export declare function sessionRoleValue(role: string, argument?: CircularValue): CircularValue;
 
 /** The value of one transport trust grade. */
 export declare function transportTrustValue(grade: string): CircularValue;
 
-/** A scope identity: an ordered sequence of segments, never sorted. */
+/** Encodes a scope identity with its segments in the order supplied. */
 export declare function scopeIdentityValue(
   segments: readonly unknown[],
 ): readonly CircularValue[];
@@ -46,7 +46,7 @@ export declare function scopeSegmentValue(segment: unknown): CircularValue;
 /** Reads a scope identity back into segments; the inverse of `scopeIdentityValue`. */
 export declare function scopeIdentityFromValue(value: unknown): readonly unknown[];
 
-/** A plan actor key: the product of a scope and a local name, with no arm tag of its own. */
+/** Encodes a plan actor key as a scope and a local name, with no separate tag. */
 export declare function actorIdentityValue(key: unknown): CircularValue;
 
 /** Reads a plan actor key back; the inverse of `actorIdentityValue`. */

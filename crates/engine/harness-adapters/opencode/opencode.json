@@ -1,0 +1,3 @@
+{
+  "mcp": {"circular": {"type": "local", "command": {mcp}}}
+}

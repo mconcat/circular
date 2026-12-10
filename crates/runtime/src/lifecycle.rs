@@ -89,6 +89,43 @@ impl<V> ActorRestoreError<V> {
     }
 }
 
+/// Internal checkpoint encoding failures retain their typed cause; no wire representation.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum ActorCheckpointError {
+    Value(circular_core::CodecError),
+    PayloadShape(circular_protocol::port_type::PortTypeCodecError),
+}
+
+impl From<circular_core::CodecError> for ActorCheckpointError {
+    fn from(error: circular_core::CodecError) -> Self {
+        Self::Value(error)
+    }
+}
+
+impl From<circular_protocol::port_type::PortTypeCodecError> for ActorCheckpointError {
+    fn from(error: circular_protocol::port_type::PortTypeCodecError) -> Self {
+        Self::PayloadShape(error)
+    }
+}
+
+impl std::fmt::Display for ActorCheckpointError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Value(error) => write!(formatter, "checkpoint value: {error}"),
+            Self::PayloadShape(error) => write!(formatter, "checkpoint payload shape: {error}"),
+        }
+    }
+}
+
+impl std::error::Error for ActorCheckpointError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Value(error) => Some(error),
+            Self::PayloadShape(error) => Some(error),
+        }
+    }
+}
+
 pub trait EditableActor {
     type StateVersion: Clone;
     type EffectId: Clone + Ord;
@@ -106,26 +143,56 @@ pub trait EditableActor {
         None
     }
 
-    /// The container's absorbed idle TTL and current correlation, for its cell owner.
-    fn instance_expiry(&self, _intent: &crate::InstanceIntent) -> Option<crate::ScheduleSpec> {
-        None
-    }
+    /// Fold the recorded interrupt before admitting another input to this incarnation.
+    fn on_force_pause(&mut self) {}
 
     /// Owned cells that must retire when this container's key meaning changes.
     fn instance_retirements(&self) -> Vec<crate::InstanceIntent> {
         Vec::new()
     }
 
-    fn checkpoint(&self) -> Option<ActorState<Self::StateVersion>> {
+    /// Whether this incarnation has released its owned resources after Closing.
+    /// An error is a terminal close failure, recorded by the actor's outcome
+    /// turn. Replacement may proceed; retirement must not claim successful release.
+    fn close_status(&self) -> Result<bool, crate::EffectFailure> {
+        Ok(true)
+    }
+
+    fn waiting(
+        &self,
+    ) -> Option<(
+        circular_protocol::actor_events::ActorHealthReason,
+        circular_core::RecordedInstant,
+    )> {
         None
     }
 
-    /// Disposable caches may skip an encoding failure. State hand-over keeps the
-    /// existing `checkpoint` contract; `Ok(None)` still means no available codec.
+    /// Questions this actor sent and has not yet folded an answer for: the question bytes,
+    /// when it was asked, and the name this actor's own input gives the answer (an agent's
+    /// captured program path).
+    fn unanswered(&self) -> Vec<(Box<[u8]>, circular_core::RecordedInstant, String)> {
+        Vec::new()
+    }
+
+    /// Move the share that belongs to the actor rather than to this incarnation (an agent's
+    /// unanswered questions and the inputs they owe) into `to`, the incarnation that follows.
+    /// The kernel calls it at replacement and after a retiring incarnation's turn, between two
+    /// incarnations of the same actor in one task, and never opens the share. It moves, so this
+    /// incarnation holds none of it afterwards. True when something moved. A `to` of another
+    /// kind receives nothing. The default moves nothing.
+    fn hand_over(&mut self, _to: &mut Self) -> bool
+    where
+        Self: Sized,
+    {
+        false
+    }
+
+    /// Encode owned state for snapshots. Encoding failure is
+    /// an error; `Ok(None)` means no available checkpoint (or no state, if stateless).
     fn try_checkpoint(
         &self,
-    ) -> Result<Option<ActorState<Self::StateVersion>>, circular_core::CodecError> {
-        Ok(self.checkpoint())
+    ) -> Result<Option<ActorState<Self::StateVersion>>, ActorCheckpointError> {
+        Ok(None)
     }
 
     fn stateless(&self) -> bool {

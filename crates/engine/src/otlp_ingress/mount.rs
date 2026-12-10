@@ -19,11 +19,12 @@ impl OtlpMount {
         custody_directory: &Path,
         delivery: impl FnMut(OtlpSignal, &str, &[u8]) -> OtlpDelivery + Send + 'static,
         fallen: impl Fn(RegistrationFailure) + Send + Sync + 'static,
+        diagnostics: crate::diagnostics::Diagnostics,
     ) -> Result<Self, RegistrationFailure> {
         let config = OtlpConfig::from_value(config).map_err(|error| {
             RegistrationFailure::new(source::LISTEN_REJECTED, format!("ConfigRejected: {error}"))
         })?;
-        let state = OtlpStateStore::create_empty(custody_directory)
+        let state = OtlpStateStore::create_empty(custody_directory, diagnostics)
             .map_err(|message| RegistrationFailure::new(source::CUSTODY_UNAVAILABLE, message))?;
         OtlpEdge::start_with_delivery(config.listen(), state, delivery, fallen)
             .map(|edge| Self { edge })
@@ -35,11 +36,12 @@ impl OtlpMount {
         custody_directory: &Path,
         delivery: impl FnMut(OtlpSignal, &str, &[u8]) -> OtlpDelivery + Send + 'static,
         fallen: impl Fn(RegistrationFailure) + Send + Sync + 'static,
+        diagnostics: crate::diagnostics::Diagnostics,
     ) -> Result<Self, RegistrationFailure> {
         let config = OtlpConfig::from_value(config).map_err(|error| {
             RegistrationFailure::new(source::LISTEN_REJECTED, format!("ConfigRejected: {error}"))
         })?;
-        let state = OtlpStateStore::open(custody_directory)
+        let state = OtlpStateStore::open(custody_directory, diagnostics)
             .map_err(|message| RegistrationFailure::new(source::CUSTODY_UNAVAILABLE, message))?;
         OtlpEdge::start_with_delivery(config.listen(), state, delivery, fallen)
             .map(|edge| Self { edge })
@@ -69,6 +71,7 @@ mod tests {
                 Path::new("/unopened-otlp-test-state"),
                 |_, _, _| panic!("invalid mount delivered"),
                 |_| {},
+                Default::default(),
             );
             match result {
                 Err(failure) => {

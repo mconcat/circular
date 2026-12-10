@@ -1,68 +1,29 @@
 # The `circular` CLI component
 
 You may be reading this from inside an installation, at
-`<prefix>/src/sdk/typescript/INSTALL.md`. **You did not install this package on its
-own.** The whole installation — the daemon, the desktop app and this CLI in the source tree it
-came with — is placed in one step by `scripts/install.sh`, the one-line installer; `<prefix>/src/QUICKSTART.md`
-is the walkthrough from there to a running, observable pipeline. This file says what this one
-component is and is not.
+`<prefix>/src/sdk/typescript/INSTALL.md`. The one-line installer (`scripts/install.sh`) installs the daemon, the desktop app and this CLI together. It keeps the CLI in its source tree. Follow `<prefix>/src/QUICKSTART.md` to run a pipeline and observe it.
 
-This package is the **command line only**: `circular chat`, `circular edit`, `circular daemon`, `circular doctor`, `circular bugreport`, `circular version`, `circular harness`, `circular template` (see `circular --help`).
+This package provides the `circular` command line. Run `circular --help` for its commands.
 The daemon binary (`circular-daemon`) is a separate build product installed by the same installer, not
-by this package. Nothing here talks to a daemon at install time. The installer runs `npm ci`
-here with the Node.js 22.12 or newer on `PATH`; the installed `circular` command then runs this
-directory's `circular.mjs` on the Node runtime inside the `Circular.app` in `<prefix>/bin`
-(`scripts/circular-launcher.sh`).
-
-Everything below the requirements table is the **contributor** view: how this component's tarball
-is produced and checked from a source checkout. A beta user needs none of it.
+by this package. Installing the CLI does not contact a daemon. The installer runs `npm ci` in this directory using Node.js 22.12 or newer from `PATH`. After installation, `circular` runs this directory's `circular.mjs` using the Node runtime in `<prefix>/bin/Circular.app` (`scripts/circular-launcher.sh`).
 
 ## Requirements
 
 | What | Value | Why |
 |---|---|---|
-| Node.js | `>= 22` (`engines.node`) | the launcher uses `import.meta.dirname`; the SDK is plain ES modules, no build step |
-| npm | 10 or newer (ships with Node.js 22) | `bundleDependencies` are read from the tarball during a standalone CLI install |
-| network | none for a standalone CLI install from a local tarball | every `@circular/*` package and `typescript` are bundled inside the tarball |
-
-## The artifact
-
-One tarball, produced from the SDK workspace:
-
-```sh
-cd sdk/typescript
-npm run pack:cli            # prepack writes build-info.json (version + git commit); tarball lands in dist/
-ls dist/circular-cli-*.tgz
-```
-
-The tarball carries `circular.mjs`, the `attach` launcher, the three shipped templates, and
-`node_modules/` with the seven `@circular/*` workspace packages plus `typescript` bundled. Test files,
-contracts, probes and reviews are not in it — the package's `files` allowlist decides that.
-
-## Installing the CLI component on its own (contributors)
-
-```sh
-npm install -g ./circular-cli-<version>.tgz        # or: npm install -g --prefix <dir> ./circular-cli-<version>.tgz
-circular --version                                # → circular <version> (<git sha>)
-circular --help
-```
-
-`--version` prints the package version and the git commit the tarball was packed from
-(`<sha>-dirty` when the tree had uncommitted changes). A development checkout without
-`build-info.json` asks git for the tree it runs from.
+| Node.js | `>= 22` (`engines.node`) | CLI modules use `import.meta.dirname`. The app installer requires Node.js 22.12 or later. |
 
 ## Verifying an install
 
 ```sh
 circular --version | grep -E '^circular [0-9]'    # exit 0
-circular chat --help
 circular edit --help
 ```
 
 ## What this package does not do
 
-- It does not install or start `circular-daemon`; `circular chat --state <dir>` expects a state
-  directory a running daemon has claimed.
-- It does not publish to the npm registry (`private: true` for now); the tarball is the distribution
-  unit until a registry decision is made.
-- It does not decide product behavior from environment variables.
+- Installing this package does not start the daemon. `circular edit --state <dir> --pipeline <hex>`
+  opens a session for one pipeline of a running daemon. `circular pipeline list --state <dir>`
+  lists its pipelines. `circular pipeline create --state <dir>` creates one and prints its ProjectId.
+- It does not publish to the npm registry (`private: true`).
+- The CLI does not read product settings from environment variables.

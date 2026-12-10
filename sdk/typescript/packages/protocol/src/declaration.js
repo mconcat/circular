@@ -1,3 +1,4 @@
+import { diagnosticValue } from "./internal/diagnostic-value.js";
 import {
   annotationDeclarationFromValue,
   annotationDeclarationValue,
@@ -22,14 +23,14 @@ import {
   declarationAddressFromValue,
   declarationAddressValue,
 } from "./declaration-address.js";
-import { scopeIdentityFromValue } from "./establishment.js";
-import { rejectionFromValue } from "./internal/result-values.js";
+import { scopeIdentityFromValue, scopeIdentityValue } from "./establishment.js";
+import { recordsCursorFromValue } from "./internal/record-values.js";
+import { commandResultFromValue } from "./internal/result-values.js";
+import { ContentKind, DeclarationCommand } from "./internal/closed-tables.js";
+import { EDIT_CONTENT, editCommandsFromValue, editCommandsValue } from "./internal/edit-commands.js";
 
 const FIELDS = Object.freeze({
-  BeginEpoch: ["commit_id", "expected_environment", "expected_revision", "scope"],
-  ValidateEpoch: ["epoch"],
-  CommitEpoch: ["epoch"],
-  AbortEpoch: ["epoch"],
+  Edit: ["commands", "commit_id", "expected_environment", "scope"],
   UpsertActor: ["declaration", "actor"],
   RetireActor: ["actor"],
   UpsertEdge: ["declaration", "edge"],
@@ -47,6 +48,8 @@ const FIELDS = Object.freeze({
   SetFlags: ["flags", "actor"],
   ReplaceAuthoringEnvironment: ["replacement"],
 });
+/** Fields an arm may omit: an edit without `expected_revision` carries no precondition. */
+const OPTIONAL = Object.freeze({ Edit: ["expected_revision"] });
 
 function fail(code, message) {
   const error = new TypeError(`${code}: ${message}`);
@@ -104,16 +107,16 @@ function revisionTransitionFromValue(value) {
   });
 }
 
-/** Reads the durable physical metadata shared by CommitEpoch and authoring-commits. */
+/** Reads the durable physical metadata an accepted Edit answers and authoring-commits carries. */
 export function acceptedCommitMetadataFromValue(value) {
   exactKeys(value, [
     "after_environment", "before_environment", "cursor", "revisions", "target_scope",
   ], "COMMIT_METADATA");
   if (typeof value.cursor !== "bigint" || value.cursor < 0n || !Array.isArray(value.revisions)) {
-    fail("COMMIT_METADATA", "cursor is non-negative Int and revisions is an Array");
+    fail("COMMIT_METADATA", "cursor must be a non-negative Int and revisions must be an Array");
   }
   const transitions = value.revisions.map(revisionTransitionFromValue);
-  if (transitions.length === 0) fail("COMMIT_METADATA", "revisions is non-empty");
+  if (transitions.length === 0) fail("COMMIT_METADATA", "revisions must contain at least one entry");
   const revisions = new Map();
   for (const transition of transitions) {
     const keyBytes = JSON.stringify(transition.scope, (_key, item) => (
@@ -122,7 +125,7 @@ export function acceptedCommitMetadataFromValue(value) {
     if ([...revisions.keys()].some((scope) => JSON.stringify(scope, (_key, item) => (
       typeof item === "bigint" ? `${item}n` : item
     )) === keyBytes)) {
-      fail("COMMIT_METADATA", "revisions repeats a scope");
+      fail("COMMIT_METADATA", "duplicate scope in revisions");
     }
     revisions.set(transition.scope, Object.freeze({
       authoringBefore: transition.authoringBefore,
@@ -141,42 +144,44 @@ export function acceptedCommitMetadataFromValue(value) {
 }
 
 const RECONSTRUCTIVE_KINDS = Object.freeze([
-  "UpsertTemplate", "UpsertScope", "UpsertActor", "UpsertEdge", "UpsertExportMount", "UpsertAnnotation", "SetPresentation",
+  "UpsertTemplate", "UpsertScope", "UpsertActor", "UpsertEdge", "UpsertExportMount", "UpsertAnnotation", "SetPresentation", "SetFlags",
 ]);
 const DELTA_ROWS = new Set([
   ...RECONSTRUCTIVE_KINDS,
   "RetireTemplate", "RetireScope", "RetireActor", "RetireEdge", "RetireExportMount", "RetireAnnotation",
 ]);
 
-/** Reads one accepted semantic epoch emitted by the lossless authoring feed. */
+function readKind(value, subject, code) {
+  const kind = value?.kind;
+  if (typeof kind === "string") return kind;
+  if (!("kind" in Object(value))) fail(code, `${subject} has no kind`);
+  fail(code, `${subject} kind must be a string`);
+}
+
+/**
+ * Reads one accepted edit emitted by the lossless authoring feed: the request key, the accepted
+ * commands with absolute addresses, the commit metadata and the delta rows.
+ */
 export function authoringCommitFrameFromValue(value) {
-  exactKeys(value, ["delta", "epoch", "metadata"], "AUTHORING_COMMIT_FRAME");
-  exactKeys(value.epoch, ["begin", "content", "terminal"], "AUTHORING_COMMIT_EPOCH");
+  exactKeys(value, ["delta", "edit", "metadata"], "AUTHORING_COMMIT_FRAME");
+  exactKeys(value.edit, ["commands", "commit_id"], "AUTHORING_COMMIT_EDIT");
   if (!Array.isArray(value.delta)) fail("AUTHORING_COMMIT_FRAME", "delta is an Array");
-  if (!Array.isArray(value.epoch.content)) {
-    fail("AUTHORING_COMMIT_EPOCH", "content is an Array");
-  }
-  const begin = declarationCommandFromValue("BeginEpoch", value.epoch.begin, {
-    context: "acceptedHistory", includesKind: true,
-  });
-  const content = value.epoch.content.map((command) => {
-    if (typeof command?.kind !== "string") fail("AUTHORING_COMMIT_EPOCH", "content kind is absent");
-    return declarationCommandFromValue(command.kind, command, {
+  if (!Array.isArray(value.edit.commands)) fail("AUTHORING_COMMIT_EDIT", "commands must be an Array");
+  const commands = value.edit.commands.map((command) => {
+    const kind = readKind(command, "command", "AUTHORING_COMMIT_EDIT");
+    return readDeclarationCommand(kind, command, {
       context: "acceptedHistory", includesKind: true,
-    });
-  });
-  const terminal = declarationCommandFromValue("CommitEpoch", value.epoch.terminal, {
-    context: "acceptedHistory", includesKind: true,
+    }, ContentKind);
   });
   const delta = value.delta.map((row) => {
-    if (typeof row?.kind !== "string") fail("AUTHORING_COMMIT_FRAME", "delta row kind is absent");
-    if (!DELTA_ROWS.has(row.kind)) fail("AUTHORING_COMMIT_FRAME", `${row.kind} is not a delta row`);
-    return declarationCommandFromValue(row.kind, row, {
+    const kind = readKind(row, "delta row", "AUTHORING_COMMIT_FRAME");
+    if (!DELTA_ROWS.has(kind)) fail("AUTHORING_COMMIT_FRAME", `${kind} is not a delta row`);
+    return declarationCommandFromValue(kind, row, {
       context: "acceptedHistory", includesKind: true,
     });
   });
   return Object.freeze({
-    epoch: Object.freeze({ begin, content: Object.freeze(content), terminal }),
+    edit: Object.freeze({ commitId: assertBytes(value.edit.commit_id, "commit_id"), commands: Object.freeze(commands) }),
     metadata: acceptedCommitMetadataFromValue(value.metadata),
     delta: Object.freeze(delta),
   });
@@ -191,8 +196,9 @@ function exactObject(value, arm, includesKind) {
   for (const key of expected) {
     if (!(key in value)) fail("DECLARATION_FIELD_MISSING", `${arm}.${key} is absent`);
   }
+  const optional = OPTIONAL[arm] ?? [];
   for (const key of Object.keys(value)) {
-    if (!expected.has(key)) fail("DECLARATION_FIELD_UNKNOWN", `${arm}.${key} is not published`);
+    if (!expected.has(key) && !optional.includes(key)) fail("DECLARATION_FIELD_UNKNOWN", `${arm}.${key} is not published`);
   }
 }
 
@@ -201,18 +207,16 @@ export function declarationPayloadValue(command, options = {}) {
   const context = options.context ?? "mutation";
   const includeKind = options.includeKind === true;
   const arm = command?.kind;
-  if (!(arm in FIELDS)) fail("DECLARATION_ARM", `${String(arm)} is not a declaration arm`);
+  if (!DeclarationCommand.includes(arm)) fail("DECLARATION_ARM", `${diagnosticValue(arm)} is not a declaration arm`);
   let payload;
   switch (arm) {
-    case "BeginEpoch": payload = {
+    case "Edit": payload = {
+      commands: editCommandsValue(command.commands, (content) => declarationPayloadValue(content, { context })),
       commit_id: assertBytes(command.commitId, "commitId"),
       expected_environment: authoringEnvironmentValue(command.expectedEnvironment),
-      expected_revision: revisionValue(command.expectedRevision),
-      scope: declarationAddressValue(command.scope, "scope", context),
+      ...(command.expectedRevision === undefined ? {} : { expected_revision: revisionValue(command.expectedRevision) }),
+      scope: scopeIdentityValue(command.scope),
     }; break;
-    case "ValidateEpoch":
-    case "CommitEpoch":
-    case "AbortEpoch": payload = { epoch: assertBytes(command.epoch, "epoch") }; break;
     case "UpsertActor": payload = {
       declaration: actorDeclarationValue(command.declaration),
       actor: declarationAddressValue(command.actor, "actor", context),
@@ -225,7 +229,7 @@ export function declarationPayloadValue(command, options = {}) {
     case "RetireEdge": payload = { edge: declarationAddressValue(command.edge, "edge", context) }; break;
     case "UpsertTemplate": {
       exactObject(command, "UpsertTemplate", true);
-      if (typeof command.name !== "string" || !Array.isArray(command.commands)) fail("DECLARATION_PAYLOAD", "Template requires name text and commands Array");
+      if (typeof command.name !== "string" || !Array.isArray(command.commands)) fail("DECLARATION_PAYLOAD", "Template requires a text name and an Array of commands");
       const commands = command.commands.map(item => {
         const value = declarationPayloadValue(item, { context: "snapshot", includeKind: true });
         reconstructiveCommandFromValue(value);
@@ -264,9 +268,6 @@ export function declarationPayloadValue(command, options = {}) {
       flags: actorFlagsValue(command.flags),
       actor: declarationAddressValue(command.actor, "actor", context),
     }; break;
-    case "ReplaceAuthoringEnvironment": payload = {
-      replacement: authoringEnvironmentValue(command.replacement),
-    }; break;
     default: return fail("DECLARATION_ARM", `${String(arm)} is not implemented`);
   }
   if (arm === "UpsertEdge" && context === "mutation"
@@ -278,23 +279,27 @@ export function declarationPayloadValue(command, options = {}) {
 
 /** Reads a physical payload or self-describing snapshot item into the public command union. */
 export function declarationCommandFromValue(arm, value, options = {}) {
+  return readDeclarationCommand(arm, value, options, DeclarationCommand);
+}
+
+function readDeclarationCommand(arm, value, options, vocabulary) {
   const context = options.context ?? "mutation";
   const includesKind = options.includesKind === true;
+  if (!vocabulary.includes(arm)) fail("DECLARATION_ARM", `${diagnosticValue(arm)} is not a declaration arm`);
   exactObject(value, arm, includesKind);
   if (includesKind && value.kind !== arm) {
-    fail("DECLARATION_KIND_MISMATCH", `item says ${String(value.kind)}, expected ${arm}`);
+    fail("DECLARATION_KIND_MISMATCH", `item says ${diagnosticValue(value.kind)}, expected ${diagnosticValue(arm)}`);
   }
   switch (arm) {
-    case "BeginEpoch": return Object.freeze({
+    case "Edit": return Object.freeze({
       kind: arm,
+      scope: Object.freeze(scopeIdentityFromValue(value.scope)),
       commitId: value.commit_id,
+      ...(Object.hasOwn(value, "expected_revision") ? { expectedRevision: revisionFromValue(value.expected_revision) } : {}),
       expectedEnvironment: authoringEnvironmentFromValue(value.expected_environment),
-      expectedRevision: revisionFromValue(value.expected_revision),
-      scope: declarationAddressFromValue(value.scope, "scope", context),
+      commands: Object.freeze(editCommandsFromValue(value.commands, (verb, payload) => (
+        readDeclarationCommand(verb, payload, { context }, EDIT_CONTENT)))),
     });
-    case "ValidateEpoch":
-    case "CommitEpoch":
-    case "AbortEpoch": return Object.freeze({ kind: arm, epoch: value.epoch });
     case "UpsertActor": return Object.freeze({
       kind: arm,
       declaration: actorDeclarationFromValue(value.declaration),
@@ -308,7 +313,7 @@ export function declarationCommandFromValue(arm, value, options = {}) {
     });
     case "RetireEdge": return Object.freeze({ kind: arm, edge: declarationAddressFromValue(value.edge, "edge", context) });
     case "UpsertTemplate":
-      if (typeof value.name !== "string" || !Array.isArray(value.commands)) fail("DECLARATION_PAYLOAD", "Template requires name text and commands Array");
+      if (typeof value.name !== "string" || !Array.isArray(value.commands)) fail("DECLARATION_PAYLOAD", "Template requires a text name and an Array of commands");
       return Object.freeze({ kind: arm, name: value.name, commands: Object.freeze(value.commands.map(reconstructiveCommandFromValue)) });
     case "RetireTemplate":
       if (typeof value.name !== "string") fail("DECLARATION_PAYLOAD", "Template name is text");
@@ -357,27 +362,23 @@ export function declarationCommandFromValue(arm, value, options = {}) {
 }
 
 export function reconstructiveCommandFromValue(value) {
-  if (typeof value?.kind !== "string") fail("DECLARATION_KIND_MISSING", "snapshot item has no kind");
-  if (!RECONSTRUCTIVE_KINDS.includes(value.kind)) fail("DECLARATION_NOT_RECONSTRUCTIVE", `${value.kind} is not reconstructive`);
-  return declarationCommandFromValue(value.kind, value, { context: "snapshot", includesKind: true });
+  const kind = readKind(value, "snapshot item", "DECLARATION_KIND_MISSING");
+  if (!RECONSTRUCTIVE_KINDS.includes(kind)) fail("DECLARATION_NOT_RECONSTRUCTIVE", `${kind} is not reconstructive`);
+  return declarationCommandFromValue(kind, value, { context: "snapshot", includesKind: true });
+}
+
+function editAnswerMetadataFromValue(value) {
+  if (!Object.hasOwn(value ?? {}, "records_cursor")) fail("COMMIT_METADATA", "records_cursor is absent");
+  const { records_cursor, ...commit } = value;
+  return Object.freeze({
+    ...acceptedCommitMetadataFromValue(commit),
+    recordsCursor: recordsCursorFromValue(records_cursor),
+  });
 }
 
 /** Reads the Declaration partition's one physical CommandResult sum. */
 export function declarationResultFromValue(value, requestKind) {
-  let fact;
-  if (value === 1n) fact = undefined;
-  else if (Array.isArray(value) && value.length === 2 && value[0] === 1n) fact = value[1];
-  else if (Array.isArray(value) && value.length === 2 && value[0] === 2n) {
-    return rejectionFromValue(value[1]);
-  } else {
-    fail("COMMAND_RESULT_SHAPE", "CommandResult is Accepted or Rejected");
-  }
-  const accepted = requestKind === "BeginEpoch"
-    ? Object.freeze({ epoch: fact })
-    : requestKind === "CommitEpoch"
-      ? Object.freeze({ metadata: acceptedCommitMetadataFromValue(fact) })
-      : fact;
-  return Object.freeze({ status: "accepted", value: accepted });
+  return commandResultFromValue(value, requestKind === "Edit" ? editAnswerMetadataFromValue : undefined);
 }
 
 export { declarationAddressValue, declarationAddressFromValue };

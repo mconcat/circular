@@ -3,9 +3,10 @@ use std::sync::Arc;
 
 use circular_actors::{CompiledDecoder, ParseConfig, ProductPayload};
 use circular_expr::snippet::Snippet;
-use circular_plan::{EdgeId, PreprocessChain, PreprocessKind};
+use circular_plan::{EdgeId, PreprocessChain, PreprocessKind, PreprocessStep};
 use circular_runtime::ProcessingCause;
 
+use crate::authoring_assembly::rejection::ConfigFault;
 use crate::run_graph::GraphError;
 
 #[derive(Debug)]
@@ -15,13 +16,45 @@ pub enum CompiledStep {
     Bang,
     Parse(ParseConfig, CompiledDecoder),
     Flatten(circular_actors::flatten::FlattenConfig),
+    Encode(circular_actors::encode_config::EncodeConfig),
 }
 
 impl CompiledStep {
+    pub(crate) fn compile(step: &PreprocessStep) -> Result<Self, ConfigFault> {
+        let value = crate::activation_config::fold_preprocess_config(step.config())
+            .map_err(ConfigFault::PreprocessFold)?;
+        Ok(match step.kind() {
+            PreprocessKind::Map => {
+                Self::Map(circular_actors::accept_transform(&value).map_err(ConfigFault::Map)?)
+            }
+            PreprocessKind::Filter => Self::Filter(
+                circular_actors::accept_predicate(&value).map_err(ConfigFault::Filter)?,
+            ),
+            PreprocessKind::Bang => {
+                circular_actors::reject_nonempty_config(&value).map_err(ConfigFault::Bang)?;
+                Self::Bang
+            }
+            PreprocessKind::Flatten => Self::Flatten(
+                circular_actors::flatten::FlattenConfig::from_value(&value)
+                    .map_err(ConfigFault::Flatten)?,
+            ),
+            PreprocessKind::Encode => Self::Encode(
+                circular_actors::encode_config::EncodeConfig::from_value(&value)
+                    .map_err(ConfigFault::Encode)?,
+            ),
+            PreprocessKind::Parse => {
+                let config = ParseConfig::from_value(&value).map_err(ConfigFault::Parse)?;
+                let decoder = CompiledDecoder::compile(config.decoder())
+                    .map_err(|error| ConfigFault::PreprocessFold(error.to_string()))?;
+                Self::Parse(config, decoder)
+            }
+        })
+    }
+
     /// Wire type rules, preserving the former unary flow algebra. Map's
     /// item is inferred by the same Snippet that evaluates its payload.
     pub(crate) fn flows(&self) -> (circular_actors::Flow, circular_actors::Flow) {
-        use circular_actors::{BaseShape, FieldMap, Flow, Name, Shape};
+        use circular_actors::{BaseShape, Flow, Name, Shape};
         let variable = Shape::Var(Name::from_static("T"));
         let (input, output) = match self {
             Self::Map(snippet) => {
@@ -32,20 +65,9 @@ impl CompiledStep {
             }
             Self::Filter(_) => (variable.clone(), variable),
             Self::Bang => (Shape::Any, Shape::Base(BaseShape::Null)),
-            Self::Flatten(..) => (
-                Shape::Any,
-                Shape::Object {
-                    fields: FieldMap::try_new(Vec::new()).unwrap(),
-                    open: true,
-                },
-            ),
-            Self::Parse(..) => {
-                let object = Shape::Object {
-                    fields: FieldMap::try_new(Vec::new()).expect("empty field map is unique"),
-                    open: true,
-                };
-                (object.clone(), object)
-            }
+            Self::Flatten(config) => config.shapes(),
+            Self::Encode(config) => config.shapes(),
+            Self::Parse(config, _) => config.shapes(),
         };
         (Flow::Stream(input), Flow::Stream(output))
     }
@@ -74,39 +96,16 @@ impl CompiledPreprocess {
         COMPILE_COUNT.with(|count| count.set(count.get() + usize::from(!chain.steps().is_empty())));
         let mut steps = Vec::new();
         for (index, step) in chain.steps().iter().enumerate() {
-            let compile = || -> Result<CompiledStep, String> {
-                let value = crate::activation_config::fold_preprocess_config(step.config())?;
-                Ok(match step.kind() {
-                    PreprocessKind::Map => CompiledStep::Map(
-                        circular_actors::accept_transform(&value).map_err(|e| e.to_string())?,
-                    ),
-                    PreprocessKind::Filter => CompiledStep::Filter(
-                        circular_actors::accept_predicate(&value).map_err(|e| e.to_string())?,
-                    ),
-                    PreprocessKind::Bang => {
-                        circular_actors::reject_nonempty_config(&value)
-                            .map_err(|e| e.to_string())?;
-                        CompiledStep::Bang
-                    }
-                    PreprocessKind::Flatten => CompiledStep::Flatten(
-                        circular_actors::flatten::FlattenConfig::from_value(&value)?,
-                    ),
-                    PreprocessKind::Parse => {
-                        let config = ParseConfig::from_value(&value).map_err(|e| e.to_string())?;
-                        let decoder = CompiledDecoder::compile(config.decoder())
-                            .map_err(|e| e.to_string())?;
-                        CompiledStep::Parse(config, decoder)
-                    }
-                })
-            };
-            steps.push(Arc::new(compile().map_err(|detail| {
+            steps.push(Arc::new(CompiledStep::compile(step).map_err(|detail| {
                 GraphError::PreprocessInvariant {
                     edge: Box::new(edge.clone()),
                     step: index,
                     detail: crate::activation_config::config_rejection(
                         match edge {
                             EdgeId::Declared { to, .. } => to.actor(),
-                            EdgeId::Outcome { target } => target,
+                            EdgeId::Outcome { target } | EdgeId::ConfigReference { target, .. } => {
+                                target
+                            }
                         },
                         &format!("preprocess[{index}].config"),
                         step.config(),
@@ -172,27 +171,38 @@ impl CompiledPreprocess {
         }
     }
 
+    pub(crate) fn step_location(
+        &self,
+        step: usize,
+    ) -> Option<&circular_runtime::PreprocessFailurePoint> {
+        self.failure_points.get(step)
+    }
+
     /// Err skips the remaining program, preserving the value the failed step received and the
     /// first reason. This is rerun from each raw recorded arrival, in its admitted revision.
-    pub(crate) fn apply<D: InletPreprocess + Clone>(
-        &self,
-        input: &D,
-    ) -> InletVerdict<(D, circular_runtime::EnvelopeResult)> {
-        let mut values = vec![(input.clone(), circular_runtime::EnvelopeResult::Ok)];
+    pub(crate) fn apply<D: InletPreprocess + Clone>(&self, input: &D) -> Vec<Element<D>> {
+        let mut values = vec![Element::Input(
+            input.clone(),
+            circular_runtime::EnvelopeResult::Ok,
+        )];
         for (index, step) in self.steps().iter().enumerate() {
             let mut next = Vec::new();
-            for (payload, tag) in values {
+            for element in values {
+                let Element::Input(payload, tag) = element else {
+                    next.push(element);
+                    continue;
+                };
                 if matches!(tag, circular_runtime::EnvelopeResult::Err { .. }) {
-                    next.push((payload, tag));
+                    next.push(Element::Input(payload, tag));
                     continue;
                 }
                 match payload.apply(step) {
-                    StepVerdict::Emitted(value) => next.push((value, tag)),
+                    StepVerdict::Emitted(value) => next.push(Element::Input(value, tag)),
                     StepVerdict::Batch(batch) => {
-                        next.extend(batch.into_iter().map(|v| (v, tag.clone())))
+                        next.extend(batch.into_iter().map(|v| Element::Input(v, tag.clone())))
                     }
-                    StepVerdict::Suppressed => {}
-                    StepVerdict::Failed(detail) => next.push((
+                    StepVerdict::Suppressed => next.push(Element::Suppressed { step: index }),
+                    StepVerdict::Failed(detail) => next.push(Element::Input(
                         payload,
                         circular_runtime::EnvelopeResult::Err {
                             reason: circular_runtime::DeadLetterReason::Processing(
@@ -200,7 +210,7 @@ impl CompiledPreprocess {
                             ),
                             failure_point: self.failure_points.get(index).cloned().map(
                                 |mut point| {
-                                    point.code = Some(detail.code().to_owned());
+                                    point.code = detail.map(|detail| detail.code().to_owned());
                                     point
                                 },
                             ),
@@ -210,61 +220,48 @@ impl CompiledPreprocess {
             }
             values = next;
         }
-        if values.is_empty()
-            && !self
-                .steps()
-                .iter()
-                .any(|step| matches!(step.as_ref(), CompiledStep::Flatten(_)))
-        {
-            return InletVerdict::Suppressed;
-        }
-        InletVerdict::Elements(values)
+        values
     }
 
     pub(crate) fn apply_result_to_inlet<D: InletPreprocess + Clone>(
         &self,
         input: &D,
         result: &circular_runtime::EnvelopeResult,
-        actor_type: circular_core::ActorType,
-        inlet: &circular_core::PortId,
-    ) -> InletVerdict<Element<D>> {
+        accepts_result: bool,
+    ) -> Vec<Element<D>> {
         let evaluated = match result {
             circular_runtime::EnvelopeResult::Ok => self.apply(input),
             circular_runtime::EnvelopeResult::Err { .. } => {
-                InletVerdict::Elements(vec![(input.clone(), result.clone())])
+                vec![Element::Input(input.clone(), result.clone())]
             }
         };
-        let consumes_err =
-            actor_type == circular_core::ActorType::Match && inlet.as_str() == "event";
-        match evaluated {
-            InletVerdict::Suppressed => InletVerdict::Suppressed,
-            InletVerdict::Elements(values) => InletVerdict::Elements(
-                values
-                    .into_iter()
-                    .map(|(payload, result)| match result {
-                        circular_runtime::EnvelopeResult::Err {
-                            reason: circular_runtime::DeadLetterReason::Processing(cause),
-                            failure_point,
-                        } if !consumes_err => Element::Failed {
-                            subject: payload,
-                            cause,
-                            point: failure_point,
-                        },
-                        result => Element::Input(payload, result),
-                    })
-                    .collect(),
-            ),
-        }
+        evaluated
+            .into_iter()
+            .map(|element| {
+                let Element::Input(payload, result) = element else {
+                    return element;
+                };
+                match result {
+                    circular_runtime::EnvelopeResult::Err {
+                        reason: circular_runtime::DeadLetterReason::Processing(cause),
+                        failure_point,
+                    } if !accepts_result => Element::Failed {
+                        subject: payload,
+                        cause,
+                        point: failure_point,
+                    },
+                    result @ circular_runtime::EnvelopeResult::Err { .. } if accepts_result => {
+                        Element::Input(input.clone(), result)
+                    }
+                    result => Element::Input(payload, result),
+                }
+            })
+            .collect()
     }
 
     pub(crate) fn steps(&self) -> &[Arc<CompiledStep>] {
         &self.steps
     }
-}
-
-pub enum InletVerdict<E> {
-    Elements(Vec<E>),
-    Suppressed,
 }
 
 pub enum Element<D> {
@@ -274,13 +271,14 @@ pub enum Element<D> {
         cause: ProcessingCause,
         point: Option<circular_runtime::PreprocessFailurePoint>,
     },
+    Suppressed { step: usize },
 }
 
 pub enum StepVerdict<D> {
     Emitted(D),
     Batch(Vec<D>),
     Suppressed,
-    Failed(circular_actors::FailureDetail),
+    Failed(Option<circular_actors::FailureDetail>),
 }
 
 pub trait InletPreprocess: Sized {
@@ -293,22 +291,26 @@ impl InletPreprocess for ProductPayload {
         match step {
             CompiledStep::Flatten(config) => match config.expand(self) {
                 Ok(values) => StepVerdict::Batch(values),
-                Err(failure) => StepVerdict::Failed(preprocess::flatten(failure)),
+                Err(failure) => StepVerdict::Failed(Some(preprocess::flatten(failure))),
             },
             CompiledStep::Map(snippet) => match circular_actors::map_event(snippet, self) {
                 Ok(payload) => StepVerdict::Emitted(payload),
-                Err(failure) => StepVerdict::Failed(preprocess::map(&failure)),
+                Err(failure) => StepVerdict::Failed(Some(preprocess::map(&failure))),
             },
             CompiledStep::Filter(snippet) => match circular_actors::filter_event(snippet, self) {
                 Ok(true) => StepVerdict::Emitted(self.clone()),
                 Ok(false) => StepVerdict::Suppressed,
-                Err(failure) => StepVerdict::Failed(preprocess::filter(&failure)),
+                Err(failure) => StepVerdict::Failed(Some(preprocess::filter(&failure))),
             },
             CompiledStep::Bang => StepVerdict::Emitted(circular_actors::bang_event()),
+            CompiledStep::Encode(config) => match config.encode(self) {
+                Some(payload) => StepVerdict::Emitted(payload),
+                None => StepVerdict::Failed(None),
+            },
             CompiledStep::Parse(config, decoder) => {
                 match circular_actors::parse_event(config, decoder, self) {
                     Ok(payload) => StepVerdict::Emitted(payload),
-                    Err(failure) => StepVerdict::Failed(preprocess::parse(&failure)),
+                    Err(failure) => StepVerdict::Failed(Some(preprocess::parse(&failure))),
                 }
             }
         }
@@ -334,7 +336,7 @@ impl<N: Clone> InletPreprocess for circular_core::Payload<N, i64> {
 mod result_tests {
     use super::*;
     use circular_actors::{GroundShape, Shape};
-    use circular_core::{ActorType, Value};
+    use circular_core::Value;
     use circular_runtime::{DeadLetterReason, EnvelopeResult};
 
     fn program(steps: Vec<CompiledStep>) -> CompiledPreprocess {
@@ -388,22 +390,171 @@ mod result_tests {
         Value::object(entries.iter().cloned()).unwrap()
     }
 
+    fn encode(field: Option<&str>) -> CompiledStep {
+        let mut config = vec![("encoder", Value::string("json"))];
+        if let Some(field) = field {
+            config.push(("field", Value::string(field)));
+        }
+        CompiledStep::Encode(
+            circular_actors::encode_config::EncodeConfig::from_value(
+                &Value::object(config).unwrap(),
+            )
+            .unwrap(),
+        )
+    }
+
+    #[test]
+    fn encode_parse_roundtrip_preserves_generated_json_values() {
+        let parse_config = ParseConfig::from_value(&object(&[
+            ("decoder", Value::string("json")),
+            ("field", Value::string("x")),
+        ]))
+        .unwrap();
+        let chain = program(vec![
+            encode(Some("x")),
+            CompiledStep::Parse(
+                parse_config,
+                CompiledDecoder::compile(&circular_actors::parse_config::Decoder::Json).unwrap(),
+            ),
+        ]);
+        let mut values = vec![
+            Value::Null,
+            Value::Bool(false),
+            Value::Bool(true),
+            Value::int(i64::MIN),
+            Value::int(i64::MAX),
+            Value::float(-0.0),
+            Value::float(f64::MIN_POSITIVE),
+            Value::float(f64::MAX),
+            Value::string("한글\n\"\\"),
+            Value::array([]),
+            object(&[]),
+        ];
+        for n in 0..256u64 {
+            values.push(Value::int(n as i64 - 128));
+            values.push(Value::float(f64::from_bits(n << 44)));
+            values.push(Value::float(n as f64 / 37.0));
+            values.push(Value::string(format!("값{n}")));
+        }
+        for v in values {
+            for v in [
+                v.clone(),
+                Value::array([v.clone(), Value::Bool(true)]),
+                object(&[("nested", v)]),
+            ] {
+                let expected = object(&[("x", v)]);
+                let input = payload(object(&[("x", expected.clone())]));
+                let items = chain.apply(&input);
+                assert_eq!(items.len(), 1);
+                let Element::Input(output, result) = &items[0] else {
+                    panic!("input")
+                };
+                assert_eq!(*result, EnvelopeResult::Ok);
+                assert_eq!(output.value(), &expected);
+            }
+        }
+    }
+
+    #[test]
+    fn encode_json_is_compact_utf8_and_preserves_other_fields() {
+        let input = payload(object(&[
+            ("z", Value::int(1)),
+            ("a", Value::string("한글")),
+        ]));
+        let StepVerdict::Emitted(output) = input.apply(&encode(None)) else {
+            panic!("JSON text")
+        };
+        assert_eq!(output.value(), &Value::string(r#"{"a":"한글","z":1}"#));
+        let input = payload(object(&[
+            ("x", input.value().clone()),
+            ("kept", Value::bytes([0xff])),
+        ]));
+        let StepVerdict::Emitted(output) = input.apply(&encode(Some("x"))) else {
+            panic!("JSON field")
+        };
+        assert_eq!(
+            output.value(),
+            &object(&[
+                ("x", Value::string(r#"{"a":"한글","z":1}"#)),
+                ("kept", Value::bytes([0xff]))
+            ])
+        );
+    }
+
+    #[test]
+    fn encode_selected_field_requires_an_existing_object_member() {
+        for value in [Value::Null, object(&[("other", Value::int(1))])] {
+            assert!(matches!(
+                payload(value).apply(&encode(Some("x"))),
+                StepVerdict::Failed(None)
+            ));
+        }
+        for config in [
+            object(&[]),
+            object(&[("encoder", Value::string("yaml"))]),
+            object(&[("encoder", Value::string("json")), ("field", Value::int(1))]),
+        ] {
+            assert!(circular_actors::encode_config::EncodeConfig::from_value(&config).is_err());
+        }
+    }
+
+    #[test]
+    fn encode_outside_json_domain_is_processing_at_encode() {
+        use circular_plan::{Config, PreprocessStep};
+        let actor = circular_plan::NamedActorId::new(
+            circular_plan::ScopeId::root(),
+            circular_plan::Name::from_normalized("sink"),
+        );
+        let edge = EdgeId::Outcome { target: actor };
+        let chain = CompiledPreprocess::compile(
+            &edge,
+            &PreprocessChain::new(vec![PreprocessStep::new(
+                PreprocessKind::Encode,
+                Config::from_wire_value(&object(&[("encoder", Value::string("json"))])).unwrap(),
+            )]),
+        )
+        .unwrap();
+        for value in [
+            Value::uint(1),
+            Value::bytes([1]),
+            Value::float(f64::NAN),
+            Value::float(f64::INFINITY),
+            Value::float(f64::NEG_INFINITY),
+            object(&[("nested", Value::uint(1))]),
+        ] {
+            let input = payload(value);
+            let items = chain.apply_result_to_inlet(&input, &EnvelopeResult::Ok, false);
+            let [
+                Element::Failed {
+                    cause,
+                    point: Some(point),
+                    subject,
+                },
+            ] = items.as_slice()
+            else {
+                panic!("ordinary inlet settles one dead letter")
+            };
+            assert_eq!(*cause, ProcessingCause::InputOutOfDomain);
+            assert_eq!(point.kind.as_str(), "encode");
+            assert_eq!(point.code, None);
+            assert_eq!(subject.value(), input.value());
+        }
+    }
+
     #[test]
     fn result_failures_skip_the_remaining_chain_and_preserve_the_first_error() {
         let input = payload(
             Value::object([("raw", Value::string("{")), ("exit", Value::uint(0))]).unwrap(),
         );
-        for step in [parse(), map("event.missing"), filter("event.exit != 0")] {
+        for step in [parse(), map("event.missing"), filter("event.exit != 'x'")] {
             let chain = program(vec![
                 step,
                 CompiledStep::Bang,
                 filter("false"),
                 map("event.missing"),
             ]);
-            let InletVerdict::Elements(elements) = chain.apply(&input) else {
-                panic!("failure must be an envelope");
-            };
-            let [(actual, result)] = elements.as_slice() else {
+            let elements = chain.apply(&input);
+            let [Element::Input(actual, result)] = elements.as_slice() else {
                 panic!("one element: {}", elements.len());
             };
             assert_eq!(actual, &input, "no later transform may touch Err");
@@ -419,16 +570,14 @@ mod result_tests {
     #[test]
     fn result_false_is_suppressed_and_success_keeps_its_payload_type() {
         assert!(matches!(
-            program(vec![filter("false"), map("event.missing")]).apply(&payload(Value::int(1))),
-            InletVerdict::Suppressed
+            program(vec![filter("false"), map("event.missing")])
+                .apply(&payload(Value::int(1)))
+                .as_slice(),
+            [Element::Suppressed { step: 0 }]
         ));
         let input = payload(Value::object([("raw", Value::string("{\"n\":21}"))]).unwrap());
-        let InletVerdict::Elements(elements) =
-            program(vec![parse(), map("event.n * 2")]).apply(&input)
-        else {
-            panic!("success");
-        };
-        let [(output, result)] = elements.as_slice() else {
+        let elements = program(vec![parse(), map("event.n * 2")]).apply(&input);
+        let [Element::Input(output, result)] = elements.as_slice() else {
             panic!("one element: {}", elements.len());
         };
         assert_eq!(output.value(), &Value::int(42));
@@ -439,18 +588,14 @@ mod result_tests {
         chain: &CompiledPreprocess,
         input: &ProductPayload,
         result: &EnvelopeResult,
-        actor_type: ActorType,
-        inlet: &circular_core::PortId,
+        accepts_result: bool,
     ) -> (Vec<Value>, Vec<Value>) {
-        let InletVerdict::Elements(elements) =
-            chain.apply_result_to_inlet(input, result, actor_type, inlet)
-        else {
-            panic!("an expansion settles as elements");
-        };
+        let elements = chain.apply_result_to_inlet(input, result, accepts_result);
         let mut inputs = Vec::new();
         let mut failures = Vec::new();
         for element in elements {
             match element {
+                Element::Suppressed { .. } => {}
                 Element::Input(payload, result) => {
                     assert_eq!(result, EnvelopeResult::Ok);
                     inputs.push(payload.value().clone());

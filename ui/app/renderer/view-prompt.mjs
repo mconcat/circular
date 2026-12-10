@@ -1,11 +1,14 @@
 import { reason } from './reasons.mjs';
 import { escape, kicker, places, ROW, ONE_LINE } from './view-registry.mjs';
 import { DETAIL } from './tier.mjs';
-import { requestMount, submitCode } from './view-form.mjs';
+import { requestMount, submitCode, promptRecord } from './view-form.mjs';
 import { addressPath } from './scene.mjs';
 import { viewer } from './viewer.mjs';
+import { viewRecords, isReceived, receivedHistory, receivedRows, hasInletIssue } from './arrivals.mjs';
+import promptFace from '../float/faces/prompt.mjs';
 
 export function promptInput(node, { mounts }) {
+  if (mounts === undefined) return {};
   const mount = requestMount(node, mounts);
   return mount === undefined ? { promptSubmitCode: submitCode } : { promptMount: mount };
 }
@@ -20,7 +23,20 @@ export function answered(id, answer) {
 }
 
 const titled = (element, text) => { if (element && element.title !== text) element.title = text; };
-const unsendable = node => node.promptSubmitCode ?? (node.promptMount === undefined ? 'READ_UNAVAILABLE' : null);
+export const unsendable = node => node.promptSubmitCode ?? (node.promptMount === undefined ? 'READ_UNAVAILABLE' : null);
+export function promptFaceData(node) {
+  const { head, tail, none } = receivedHistory(node, viewRecords(node).filter(isReceived));
+  const lines = ({ record, answer }) => [
+    ...answer.values.map(value => promptRecord(node, record, value)),
+    ...(hasInletIssue(answer) ? [promptRecord(node, record, null, answer)] : []),
+  ];
+  const rec = [...tail.flatMap(lines), ...(head ? lines(head) : [promptRecord(node, null, null, { code: none })])];
+  return { field: 'text', heading: node.viewConfig?.heading ?? null,
+    mount: node.promptMount ? addressPath(node.promptMount) : node.promptSubmitCode ? null : undefined,
+    code: node.promptSubmitCode ?? null,
+    answer: viewer.card(node.id).answers?.prompt ?? null,
+    rec: rec.slice(-8) };
+}
 function controlAttributes(node) {
   const code = unsendable(node), why = code && reason(code);
   return code ? ` disabled data-reason="${escape(why.code)}" title="${escape(why.label)}"` : ` title="${escape(node.promptMount ? addressPath(node.promptMount) : '')}"`;
@@ -38,6 +54,7 @@ export function updatePromptView(card, node) {
 
 export default {
   kind: 'prompt',
+  latestReceived: true,
   render: (n, own = {}, tier, accepts = true) => {
     const box = form => `<textarea class="prompt-input" data-prompt="${escape(n.id)}" aria-label="Message" spellcheck="false"${form}${controlAttributes(n)}>${escape(own.message ?? '')}</textarea>`;
     const send = face => `<button class="prompt-send" data-send="${n.id}"${controlAttributes(n)}${face}</button>`;
@@ -49,8 +66,10 @@ export default {
   traits: { interactive: true, portsAtFoot: true, inlineSettings: false, injects: true },
   size: { height: 215, min: 196 },
   input: promptInput,
+  inlets: receivedRows,
   update: updatePromptView,
-  tick: 'replace',
+  painter: false,
   submit: promptSubmission,
   answered,
+  floating: { keys: true, input: promptInput, face: promptFace, data: promptFaceData },
 };

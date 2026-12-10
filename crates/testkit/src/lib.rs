@@ -1,6 +1,5 @@
 #![forbid(unsafe_code)]
 
-pub mod clock;
 pub mod daemon;
 pub mod temp;
 pub mod types;

@@ -10,14 +10,14 @@ declare const currentEdgeBrand: unique symbol;
 
 export type { DeclaredDelay, DeliveryPolicy, ShedPolicy, WirePolicy } from "@circular/protocol";
 
-/** Describes one authored edge's identity and delivery attributes. */
+/** The identity and delivery attributes of an authored wire. */
 export interface EdgeOptions {
   /**
-   * Selects the parallel-edge identity component.
-   * Omission means ordinal 0 of this (source, target) pair, with or without `circular:current`:
-   * an existing ordinal-0 edge is updated in place and the same line deployed again leaves one edge.
-   * A parallel wire takes an explicit ordinal. Two lines of one program may not declare the same
-   * (source, target, ordinal); that is refused with `CIRCULAR_EDGE_ORDINAL_CONFLICT`.
+   * Selects the ordinal that distinguishes parallel wires. For a (source, target) pair, the default
+   * is 0 with or without `circular:current`. Redeclaring the wire at ordinal 0 updates it in place,
+   * so deploying the same line again leaves one wire. Supply an explicit ordinal for a parallel
+   * wire. If two declarations in one program use the same (source, target, ordinal), the second is
+   * rejected with `CIRCULAR_EDGE_ORDINAL_CONFLICT`.
    */
   readonly ordinal?: number;
   /** Sets the physical delay in rational seconds. */
@@ -26,9 +26,9 @@ export interface EdgeOptions {
   readonly policy?: WirePolicy;
 }
 
-/** Marks an endpoint belonging to an actor created in the current mutation epoch. */
+/** Marks an endpoint belonging to an actor created by the edit this program sends. */
 export interface NewHandleMode {
-  /** Discriminates an epoch-local new handle. */
+  /** Discriminates a handle to an actor created by this edit. */
   readonly kind: "new";
 }
 
@@ -50,8 +50,9 @@ export interface SourceEndpoint<
 > extends DownstreamActorMethods<Value> {
   /** Prevents arbitrary host values from being used as graph sources. */
   readonly [sourceEndpointBrand]: { readonly value: Value; readonly mode: Mode };
-  /** Binds a roles-only mount; writable boundary handles default to request, sources to result.
-   * Requires the installed authoring host; otherwise throws CIRCULAR_EXPORT_MOUNT_HOST_MISSING.
+  /** Binds a role on a roles-only mount. The default is request for writable boundary handles and
+   * result for sources. Without the installed authoring host, this method throws
+   * CIRCULAR_EXPORT_MOUNT_HOST_MISSING.
    */
   mount<Receiver extends SourceEndpoint<Value, Mode>>(this: Receiver, name: string,
     role?: Receiver extends { readonly [writableBoundaryBrand]: true }
@@ -62,7 +63,7 @@ export interface SourceEndpoint<
   ): this;
 }
 
-/** A local value: upstream endpoint plus ordered preprocessing, with no observable port. */
+/** An upstream endpoint with an ordered list of preprocessing steps. This local value exposes no observable port. */
 export interface PendingEndpoint<Value = CircularValue> extends DownstreamActorMethods<Value> {
   readonly [pendingEndpointBrand]: Value;
   into<TargetValue, TargetMode extends HandleMode>(
@@ -80,15 +81,16 @@ export interface TargetEndpoint<
 }
 
 /**
- * The read-role mount verb on a named inlet endpoint (`actor.in.<x>`): a read role takes an observed
- * port ref in either direction. Only inlet *entries* carry it —
- * an actor handle is both a source and a target endpoint, so the verb cannot live on `TargetEndpoint`.
+ * The mount method for a named inlet (`actor.in.<x>`). Read roles observe the inlet, and its
+ * registration may also allow direct injection. Only named inlet entries expose this method. An
+ * actor handle can be both a source and a target, so the method is absent from `TargetEndpoint`.
  */
-export interface InletObservation {
-  /** Observes this inlet under a read role; `request` is not an inlet's role.
-   * Requires the installed authoring host; otherwise throws CIRCULAR_EXPORT_MOUNT_HOST_MISSING.
+export interface InletObservation<Injectable extends boolean = false> {
+  /** Binds a read role to this inlet for observation. An inlet registered for injection also accepts
+   * `request`. Without the installed authoring host, this method throws
+   * CIRCULAR_EXPORT_MOUNT_HOST_MISSING.
    */
-  mount(name: string, role?: "result" | "progress" | "error"): this;
+  mount(name: string, role?: "result" | "progress" | "error" | (Injectable extends true ? "request" : never)): this;
 }
 
 /** Represents a read-only observed endpoint used by export and GUI declaration APIs. */
@@ -98,8 +100,8 @@ export type ObservedEndpoint<Value = CircularValue> = SourceEndpoint<
 >;
 
 /**
- * Represents a source-shaped child ingress boundary that external export injection may write.
- * Only child `projectInput` handles carry this marker in the v2 authored surface.
+ * A child ingress boundary that acts as a source endpoint and accepts writes through export
+ * injection. In v2, only child `projectInput` handles carry this marker.
  */
 export interface WritableBoundaryEndpoint<
   Value = CircularValue,
@@ -109,26 +111,27 @@ export interface WritableBoundaryEndpoint<
   readonly [writableBoundaryBrand]: true;
 }
 
-/** Represents an edge created in the current declaration epoch. */
+/** A handle for a wire created by the program's edit. */
 export interface NewEdgeHandle {
-  /** Prevents confusion with current-state edge handles. */
+  /** Distinguishes new wire handles from handles resolved from the current snapshot. */
   readonly [newEdgeBrand]: true;
-  /** Replaces delay and policy for this new edge before the epoch is committed. The chained
-   * preprocess steps are kept; a `preprocess` member is refused with
-   * `CIRCULAR_EDGE_PREPROCESS_REPLACEMENT` — redeclare the edge to change its steps. */
+  /** Replaces the new wire's delay and policy before the edit is sent, preserving its chained
+   * preprocessing steps. Passing `preprocess` is rejected with
+   * `CIRCULAR_EDGE_PREPROCESS_REPLACEMENT`. To change the steps, redeclare the wire. */
   replaceOptions(options: EdgeOptions): this;
 }
 
-/** Represents one accepted edge resolved at an anchored current revision. */
+/** A handle for an accepted wire at the revision identified by the snapshot anchor. */
 export interface CurrentEdgeHandle {
-  /** Holds the stable declared edge identity. */
+  /** The wire's stable declared identity. */
   readonly edgeId: EdgeId;
-  /** Prevents confusion with epoch-local edge handles. */
+  /** Distinguishes this handle from one for a wire created by the current edit. */
   readonly [currentEdgeBrand]: true;
-  /** Emits the exact edge retirement operation in the current mutation epoch. */
+  /** Adds the operation that retires this wire to the program's edit. */
   disconnect(): void;
-  /** Replaces delay and policy while preserving the edge's source, target, ordinal and preprocess
-   * steps. A `preprocess` member is refused with `CIRCULAR_EDGE_PREPROCESS_REPLACEMENT`; the steps
-   * change by redeclaring the same (source, target, ordinal), e.g. `source.map(…).into(target)`. */
+  /** Replaces the wire's delay and policy, preserving its source, target, ordinal, and preprocessing
+   * steps. Passing `preprocess` is rejected with `CIRCULAR_EDGE_PREPROCESS_REPLACEMENT`. To change
+   * the steps, redeclare the same (source, target, ordinal), for example with
+   * `source.map(…).into(target)`. */
   replaceOptions(options: Omit<EdgeOptions, "ordinal">): void;
 }

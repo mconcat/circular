@@ -137,12 +137,15 @@ impl SynthBoundaryLocal {
             ),
         ])
         .map_err(|error| {
-            BoundaryPortIdError::Codec(format!("synth boundary local identity: {error:?}"))
+            BoundaryPortIdError::Codec(format!("synthesized boundary local identity: {error:?}"))
         })?;
 
         let mut spelling = String::with_capacity(32);
         spelling.push_str(direction.synth_local_prefix());
-        spelling.push_str(&digest_hex26(&identity, "synth boundary local identity")?);
+        spelling.push_str(&digest_hex26(
+            &identity,
+            "synthesized boundary local identity",
+        )?);
         Ok(Self(spelling))
     }
 
@@ -226,7 +229,7 @@ pub fn decode_boundary_actor_key(value: Value) -> Result<PlanActorKey, BoundaryP
             validate_actor_key(&actor)?;
             Ok(actor)
         }
-        AddressRef::EpochLocal(_) | AddressRef::Relative(_) => {
+        AddressRef::Relative(_) => {
             unreachable!("the wrapper supplied the canonical absolute address arm")
         }
     }
@@ -319,6 +322,8 @@ circular_core::closed_table! {
         BoundaryDisagreesWithDerivation => "boundary_disagrees_with_derivation",
         StaleBoundaryGeneration => "stale_boundary_generation",
         BoundaryLeafUnresolved => "boundary_leaf_unresolved",
+        RequestNotInjectable => "request_not_injectable",
+        DuplicatePrimaryOutput => "duplicate_primary_output",
     }
 }
 
@@ -581,6 +586,8 @@ mod tests {
             BoundaryActivationRejection::BoundaryDisagreesWithDerivation,
             BoundaryActivationRejection::StaleBoundaryGeneration,
             BoundaryActivationRejection::BoundaryLeafUnresolved,
+            BoundaryActivationRejection::RequestNotInjectable,
+            BoundaryActivationRejection::DuplicatePrimaryOutput,
         ] {
             let encoded = encode_boundary_activation_rejection(reason);
             assert_eq!(decode_boundary_activation_rejection(&encoded), Ok(reason));

@@ -6,7 +6,7 @@ use circular_store::{
     SqliteJournal, SqliteJournalSnapshot, SqliteTransactionCodec, StructureFact, StructureRecord,
 };
 
-fn manifest_payloads<'a>(
+pub(crate) fn manifest_payloads<'a>(
     payloads: impl Iterator<Item = &'a [u8]>,
 ) -> Result<Option<RunManifest<ProductStore>>, String> {
     manifest_record_payloads(payloads)?
@@ -18,9 +18,7 @@ fn manifest_payloads<'a>(
 fn run_manifest(
     record: &StructureRecord<ProductStore>,
 ) -> Result<RunManifest<ProductStore>, String> {
-    let StructureFact::RunManifest(manifest) = record.fact() else {
-        return Err("state manifest record is not a manifest".to_owned());
-    };
+    let StructureFact::RunManifest(manifest) = record.fact();
     Ok(manifest.clone())
 }
 
@@ -102,7 +100,7 @@ pub fn state_manifest_in_prefix(
 pub fn issue_project_identity() -> Result<[u8; circular_protocol::SESSION_TOKEN_BYTES], String> {
     crate::session_tokens::OsSessionTokenSource
         .draw()
-        .map_err(|_| "state project OS entropy unavailable".to_owned())
+        .map_err(|_| "could not obtain OS randomness for the project ID".to_owned())
 }
 
 pub fn stream_in_prefix(

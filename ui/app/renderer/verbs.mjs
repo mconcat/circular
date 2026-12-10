@@ -11,15 +11,16 @@ const drop = (scene, field, at) => {
 export const absolute = value => ({ arm: 'absolute', value });
 const inside = (root, scope) => [...root, ...scope];
 const actorAt = (root, actor) => ({ ...actor, scope: inside(root, actor.scope) });
-const endpointAt = (root, endpoint) => ({ ...endpoint, actor: actorAt(root, endpoint.actor) });
+const endpointAt = (root, endpoint, ports) => ({ ...endpoint, actor: actorAt(root, endpoint.actor),
+  port: ports?.get(key(endpoint)) ?? endpoint.port });
 const ownerPart = owner => owner.actor ?? owner.annotation;
 const ownerCollection = owner => owner.actor ? 'actors' : 'annotations';
 const ownerAt = (root, owner) => Object.fromEntries(Object.entries(owner).map(([kind, at]) => [kind, actorAt(root, at)]));
 const onActor = (root, at, value) => [actorAt(root, at), value];
 
 export const ACTOR_KINDS = ['actor', 'flags', 'presentation'];
-const actorPart = ({ actorType, config }) => ({ actorType, config });
-const UNDECLARED = { collapsed: false };
+const actorPart = ({ flags, ...declaration }) => declaration;
+const UNDECLARED = { label: null, group: null, anchor: null, fixed: null, size: null, board: null, view: null, collapsed: false };
 const presentationOf = p => {
   const value = Object.fromEntries(Object.entries({ ...UNDECLARED, ...p }).filter(([, v]) => v !== undefined && v !== null));
   return Object.keys(value).length === 1 && value.collapsed === false ? null : value;
@@ -43,12 +44,14 @@ export const LENS = {
     set: (scene, at, value) => {
       if (value === undefined) return drop(scene, 'actors', key(at));
       const entry = scene.actors.get(key(at));
-      return put(scene, 'actors', key(at), { address: at, declaration: { ...entry?.declaration, ...value },
+      return put(scene, 'actors', key(at), { address: at, declaration: { flags: entry?.declaration?.flags ?? { bypass: false, mute: false, pause: false }, ...value },
         presentation: entry?.presentation ?? {} });
     },
-    verbs: (at, value, flags) => [value === undefined ? { kind: 'RetireActor', actor: absolute(at) }
-      : { kind: 'UpsertActor', actor: absolute(at), declaration: { ...value, flags } }],
-    lower: onActor,
+    verbs: (at, value) => [value === undefined ? { kind: 'RetireActor', actor: absolute(at) }
+      : { kind: 'UpsertActor', actor: absolute(at), declaration: value }],
+    lower: (root, at, value, ports) => [actorAt(root, at), value && { ...value,
+      ...(value.configRefs ? { configRefs: value.configRefs.map(reference => ({ ...reference,
+        from: endpointAt(root, reference.from, ports) })) } : {}) }],
   },
   flags: partial({
     view: (scene, at) => scene.actors.get(key(at))?.declaration?.flags,
@@ -61,8 +64,8 @@ export const LENS = {
   }),
   presentation: partial({
     view: (scene, owner) => { const entry = scene[ownerCollection(owner)].get(key(ownerPart(owner))); return entry?.declaration ? presentationOf(entry.presentation) : undefined; },
-    set: (scene, owner, presentation) => { const field = ownerCollection(owner), at = ownerPart(owner); return put(scene, field, key(at), { address: at, ...scene[field].get(key(at)), presentation }); },
-    verbs: (at, presentation) => [{ kind: 'SetPresentation', owner: Object.fromEntries(Object.entries(at).map(([kind, address]) => [kind, absolute(address)])), presentation: presentation ?? UNDECLARED }],
+    set: (scene, owner, presentation) => { const field = ownerCollection(owner), at = ownerPart(owner); return put(scene, field, key(at), { address: at, ...scene[field].get(key(at)), presentation: { ...scene[field].get(key(at))?.presentation, ...presentation } }); },
+    verbs: (at, presentation) => [{ kind: 'SetPresentation', owner: Object.fromEntries(Object.entries(at).map(([kind, address]) => [kind, absolute(address)])), presentation: { ...UNDECLARED, ...presentation } }],
     lower: (root, at, p) => {
       const target = p.anchor?.target;
       return [ownerAt(root, at), target ? { ...p, anchor: { ...p.anchor, target: actorAt(root, target) } } : p];
@@ -74,11 +77,11 @@ export const LENS = {
       : put(scene, 'edges', key(at), { address: at, declaration: { ...at, attrs } }),
     verbs: (at, attrs) => [attrs === undefined ? { kind: 'RetireEdge', edge: absolute(at) }
       : { kind: 'UpsertEdge', edge: absolute(at), declaration: { ...at, attrs } }],
-    lower: (root, at, attrs) => [{ ...at, from: endpointAt(root, at.from), to: endpointAt(root, at.to) }, attrs],
+    lower: (root, at, attrs, ports) => [{ ...at, from: endpointAt(root, at.from, ports), to: endpointAt(root, at.to, ports) }, attrs],
   },
   scope: declared('scopes', 'scope', 'UpsertScope', 'RetireScope', (root, at, d) => [inside(root, at), d]),
-  mount: declared('mounts', 'mount', 'UpsertExportMount', 'RetireExportMount', (root, at, d) => [actorAt(root, at),
-    { ...d, roles: Object.fromEntries(Object.entries(d.roles).map(([role, binding]) => [role, binding == null ? binding : endpointAt(root, binding)])) }]),
+  mount: declared('mounts', 'mount', 'UpsertExportMount', 'RetireExportMount', (root, at, d, ports) => [actorAt(root, at),
+    { ...d, roles: Object.fromEntries(Object.entries(d.roles).map(([role, binding]) => [role, binding == null ? binding : endpointAt(root, binding, ports)])) }]),
   annotation: declared('annotations', 'annotation', 'UpsertAnnotation', 'RetireAnnotation'),
   template: {
     view: (scene, name) => scene.templates.get(key(name))?.declaration,
@@ -91,7 +94,7 @@ export const LENS = {
 };
 
 export const VERBS = {
-  UpsertActor: c => [['actor', c.actor.value, actorPart(c.declaration)], ['flags', c.actor.value, c.declaration.flags]],
+  UpsertActor: c => [['actor', c.actor.value, actorPart(c.declaration)]],
   RetireActor: c => ACTOR_KINDS.map(kind => [kind, kind === 'presentation' ? { actor: c.actor.value } : c.actor.value, undefined]),
   SetFlags: c => [['flags', c.actor.value, c.flags]],
   SetPresentation: c => [['presentation', Object.fromEntries(Object.entries(c.owner).map(([kind, address]) => [kind, address.value])), c.presentation]],
@@ -115,8 +118,8 @@ const MOVE = {
 const lensVerb = spell => ({
   keys: spell,
   at: c => { const [kind, at] = spell(c)[0] ?? []; return kind === 'presentation' ? ownerPart(at) : at; },
-  fold: (scene, c, root) => spell(c).reduce((next, [kind, at, value]) =>
-    LENS[kind].set(next, ...(root ? LENS[kind].lower(root, at, value) : [at, value])), scene),
+  fold: (scene, c, root, ports) => spell(c).reduce((next, [kind, at, value]) =>
+    LENS[kind].set(next, ...(root ? LENS[kind].lower(root, at, value, ports) : [at, value])), scene),
 });
 /**
  * The one reading of a declaration verb the canvas knows: `{keys, at, fold}` — the keys it names

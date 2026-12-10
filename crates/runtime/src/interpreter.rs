@@ -34,6 +34,17 @@ pub enum EffectTerm {
         ticket: Option<ApprovalTicket>,
         invoke: AgentInvokeSpec,
     },
+    HarnessOpen {
+        session: Option<crate::SessionResume>,
+        accounts: crate::harness_session::AccountState,
+    },
+    HarnessSend {
+        ticket: Option<ApprovalTicket>,
+        command: crate::HarnessCommand,
+    },
+    Edit {
+        program: String,
+    },
     RequestApproval(crate::ApprovalSpec),
     Peer(crate::PeerEffectTerm),
 }
@@ -49,13 +60,16 @@ impl EffectTerm {
             Self::Spawn { .. } => EffectCtor::Spawn,
             Self::Notify { .. } => EffectCtor::Notify,
             Self::AgentInvoke { .. } => EffectCtor::AgentInvoke,
+            Self::HarnessOpen { .. } => EffectCtor::HarnessOpen,
+            Self::HarnessSend { .. } => EffectCtor::HarnessSend,
+            Self::Edit { .. } => EffectCtor::Edit,
             Self::RequestApproval(_) => EffectCtor::RequestApproval,
             Self::Peer(term) => match term {
-                PeerEffectTerm::Discover(_) => EffectCtor::PeerDiscover,
                 PeerEffectTerm::Bind(_) => EffectCtor::PeerBind,
                 PeerEffectTerm::Send(_) => EffectCtor::PeerSend,
                 PeerEffectTerm::Unbind(_) => EffectCtor::PeerUnbind,
                 PeerEffectTerm::Receive { .. } => EffectCtor::PeerReceive,
+                PeerEffectTerm::Acknowledge(_) => EffectCtor::PeerAcknowledge,
             },
         }
     }
@@ -100,6 +114,21 @@ impl From<&Effect> for Option<EffectTerm> {
                 ticket: ticket.clone(),
                 spec: spec.clone(),
             }),
+            Effect::HarnessOpen {
+                session, accounts, ..
+            } => Some(EffectTerm::HarnessOpen {
+                session: session.clone(),
+                accounts: accounts.clone(),
+            }),
+            Effect::HarnessSend {
+                ticket, command, ..
+            } => Some(EffectTerm::HarnessSend {
+                ticket: ticket.clone(),
+                command: command.clone(),
+            }),
+            Effect::Edit { program } => Some(EffectTerm::Edit {
+                program: program.clone(),
+            }),
             Effect::AgentInvoke { ticket, invoke, .. } => Some(EffectTerm::AgentInvoke {
                 ticket: ticket.clone(),
                 invoke: invoke.clone(),
@@ -121,6 +150,10 @@ impl From<&crate::PeerEffect> for Option<EffectTerm> {
 pub enum SubmitError<I> {
     DuplicateEffectId(I),
     ProgramNotExecutable,
+    HarnessVersionUnsupported,
+    Unbound,
+    TerminalUnbound,
+    TerminalProgramNotExecutable,
 }
 
 pub trait Interpreter<I> {
@@ -132,7 +165,11 @@ pub trait Interpreter<I> {
         effect: &crate::PeerEffect,
     ) -> Result<(), SubmitError<I>>;
 
-    fn next_outcome(&mut self) -> Option<crate::EffectOutcome<I>>;
+    fn next_outcome_with_detail(&mut self) -> Option<(crate::EffectOutcome<I>, Option<String>)>;
+
+    fn take_deferred_wait(&mut self) -> Option<(I, SubmitError<I>)> {
+        None
+    }
 
     /// Register the existing completion owner's wake. Asynchronous interpreters
     /// wake after enqueuing an outcome; synchronous submissions are already ready.
@@ -159,10 +196,6 @@ pub trait Interpreter<I> {
     /// Reopen intake after every accepted pause outcome has been settled.
     /// This does not undo the terminal `begin_cancel` lifecycle.
     fn resume(&mut self) {}
-
-    fn next_outcome_with_detail(&mut self) -> Option<(crate::EffectOutcome<I>, Option<String>)> {
-        self.next_outcome().map(|outcome| (outcome, None))
-    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -170,14 +203,6 @@ pub enum ApprovalGateDisposition {
     Required,
     Authorized,
     Rejected(ApprovalConsumeRejection),
-}
-
-pub trait ApprovalGate {
-    fn authorize(
-        &mut self,
-        target_effect: crate::EffectId,
-        ticket: Option<&ApprovalTicket>,
-    ) -> ApprovalGateDisposition;
 }
 
 pub struct LiveInterpreter<I> {
@@ -241,7 +266,10 @@ impl<I: Clone + Ord> LiveInterpreter<I> {
             Effect::FileWrite { spec, .. } => self.write_file(spec),
             Effect::Http { .. } => Err(EffectFailure::EndpointGone),
             Effect::Spawn { .. } => Err(EffectFailure::EndpointGone),
-            Effect::AgentInvoke { .. } => Err(EffectFailure::EndpointGone),
+            Effect::AgentInvoke { .. }
+            | Effect::HarnessOpen { .. }
+            | Effect::HarnessSend { .. }
+            | Effect::Edit { .. } => Err(EffectFailure::EndpointGone),
             Effect::Notify { .. } => Err(EffectFailure::EndpointGone),
             Effect::RequestApproval { .. } => Err(EffectFailure::EndpointGone),
             Effect::MutateInstance { .. } | Effect::Schedule { .. } => {
@@ -301,8 +329,8 @@ impl<I: Clone + Ord> Interpreter<I> for LiveInterpreter<I> {
         LiveInterpreter::submit_peer(self, correlation, effect)
     }
 
-    fn next_outcome(&mut self) -> Option<crate::EffectOutcome<I>> {
-        LiveInterpreter::next_outcome(self)
+    fn next_outcome_with_detail(&mut self) -> Option<(crate::EffectOutcome<I>, Option<String>)> {
+        LiveInterpreter::next_outcome(self).map(|outcome| (outcome, None))
     }
 }
 
@@ -313,9 +341,6 @@ fn scoped_file_path(
     create: bool,
 ) -> Result<std::path::PathBuf, EffectFailure> {
     let denied = || EffectFailure::ParameterDenied { capability };
-    if !scopes.allows(path) {
-        return Err(denied());
-    }
     let resolved = match std::fs::canonicalize(path.as_path()) {
         Ok(path) => path,
         Err(error) if create && error.kind() == std::io::ErrorKind::NotFound => {
@@ -542,8 +567,8 @@ impl<I: Clone + Ord> Interpreter<I> for VirtualizedInterpreter<I> {
         VirtualizedInterpreter::submit_peer(self, correlation, effect)
     }
 
-    fn next_outcome(&mut self) -> Option<crate::EffectOutcome<I>> {
-        VirtualizedInterpreter::next_outcome(self)
+    fn next_outcome_with_detail(&mut self) -> Option<(crate::EffectOutcome<I>, Option<String>)> {
+        VirtualizedInterpreter::next_outcome(self).map(|outcome| (outcome, None))
     }
 }
 

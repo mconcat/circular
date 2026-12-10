@@ -1,15 +1,21 @@
+import { rejectionCode } from '../../protocol/src/internal/closed-tables.js';
 import { openSubscription } from './subscription.js';
 
 const OUTCOMES = new Set(['ActivationOutcome', 'RevisionAdoptionOutcome', 'RecoveryOutcome']);
 
-/** Wait for the first recorded runtime outcome at or after an accepted commit's metadata.cursor. */
-export async function waitForAdoption(session, revision) {
+/** Reads the first runtime outcome at or after the revision in the accepted edit's metadata. */
+export async function waitForAdoption(session, commit) {
   let subscription;
-  const closed = (code, reason) => ({ status: 'closed', revision,
-    code: typeof code === 'bigint' ? Number(code) : code, reason });
+  const closed = (code, reason) => {
+    code = typeof code === 'bigint' ? Number(code) : code;
+    if (code === rejectionCode('ArrivalRecorderStopped', 'Subscription') || code === rejectionCode('PipelineUnavailable', 'Subscription')) {
+      return { status: 'failed', revision: commit.cursor, code };
+    }
+    return { status: 'closed', revision: commit.cursor, code, reason };
+  };
   try {
     subscription = await openSubscription(session, {
-      target: 'records', args: { scope: [] }, initialCredit: 1,
+      target: 'records', args: { scope: [], since: commit.recordsCursor }, initialCredit: 1,
     });
     if (subscription.ack !== 1n) {
       const rejection = subscription.ack[1];
@@ -22,7 +28,7 @@ export async function waitForAdoption(session, revision) {
           subscription.ended?.reason ?? 'records subscription ended without an outcome');
       }
       const system = frame.payload?.system;
-      if (OUTCOMES.has(system?.kind) && system.revision.value >= revision) {
+      if (OUTCOMES.has(system?.kind) && system.revision.value >= commit.cursor) {
         return { status: system.code === null ? 'adopted' : 'failed', revision: system.revision.value, code: system.code };
       }
       const answer = await subscription.credit(1);

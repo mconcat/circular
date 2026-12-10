@@ -1,5 +1,5 @@
 
-use circular_expr::{ConfigPath, EvalMode};
+use circular_expr::{ConfigPath, EvalMode, Segment};
 use circular_protocol::declaration_payload::PreprocessKind;
 
 use crate::config::{ClosedTags, ConfigConstraint, ConfigSlot, ConfigSpace, Required, SnippetSlot};
@@ -48,10 +48,39 @@ pub fn config_slots(kind: PreprocessKind) -> Vec<(ConfigPath, ConfigSlot)> {
                 (key(crate::parse_config::ParseConfig::DECODER), decoder),
                 (
                     key(crate::parse_config::ParseConfig::FIELD),
-                    mandatory(ConfigSpace::unconstrained(Shape::Base(BaseShape::String))),
+                    ConfigSlot::try_new(
+                        ConfigSpace::unconstrained(Shape::Base(BaseShape::String)),
+                        Required::Omittable { absent: None },
+                        None,
+                    )
+                    .expect("an omitted field selects the whole payload"),
                 ),
             ]
         }
+        PreprocessKind::Encode => vec![
+            (
+                key(crate::encode_config::EncodeConfig::ENCODER),
+                mandatory(
+                    ConfigSpace::try_new(
+                        Shape::Base(BaseShape::String),
+                        ConfigConstraint::ClosedTags(
+                            ClosedTags::try_from_members(crate::encode_config::ENCODERS)
+                                .expect("one encoder"),
+                        ),
+                    )
+                    .expect("encoder is a string"),
+                ),
+            ),
+            (
+                key(crate::encode_config::EncodeConfig::FIELD),
+                ConfigSlot::try_new(
+                    ConfigSpace::unconstrained(Shape::Base(BaseShape::String)),
+                    Required::Omittable { absent: None },
+                    None,
+                )
+                .expect("an omitted field selects the whole payload"),
+            ),
+        ],
         PreprocessKind::Flatten => vec![(
             key(crate::flatten::AT),
             mandatory(
@@ -63,6 +92,22 @@ pub fn config_slots(kind: PreprocessKind) -> Vec<(ConfigPath, ConfigSlot)> {
             ),
         )],
     }
+}
+
+#[must_use]
+pub fn draft(slots: &[(ConfigPath, ConfigSlot)]) -> Value {
+    Value::object(slots.iter().filter_map(|(path, slot)| {
+        let key = top_key(path);
+        slot.draft_value().map(|value| (key, value))
+    }))
+    .expect("preprocess slot keys are unique")
+}
+
+fn top_key(path: &ConfigPath) -> &str {
+    let [Segment::Key(key)] = path.segments() else {
+        panic!("a preprocess field is one top-level key")
+    };
+    key
 }
 
 fn key(name: &'static str) -> ConfigPath {
@@ -133,8 +178,9 @@ mod tests {
 
     #[test]
     fn bang_publishes_no_slot_because_its_config_must_be_empty() {
-        assert!(config_slots(PreprocessKind::Bang).is_empty());
-        assert!(crate::bang::reject_nonempty_config(&Value::Object(ObjectValue::new())).is_ok());
+        let slots = config_slots(PreprocessKind::Bang);
+        assert!(slots.is_empty());
+        assert!(crate::bang::reject_nonempty_config(&draft(&slots)).is_ok());
         assert!(
             crate::bang::reject_nonempty_config(
                 &Value::object([("at", Value::Null)]).expect("one-field object")
@@ -147,18 +193,8 @@ mod tests {
         config_slots(kind)
             .iter()
             .filter(|(_, slot)| matches!(slot.required(), Required::Mandatory))
-            .map(|(path, _)| top_key(path))
+            .map(|(path, _)| top_key(path).to_owned())
             .collect()
-    }
-
-    fn top_key(path: &ConfigPath) -> String {
-        let [segment] = path.segments() else {
-            panic!("a preprocess field is one top-level key")
-        };
-        segment
-            .as_key()
-            .expect("a preprocess field is a key segment")
-            .to_owned()
     }
 
     fn sample_config(kind: PreprocessKind) -> Value {
@@ -201,6 +237,9 @@ mod tests {
             PreprocessKind::Filter => crate::filter_config::accept_predicate(config).is_ok(),
             PreprocessKind::Bang => crate::bang::reject_nonempty_config(config).is_ok(),
             PreprocessKind::Parse => crate::parse_config::ParseConfig::from_value(config).is_ok(),
+            PreprocessKind::Encode => {
+                crate::encode_config::EncodeConfig::from_value(config).is_ok()
+            }
             PreprocessKind::Flatten => crate::flatten::FlattenConfig::from_value(config).is_ok(),
         }
     }

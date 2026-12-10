@@ -285,6 +285,75 @@ mod tests {
     }
 
     #[test]
+    fn strict_requires_both_the_key_and_the_term() {
+        let log = log([(0, 7, "write", 5)]);
+
+        let found = log.strict(&7, &"write".to_owned());
+        assert_eq!(found.at(), Some(at(0)));
+        assert_eq!(found.outcome().expect("success payload"), &ok(7, 5));
+
+        assert_eq!(
+            log.strict(&7, &"changed".to_owned()).divergence(),
+            Some(DivergenceKind::TermMismatch),
+            "a matching key with a different term must yield a term mismatch"
+        );
+        assert_eq!(
+            log.strict(&9, &"write".to_owned()).divergence(),
+            Some(DivergenceKind::KeyMiss),
+            "the original log has no entry for this key"
+        );
+    }
+
+    #[test]
+    fn content_takes_the_lowest_unconsumed_arrival_index() {
+        let log = log([(0, 1, "write", 5), (3, 2, "write", 6), (7, 3, "read", 0)]);
+        let mut consumed = ConsumedSet::new();
+
+        assert_eq!(
+            log.content(&"write".to_owned(), &mut consumed).at(),
+            Some(at(0))
+        );
+        assert_eq!(
+            log.content(&"write".to_owned(), &mut consumed).at(),
+            Some(at(3)),
+            "after the first match is consumed, the next lowest arrival index wins"
+        );
+        assert_eq!(
+            log.content(&"write".to_owned(), &mut consumed).divergence(),
+            Some(DivergenceKind::ContentMiss),
+            "no matching term remains unconsumed"
+        );
+    }
+
+    #[test]
+    fn a_record_is_consumed_at_most_once() {
+        let log = log([(0, 1, "write", 5)]);
+        let mut consumed = ConsumedSet::new();
+
+        assert!(log.content(&"write".to_owned(), &mut consumed).is_found());
+        assert_eq!(consumed.len(), 1);
+        assert!(!log.content(&"write".to_owned(), &mut consumed).is_found());
+        assert_eq!(consumed.len(), 1, "divergence consumes nothing");
+    }
+
+    #[test]
+    fn the_consumed_set_stays_within_the_log() {
+        let log = log([(0, 1, "write", 5), (1, 2, "write", 6), (2, 3, "read", 0)]);
+        let mut consumed = ConsumedSet::new();
+        let refs: BTreeSet<_> = log.refs().collect();
+
+        for term in ["write", "write", "write", "read", "read"] {
+            let _ = log.content(&term.to_owned(), &mut consumed);
+            assert!(
+                consumed.refs().all(|at| refs.contains(&at)),
+                "every consumed reference must occur in the log"
+            );
+            assert!(consumed.len() <= log.len());
+        }
+        assert_eq!(consumed.len(), 3, "only three hits marked records");
+    }
+
+    #[test]
     fn strict_never_touches_the_consumed_set() {
         let log = log([(0, 1, "write", 5)]);
         let mut consumed = ConsumedSet::new();
@@ -295,6 +364,34 @@ mod tests {
             Some(at(0)),
             "a strict lookup still yields an already consumed record; the key makes it unique"
         );
+    }
+
+    #[test]
+    fn lookups_are_deterministic_under_the_same_consumed_state() {
+        let log = log([(0, 1, "write", 5), (1, 2, "write", 6)]);
+        let mut left = ConsumedSet::new();
+        let mut right = ConsumedSet::new();
+
+        assert_eq!(
+            log.content(&"write".to_owned(), &mut left).at(),
+            log.content(&"write".to_owned(), &mut right).at()
+        );
+        assert_eq!(left, right);
+    }
+
+    #[test]
+    fn content_lookup_is_independent_of_supplied_enumeration() {
+        let ascending = log([(0, 1, "write", 5), (1, 2, "write", 6), (2, 3, "write", 7)]);
+        let shuffled = log([(2, 3, "write", 7), (0, 1, "write", 5), (1, 2, "write", 6)]);
+
+        let mut left = ConsumedSet::new();
+        let mut right = ConsumedSet::new();
+        for _ in 0..3 {
+            let a = ascending.content(&"write".to_owned(), &mut left);
+            let b = shuffled.content(&"write".to_owned(), &mut right);
+            assert_eq!(a.at(), b.at());
+            assert_eq!(a.outcome(), b.outcome());
+        }
     }
 
     #[test]
@@ -314,6 +411,30 @@ mod tests {
     }
 
     #[test]
+    fn the_residual_is_the_log_minus_the_consumed_set() {
+        let log = log([(0, 1, "write", 5), (1, 2, "read", 0), (2, 3, "write", 6)]);
+        let mut consumed = ConsumedSet::new();
+
+        let successes: Vec<_> = ["write", "read"]
+            .into_iter()
+            .filter_map(|term| log.content(&term.to_owned(), &mut consumed).at())
+            .collect();
+        assert_eq!(successes, vec![at(0), at(1)]);
+        assert_eq!(
+            consumed.refs().collect::<Vec<_>>(),
+            successes,
+            "the consumed multiset must match the multiset of successful lookups"
+        );
+        assert_eq!(
+            log.residual(&consumed)
+                .map(|(at, _)| at)
+                .collect::<Vec<_>>(),
+            vec![at(2)],
+            "every unconsumed record must appear in the residual"
+        );
+    }
+
+    #[test]
     fn the_residual_is_ordered_by_arrival_index() {
         let log = log([(5, 3, "c", 0), (1, 1, "a", 0), (3, 2, "b", 0)]);
         let consumed = ConsumedSet::new();
@@ -323,5 +444,31 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec![at(1), at(3), at(5)]
         );
+    }
+
+    #[test]
+    fn a_duplicated_correlation_key_is_rejected() {
+        let error = OutcomeLog::try_new(
+            actor("a"),
+            [
+                (at(0), record(7, "write", 5)),
+                (at(1), record(7, "write", 6)),
+            ],
+        )
+        .expect_err("duplicate correlation keys must be rejected");
+        assert_eq!(error, OutcomeLogBuildError::DuplicateCorrelation(7));
+    }
+
+    #[test]
+    fn a_duplicated_arrival_index_is_rejected() {
+        let error = OutcomeLog::try_new(
+            actor("a"),
+            [
+                (at(0), record(1, "write", 5)),
+                (at(0), record(2, "write", 6)),
+            ],
+        )
+        .expect_err("duplicate arrival indices must be rejected");
+        assert_eq!(error, OutcomeLogBuildError::DuplicateArrivalIndex(at(0)));
     }
 }

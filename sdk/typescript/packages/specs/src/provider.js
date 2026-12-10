@@ -23,7 +23,7 @@ export function createProviderBindingRegistry({ bindings = [] } = {}) {
       if (matches.length !== 1) {
         return rejected(
           matches.length === 0 ? "PROVIDER_BINDING_UNKNOWN" : "PROVIDER_BINDING_AMBIGUOUS",
-          `Constructor provenance did not resolve uniquely for ${request.constructorExport}`,
+          `expected exactly one constructor binding for ${request.constructorExport}`,
         );
       }
       return deepFreeze({ status: "resolved", binding: matches[0] });
@@ -33,7 +33,7 @@ export function createProviderBindingRegistry({ bindings = [] } = {}) {
       if (candidates.length !== 1) {
         return rejected(
           candidates.length === 0 ? "PROVIDER_CANONICAL_MISSING" : "PROVIDER_CANONICAL_AMBIGUOUS",
-          `Canonical constructor did not resolve uniquely for ${actorType}`,
+          `expected exactly one canonical constructor for ${actorType}`,
         );
       }
       return deepFreeze({ status: "resolved", binding: candidates[0] });

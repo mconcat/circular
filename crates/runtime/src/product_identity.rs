@@ -93,6 +93,7 @@ pub fn record_actor_value(actor: &ActorId) -> Result<Value> {
     match actor {
         ActorId::System(crate::SystemActor::Stream) => Ok(Value::Int(1)),
         ActorId::System(crate::SystemActor::Pipeline) => Ok(Value::Int(2)),
+        ActorId::System(crate::SystemActor::Edit) => Ok(Value::Int(3)),
         _ => actor_value(actor),
     }
 }
@@ -102,6 +103,7 @@ pub fn record_actor_from_value(value: &Value) -> Result<ActorId> {
     match value {
         Value::Int(1) => Ok(ActorId::System(crate::SystemActor::Stream)),
         Value::Int(2) => Ok(ActorId::System(crate::SystemActor::Pipeline)),
+        Value::Int(3) => Ok(ActorId::System(crate::SystemActor::Edit)),
         Value::Object(_) => actor_from_value(value),
         _ => Err(ProductIdentityError::Malformed("record actor arm")),
     }
@@ -125,7 +127,9 @@ pub fn record_stamp(
             sequence,
             revision,
         )),
-        producer @ ActorId::System(SystemActor::Stream | SystemActor::Pipeline) => {
+        producer @ ActorId::System(
+            SystemActor::Stream | SystemActor::Pipeline | SystemActor::Edit,
+        ) => {
             circular_core::Stamp::from_system_record_producer_at(hlc, producer, sequence, revision)
                 .ok_or(ProductIdentityError::Malformed("record producer"))
         }
@@ -160,6 +164,17 @@ pub fn wire_edge(edge: &EdgeId) -> circular_protocol::declaration_payload::EdgeK
             ordinal: *ordinal,
         }),
         EdgeId::Outcome { target } => EdgeKey::Outcome(wire_named_actor(target)),
+        EdgeId::ConfigReference {
+            from,
+            target,
+            slot,
+            installed,
+        } => EdgeKey::ConfigReference {
+            from: wire_endpoint(from),
+            target: wire_named_actor(target),
+            slot: slot.clone(),
+            installed: *installed,
+        },
     }
 }
 
@@ -300,6 +315,17 @@ pub fn edge_from_wire(edge: &circular_protocol::declaration_payload::EdgeKey) ->
             to: endpoint(&key.to)?,
             ordinal: key.ordinal,
         },
+        EdgeKey::ConfigReference {
+            from,
+            target,
+            slot,
+            installed,
+        } => EdgeId::ConfigReference {
+            from: endpoint(from)?,
+            target: named_actor_from_wire(target)?,
+            slot: slot.clone(),
+            installed: *installed,
+        },
         EdgeKey::Outcome(target) => EdgeId::Outcome {
             target: named_actor_from_wire(target)?,
         },
@@ -348,6 +374,24 @@ mod tests {
             ]),
         ]);
         assert_eq!(value, expected, "order is hierarchy, so it is not sorted");
+    }
+
+    #[test]
+    fn a_actor_key_is_a_product_without_an_arm_tag() {
+        let actor = ActorId::Scoped {
+            scope: ScopeId::root(),
+            local: LocalKey::Named(name("counter")),
+        };
+        let value = actor_value(&actor).expect("this actor key uses a published variant");
+        let Value::Object(object) = &value else {
+            panic!("the actor key must be an object, got {value:?}");
+        };
+        assert_eq!(object.len(), 2);
+        assert_eq!(
+            object.get("local"),
+            Some(&Value::string("counter".to_owned()))
+        );
+        assert_eq!(object.get("scope"), Some(&Value::array(Vec::new())));
     }
 
     #[test]
@@ -437,7 +481,7 @@ mod tests {
         }
         for bad in [
             Value::Int(0),
-            Value::Int(3),
+            Value::Int(4),
             Value::Int(-1),
             Value::UInt(1),
             Value::array([Value::Int(1)]),
@@ -454,7 +498,7 @@ mod tests {
                 circular_core::Hlc::from_physical(circular_core::Tick::ZERO),
                 heartbeat,
                 circular_core::Sequence::new(0).unwrap(),
-                circular_core::RevisionEpochId::new(1).unwrap()
+                circular_core::RevisionEpochId::new(1)
             )
             .is_err()
         );

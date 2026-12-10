@@ -62,6 +62,7 @@ impl Adder for Duration {
     fn add<'a>(&'a self, rhs: &dyn Val) -> Result<Cow<'a, dyn Val>, crate::ExecutionError> {
         if let Some(rhs) = rhs.downcast_ref::<Duration>() {
             Ok(Cow::<dyn Val>::Owned(Box::new(Duration(
+                // todo report the proper values in the error
                 self.0
                     .checked_add(&rhs.0)
                     .ok_or_else(|| ExecutionError::Overflow("add", Value::Null, Value::Null))?,
@@ -90,6 +91,7 @@ impl Subtractor for Duration {
     fn sub<'a>(&'a self, rhs: &'_ dyn Val) -> Result<Cow<'a, dyn Val>, ExecutionError> {
         if let Some(rhs) = rhs.downcast_ref::<Duration>() {
             Ok(Cow::<dyn Val>::Owned(Box::new(Duration(
+                // todo report the proper values in the error
                 self.0
                     .checked_sub(&rhs.0)
                     .ok_or_else(|| ExecutionError::Overflow("add", Value::Null, Value::Null))?,

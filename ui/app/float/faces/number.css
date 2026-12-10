@@ -1,0 +1,49 @@
+.node .nmP{position:relative;height:100%;box-sizing:border-box;overflow:hidden;background:var(--panel);box-shadow:inset 0 0 0 1px var(--well-rim)}
+.node .nmP [hidden]{display:none!important}
+/* Recessed meter well above the baseline rule */
+.node .nmP .nm-well{position:absolute;left:3px;right:1px;top:1px;bottom:20px;background:var(--well);pointer-events:none}
+/* The head: the declared name is the form's print, plus delta badge on the right. */
+.node .nmP .hd{position:absolute;left:11px;top:6px;max-width:calc(100% - 62px);overflow:hidden;text-overflow:ellipsis;font-weight:600;color:var(--ink2);text-transform:uppercase;font-size:9.5px;letter-spacing:.04em}
+.node .nmP .dl{position:absolute;right:10px;top:5px;padding:0 5px;border-radius:2px;font:600 10px/14px var(--mono);font-variant-numeric:tabular-nums;color:var(--em-core);background:var(--em-fill);box-shadow:inset 0 0 0 1px color-mix(in srgb,var(--em-core) 35%,transparent)}
+.node .nmP .dl[data-dir="dn"]{color:var(--kt-moved);background:color-mix(in srgb,var(--k-moved) 14%,transparent);box-shadow:inset 0 0 0 1px color-mix(in srgb,var(--k-moved) 35%,transparent)}
+.node .nmP .dl[data-dir="eq"]{color:var(--ink2);background:var(--flap);box-shadow:inset 0 0 0 1px var(--line)}
+.node .nmP .sp{position:absolute;pointer-events:none;overflow:visible}
+.node .nmP .sp svg{display:block;overflow:visible}
+.node .nmP .sp .gr{stroke:var(--wave-grid);stroke-width:1}
+.node .nmP .sp .ref{stroke:var(--em-age-2);stroke-width:1.2;stroke-dasharray:3 3}
+.node .nmP .sp .area{fill:var(--em-fill)}
+.node .nmP .sp .halo{fill:none;stroke:var(--em-halo);stroke-width:5.5;stroke-linecap:round;stroke-linejoin:round}
+.node .nmP .sp .core{fill:none;stroke:var(--em-core);stroke-width:1.85;stroke-linecap:round;stroke-linejoin:round}
+.node .nmP .sp .dot{fill:var(--em-core)}
+/* The baseline rule separating the meter well from the facts bezel. */
+.node .nmP .ln{position:absolute;left:3px;right:1px;height:0;border-top:1px solid var(--well-rim)}
+.node .nmP[data-st="value"] .ln::after{content:"";position:absolute;left:8px;top:-1px;width:36px;height:1.5px;background:var(--em-core)}
+.node .nmP[data-st="unread"] .ln{border-top-style:dashed}
+.node .nmP .hv{position:absolute;left:11px;cursor:default;text-shadow:0 1px 0 color-mix(in srgb,var(--well) 60%,transparent)}
+/* No emission yet: a recessed digit slot reticle. */
+.node .nmP .slot{position:absolute;left:11px;display:block;background:var(--flap);border-radius:2px;box-shadow:inset 0 0 0 1px var(--pr2)}
+.node .nmP .slot::after{content:"";position:absolute;left:22%;right:22%;top:50%;height:1.5px;background:var(--pr2)}
+/* Text written on the line: a value that is no number, or a failed emission. */
+.node .nmP .on{position:absolute;left:11px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;cursor:default}
+.node .nmP .on.v{font:600 16px/20px var(--sans);color:var(--ink)}
+.node .nmP .on.x{font:600 var(--fs-read)/var(--lh-read) var(--sans);color:var(--kt-block);padding:1px 6px;background:color-mix(in srgb,var(--k-block) 14%,transparent);border-radius:2px;box-shadow:inset 0 0 0 1px color-mix(in srgb,var(--k-block) 40%,transparent)}
+.node .nmP .on.x i{font-style:normal}
+/* The ledger: the emissions before the hero value, stacked in the grain tier. */
+.node .nmP .lg{position:absolute;width:max-content;right:10px;overflow:hidden;font:400 var(--fs-grain)/var(--lh-grain) var(--mono);color:var(--ink2);text-align:right;font-variant-numeric:tabular-nums;white-space:pre;cursor:default}
+.node .nmP .lg:not([data-columns="3"]) .at,.node .nmP .lg[data-columns="1"] .seq{display:none}
+.node .nmP .lg b{font-weight:500;color:var(--ink)}
+.node .nmP .lg u{text-decoration:none;color:var(--ink3)}
+.node .nmP .lg div:last-child b{color:var(--em-core);font-weight:600}
+.node .nmP .lg div.k b{color:var(--kt-block)}
+.node .nmP .lg div.nw,.node .nmP .lg div.h{color:var(--ink);font-weight:600}
+.node .nmP .lg div.h u{color:var(--ink2)}
+.node .nmP .lg div.fd{transition:color .6s ease-out}
+/* The facts bezel at the foot of the meter. */
+.node .nmP .fx{position:absolute;left:3px;right:1px;padding:0 8px;display:flex;align-items:center;gap:4px;background:var(--bezel);font:400 10px/13px var(--mono);color:var(--ink2);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.node .nmP .fx b{font-weight:600;color:var(--ink)}
+.node .nmP .fx .w{font-family:var(--sans);cursor:default}
+.node .nmP .fx .k{font-family:var(--sans);font-weight:600;color:var(--kt-block)}
+.node .nmP .fx .more{color:var(--ink);font-weight:600;cursor:default}
+/* Far zoom: the printed head, delta, ledger, facts and failure words hide; hero value, sparkline, slot and ✕ stay. */
+.node.ins-far .nmP .hd,.node.ins-far .nmP .dl,.node.ins-far .nmP .fx,.node.ins-far .nmP .lg,.node.ins-far .nmP .on.x .xw{visibility:hidden}
+@media (prefers-reduced-motion:reduce){.node .nmP .lg div.fd{transition:none}}

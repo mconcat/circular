@@ -1,25 +1,27 @@
 import { reason, reasonText } from './reasons.mjs';
 import { escape, kicker, resultRows, reasonCell, formatDuration } from './view-registry.mjs';
+import tableFace from '../float/faces/table.mjs';
 
 export const assemblyCode = 'ASSEMBLY_STATE_UNREPORTED';
+const windowKey = 'inactivity_timeout';
 const declared = (config, key) => config && typeof config === 'object' && config[key] != null
   && ['bigint', 'number'].includes(typeof config[key]) ? String(config[key]) : null;
 
 export function assemblyInput(node) {
   const config = node.declaration?.config;
-  return { assembly: { capacity: declared(config, 'capacity'), window: declared(config, 'inactivity_timeout'), code: assemblyCode } };
+  return { assembly: { capacity: declared(config, 'capacity'), window: declared(config, windowKey), code: assemblyCode } };
 }
 
 const titled = (element, text) => { if (element && element.title !== text) element.title = text; };
-const inactivity = declaredMs => {
+export const inactivity = declaredMs => {
   const duration = formatDuration(declaredMs);
   return duration ? `<span title="${escape(duration.title)}">${escape(duration.text)} inactivity window</span>`
     : `<span data-reason="UNDECLARED">${escape(`Inactivity window ${reasonText('UNDECLARED').toLowerCase()}`)}</span>`;
 };
 
-const capacity = declared => declared == null
+export const capacity = declared => declared == null
   ? `<span data-reason="UNDECLARED">${escape(`Slot capacity ${reasonText('UNDECLARED').toLowerCase()}`)}</span>`
-  : `<span>${escape(`— / ${declared} slots in use`)}</span>`;
+  : `<span>${escape(`Slots used: — / ${declared}`)}</span>`;
 
 export function updateAssemblyView(card, node) {
   if (!node?.assembly) return;
@@ -33,10 +35,20 @@ export function updateAssemblyView(card, node) {
   }
 }
 
+const heads = ['Key', 'Parts'];
+export function assemblyFaceData(node) {
+  const assembly = node.assembly;
+  return { sub: node.viewConfig?.heading ?? null, seq: null, port: null, total: null, prev: null,
+    m: { state: 'assembly', rows: [], cols: [{ label: heads[0], path: null, t: 'key', group: '', leaf: heads[0] }, { label: heads[1], path: null, t: 'slots', group: '', leaf: heads[1] }],
+      asm: { capacity: assembly.capacity, code: assembly.code, reason: reasonText(assembly.code),
+        slots: capacity(assembly.capacity), window: inactivity(assembly.window), key: windowKey,
+        declared: formatDuration(assembly.window)?.title ?? null } } };
+}
+
 export default {
   kind: 'assembly',
   render: n => kicker(n.viewConfig?.heading) +
-    resultRows(['Key', 'Parts'], [['—', n.assembly?.code ? reasonCell(n.assembly.code) : '—']]) +
+    resultRows(heads, [['—', n.assembly?.code ? reasonCell(n.assembly.code) : '—']]) +
     `<div class="viewer-message facts" data-assembly-unread>${n.assembly ? `${capacity(n.assembly.capacity)}${inactivity(n.assembly.window)}` : ''}</div>`,
   glance: {
     cells: n => {
@@ -48,9 +60,10 @@ export default {
     reduced: ['capacity', 'open'],
     names: ['capacity'],
   },
-  defaultFor: ['assemble'],
-  reads: ['capacity', 'inactivity_timeout'],
+  defaultFor: [],
+  reads: ['capacity', windowKey],
   size: { height: 248, min: 174 },
   input: assemblyInput,
   update: updateAssemblyView,
+  floating: { face: tableFace, data: assemblyFaceData },
 };

@@ -29,6 +29,7 @@ where
     I: EventInjectionPort<
             C,
             Mount = D::InjectionMount,
+            Actor = D::InjectionActor,
             Payload = D::InjectionPayload,
             IdempotencyKey = D::IdempotencyKey,
             Accepted = D::InjectionAccepted,
@@ -40,7 +41,7 @@ where
             Accepted = D::TransitionAccepted,
             Rejection = D::TransitionRejection,
         >,
-    R: LifecyclePort<C, Domain = D::Lifecycle, Rejection = D::LifecycleRejection>,
+    R: LifecyclePort<C, Rejection = D::LifecycleRejection>,
     Q: QueryPort<
             C,
             Name = D::QueryName,
@@ -67,18 +68,27 @@ where
         payload: SessionPayload<D>,
     ) -> Option<SessionPayload<D>> {
         match payload {
-            SessionPayload::Declaration(command) => Some(SessionPayload::CommandResult(
-                self.dispatcher.dispatch_declaration(correlation, command),
+            SessionPayload::Declaration(edit) => Some(SessionPayload::CommandResult(
+                self.dispatcher.dispatch_declaration(correlation, edit),
             )),
-            SessionPayload::Query(request) => Some(SessionPayload::QueryResult(
-                self.dispatcher.dispatch_query(correlation, request),
-            )),
+            SessionPayload::Query(request) => self
+                .dispatcher
+                .dispatch_query(correlation, request)
+                .map(SessionPayload::QueryResult),
             SessionPayload::QueryClose => Some(SessionPayload::QueryResult(
                 self.dispatcher.dispatch_query_close(correlation),
             )),
             SessionPayload::Inject(injection) => Some(SessionPayload::InjectAck(
                 self.dispatcher.dispatch_injection(correlation, injection),
             )),
+            SessionPayload::TypeKeys(keys) => self
+                .dispatcher
+                .dispatch_type_keys(correlation, keys)
+                .map(SessionPayload::TypeKeysAck),
+            SessionPayload::ResizeTerminal(request) => self
+                .dispatcher
+                .dispatch_resize_terminal(correlation, request)
+                .map(SessionPayload::ResizeTerminalAck),
             SessionPayload::LedgerTransition(transition) => Some(SessionPayload::TransitionResult(
                 self.dispatcher
                     .dispatch_ledger_transition(correlation, transition),
@@ -107,6 +117,8 @@ where
             | SessionPayload::Frame(_)
             | SessionPayload::SubscriptionEnded(_)
             | SessionPayload::InjectAck(_)
+            | SessionPayload::TypeKeysAck(_)
+            | SessionPayload::ResizeTerminalAck(_)
             | SessionPayload::TransitionResult(_)
             | SessionPayload::LifecycleResult(_) => None,
         }
@@ -117,12 +129,11 @@ where
 mod tests {
     use super::*;
     use crate::{
-        Anchor, CommandResult, DeclarationCommand, DeclarationDomain, DeclarationVerb,
-        EventInjectionVerb, ExperimentalPayload, Injection, Kind, LedgerDomain, LedgerTransition,
-        LedgerTransitionVerb, Lifecycle, LifecycleAccepted, LifecycleDomain, LifecycleVerb,
-        PageEnd, PageStep, PositiveCredit, PositiveFrameCount, QueryPage, QueryRequest,
-        QueryResult, QueryVerb, ReplayControlPayload, ReplayControlVerb, Subscribe,
-        SubscriptionTerminationDomain, SubscriptionVerb, Target,
+        Anchor, CommandResult, DeclarationDomain, DeclarationVerb, EditRequest, EventInjectionVerb,
+        ExperimentalPayload, Injection, Kind, LedgerDomain, LedgerTransition, LedgerTransitionVerb,
+        Lifecycle, LifecycleAccepted, LifecycleVerb, PageEnd, PageStep, PositiveCredit,
+        PositiveFrameCount, QueryPage, QueryRequest, QueryResult, QueryVerb, ReplayControlPayload,
+        ReplayControlVerb, Subscribe, SubscriptionTerminationDomain, SubscriptionVerb, Target,
     };
     use std::cell::RefCell;
     use std::rc::Rc;
@@ -173,25 +184,10 @@ mod tests {
 
     impl DeclarationDomain for Domain {
         type CommitId = &'static str;
-        type ScopeDeclaration = &'static str;
         type Scope = &'static str;
-        type EpochId = &'static str;
         type ExpectedRevision = &'static str;
-        type ActorId = &'static str;
-        type ActorDecl = &'static str;
-        type EdgeId = &'static str;
-        type EdgeAttrs = &'static str;
-        type ScopeSeg = &'static str;
-        type ExportName = &'static str;
-        type ExportMount = &'static str;
-        type AnnotationId = &'static str;
-        type Annotation = &'static str;
-        type PresentationOwner = &'static str;
-        type Presentation = &'static str;
-        type Flags = &'static str;
+        type EditCommands = Vec<&'static str>;
         type AuthoringEnvironment = &'static str;
-        type TemplateName = String;
-        type TemplateCommands = Vec<circular_core::Value>;
     }
 
     impl LedgerDomain for Domain {
@@ -199,10 +195,7 @@ mod tests {
         type ApprovalDecision = &'static str;
         type ObservationControl = &'static str;
         type AgentHarness = &'static str;
-    }
-
-    impl LifecycleDomain for Domain {
-        type AuthoringRevision = &'static str;
+        type AgentTerminal = &'static str;
     }
 
     impl SessionDomain for Domain {
@@ -239,6 +232,7 @@ mod tests {
         type SubscriptionTermination = Termination;
 
         type InjectionMount = &'static str;
+        type InjectionActor = &'static str;
         type InjectionPayload = &'static str;
         type IdempotencyKey = &'static str;
         type InjectionAccepted = &'static str;
@@ -248,7 +242,6 @@ mod tests {
         type TransitionAccepted = &'static str;
         type TransitionRejection = &'static str;
 
-        type Lifecycle = Self;
         type LifecycleRejection = &'static str;
 
         type ReplayControl = Replay;
@@ -281,7 +274,7 @@ mod tests {
         fn dispatch_declaration(
             &mut self,
             _correlation: &CorrelationId<u32>,
-            _command: DeclarationCommand<Domain>,
+            _edit: EditRequest<Domain>,
         ) -> CommandResult<Self::Accepted, Self::Rejection> {
             self.0.note("declaration");
             CommandResult::Accepted("declaration accepted")
@@ -290,6 +283,7 @@ mod tests {
 
     impl EventInjectionPort<u32> for Ports {
         type Mount = &'static str;
+        type Actor = &'static str;
         type Payload = &'static str;
         type IdempotencyKey = &'static str;
         type Accepted = &'static str;
@@ -302,6 +296,22 @@ mod tests {
         ) -> CommandResult<Self::Accepted, Self::Rejection> {
             self.0.note("injection");
             CommandResult::Rejected("injection refused")
+        }
+
+        fn dispatch_type_keys(
+            &mut self,
+            _: &CorrelationId<u32>,
+            _: crate::TypeKeys<Self::Mount, Self::Payload>,
+        ) -> Option<CommandResult<Self::Accepted, Self::Rejection>> {
+            None
+        }
+
+        fn dispatch_resize_terminal(
+            &mut self,
+            _: &CorrelationId<u32>,
+            _: crate::ResizeTerminal<Self::Actor>,
+        ) -> Option<CommandResult<Self::Accepted, Self::Rejection>> {
+            None
         }
     }
 
@@ -321,17 +331,16 @@ mod tests {
     }
 
     impl LifecyclePort<u32> for Ports {
-        type Domain = Domain;
         type Rejection = &'static str;
 
         fn dispatch_lifecycle(
             &mut self,
             _correlation: &CorrelationId<u32>,
-            control: Lifecycle<Domain>,
+            control: Lifecycle,
         ) -> CommandResult<LifecycleAccepted, Self::Rejection> {
             self.0.note("lifecycle");
             match control {
-                Lifecycle::Resume { .. } => CommandResult::Accepted(LifecycleAccepted::Resumed),
+                Lifecycle::Resume => CommandResult::Accepted(LifecycleAccepted::Resumed),
                 Lifecycle::Pause { .. } => CommandResult::Accepted(LifecycleAccepted::Paused),
             }
         }
@@ -356,16 +365,16 @@ mod tests {
                 Self::Cursor,
                 Self::Since,
             >,
-        ) -> QueryResult<Self::Page, Self::Rejection> {
+        ) -> Option<QueryResult<Self::Page, Self::Rejection>> {
             self.0.note("query");
-            QueryResult::Accepted(QueryPage::new(
+            Some(QueryResult::Accepted(QueryPage::new(
                 Anchor::LogUpperBound(3),
                 ["item"],
                 PageEnd::Complete,
                 None,
                 None,
                 None,
-            ))
+            )))
         }
 
         fn close_query(
@@ -442,9 +451,12 @@ mod tests {
 
         let cases: [(Payload, Kind<ExperimentalVerb>, &'static str); 7] = [
             (
-                Payload::Declaration(DeclarationCommand::RetireActor {
-                    epoch: "e",
-                    id: "n",
+                Payload::Declaration(EditRequest {
+                    commit_id: "c",
+                    scope: "s",
+                    expected_revision: None,
+                    expected_environment: "e",
+                    commands: vec!["n"],
                 }),
                 Kind::Declaration(DeclarationVerb::CommandResult),
                 "declaration",
@@ -480,9 +492,7 @@ mod tests {
                 "subscribe",
             ),
             (
-                Payload::Lifecycle(Lifecycle::Resume {
-                    expected_authoring_revision: "rev",
-                }),
+                Payload::Lifecycle(Lifecycle::Resume),
                 Kind::Lifecycle(LifecycleVerb::LifecycleResult),
                 "lifecycle",
             ),

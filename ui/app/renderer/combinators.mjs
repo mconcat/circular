@@ -1,42 +1,35 @@
 import { address } from './edit.mjs';
-import { GAP, STEP_ROOM, TRACK } from './layout.mjs';
-import { place, clear } from './placement.mjs';
-import { captionBoxes } from './card-size.mjs';
+import { GAP, GRID, footprint } from './layout.mjs';
+import { place } from './placement.mjs';
+import { captionBoxes, chipBox, chipRoom, stepRoom } from './card-size.mjs';
 import { readQueryCatalog } from './session.mjs';
+import { actorCreateInputSlotFromValue, sameValue } from '@circular/protocol';
+import { slotFromAnswer } from './config-fields.mjs';
+import { DEFAULT_EDGE_ATTRS } from '@circular/protocol/declaration';
+import { valueText } from './value-text.mjs';
+import { formatDuration } from './view-registry.mjs';
+import { deliveryWords, wireWords } from './record-words.mjs';
 
-const CARD_CLEAR = 12;
-const chipBox = (at, room) => ({ x: at.x - room.w / 2, y: at.y - room.h / 2, w: room.w, h: room.h });
-const cardBox = n => ({ x: n.x, y: n.y, w: Number(n.width), h: Number(n.height) });
-
-export function chipPlaces(inlet, steps, placed, cards, room, metrics) {
+export function chipPlaces(inlet, steps, placed, cards, room) {
   if (!inlet || steps === 0) return [];
-  const front = Math.min(inlet.x, ...(inlet.card ? captionBoxes(inlet.card, metrics) : []).filter(box => box.side === 'in').map(box => box.x));
-  const chips = placed.map(at => chipBox(at, room)), boxes = cards.flatMap(card => [cardBox(card), ...captionBoxes(card, metrics)]);
-  const preferred = Array.from({ length: steps }, (_, i) => front - GAP / 2 - STEP_ROOM / 2 - (steps - 1 - i) * STEP_ROOM);
-  const band = { y: inlet.y - room.h / 2, h: room.h };
-  const left = boxes.filter(b => b.x + b.w <= front && !(b.y >= band.y + band.h + CARD_CLEAR || band.y >= b.y + b.h + CARD_CLEAR));
-  const need = Math.max(0, ...left.map(b => b.x + b.w + CARD_CLEAR - (preferred[0] - room.w / 2)));
-  const shift = need <= front - CARD_CLEAR - (preferred[steps - 1] + room.w / 2) ? need : 0;
-  const xs = preferred.map(x => x + shift);
-  let top = inlet.y - room.h / 2, lowered = false;
-  for (;;) {
-    const row = xs.map(x => ({ x: x - room.w / 2, y: top, w: room.w, h: room.h }));
-    const below = [...chips.filter(c => row.some(b => !clear(b, c, TRACK))).map(c => c.y + c.h + TRACK),
-      ...boxes.filter(c => row.some(b => !clear(b, c, CARD_CLEAR))).map(c => c.y + c.h + CARD_CLEAR)];
-    if (!below.length) break;
-    top = Math.max(...below);
-    lowered = true;
-  }
-  const y = lowered ? top + room.h / 2 : inlet.y;
-  const places = xs.map(x => ({ x, y }));
-  placed.push(...places);
-  return places;
+  const front = Math.min(inlet.x, ...(inlet.card ? captionBoxes(inlet.card) : []).filter(box => box.side === 'in').map(box => box.x));
+  const step = Math.ceil(stepRoom(room) / GRID) * GRID;
+  const asked = Array.from({ length: steps }, (_, i) => chipBox({
+    x: front - GAP / 2 - step / 2 - (steps - 1 - i) * step, y: inlet.y }, room));
+  const at = place(asked, [...cards.map(n => footprint(n)), ...placed.map(at => chipBox(at, room))])
+    .map(p => ({ x: p.x + room.w / 2, y: p.y + room.h / 2 }));
+  placed.push(...at);
+  return at;
 }
 
-export function draftChipPlace(at, cards, room, metrics) {
-  const around = cards.flatMap(card => [cardBox(card), ...captionBoxes(card, metrics)])
-    .map(c => ({ x: c.x - room.w / 2, y: c.y - room.h / 2, w: c.w + room.w, h: c.h + room.h }));
-  return place([{ x: at.x, y: at.y, w: 0, h: 0 }], around, { grid: 1, margin: CARD_CLEAR })[0];
+export function placedChips({ nodes, edges, notes = [] }, metrics) {
+  const placed = [], room = chipRoom(metrics);
+  return edges.map(edge => {
+    if (!edge.combinators?.length) return edge;
+    const card = nodes.find(n => n.id === edge.to), inlet = card?.in.find(p => p[0] === edge.in);
+    const at = chipPlaces(inlet && { x: card.x, y: card.y + inlet[2], card }, edge.combinators.length, placed, [...nodes, ...notes], room);
+    return { ...edge, combinators: edge.combinators.map((c, i) => ({ ...c, ...at[i] })) };
+  });
 }
 
 export function changeCombinator(edge, index, direction) {
@@ -56,39 +49,32 @@ export function changeCombinator(edge, index, direction) {
 export function changeStep(edge, index, kind, config, kinds) {
   const preprocess = [...(edge.attributes.preprocess ?? [])];
   const refuse = code => { throw Object.assign(new Error(code), { code }); };
-  if (index === preprocess.length) {
+  if (index === null) {
     if (!kinds.includes(kind)) refuse('EDGE_PREPROCESS_STEP');
     preprocess.push({ kind, config });
-  } else if (preprocess[index]?.kind === kind) preprocess[index] = { kind, config: { ...preprocess[index].config, ...config } };
+  } else if (preprocess[index]?.kind === kind) preprocess[index] = { kind, config };
   else refuse('EDIT_UNAVAILABLE');
   return {kind:'UpsertEdge', edge:address(edge.address),
     declaration:{...edge.address, attrs:{...edge.attributes, preprocess}}};
 }
 
-export async function readPreprocessKinds(session) {
-  return (await readQueryCatalog(session)).anchor.preprocess.map(entry => entry.kind);
+export async function readPreprocess(session) {
+  return Promise.all((await readQueryCatalog(session)).anchor.preprocess.map(async ({ kind, slots, draft }) =>
+    ({ kind, draft, slots: await Promise.all(slots.map(slot => slotFromAnswer(actorCreateInputSlotFromValue(slot)))) })));
 }
-
-const DELIVERY = { Lossless: 'Lossless',
-  BestEffortDropNewest: { mode: 'BestEffort', onFull: 'DropNewest' },
-  BestEffortDropOldest: { mode: 'BestEffort', onFull: 'DropOldest' } };
 export const deliveryName = delivery => typeof delivery === 'string' ? delivery : delivery.mode + delivery.onFull;
-export const deliveryExecuted = delivery => Object.hasOwn(DELIVERY, deliveryName(delivery));
-const gcd = (a, b) => b === 0n ? a : gcd(b, a % b);
-export function changeInletSettings(edge, shownDelay, values) {
-  const observed = edge.attributes.policy.delivery;
-  const delivery = Object.hasOwn(DELIVERY, values.delivery) ? DELIVERY[values.delivery]
-    : values.delivery === deliveryName(observed) ? observed : undefined;
-  if (!delivery) return null;
-  let delay = edge.attributes.delay;
-  if (Number(values.delay) !== shownDelay) {
-    if (!/^\d+$/.test(values.delay)) return null;
-    const num = BigInt(values.delay), den = 1000n, d = num === 0n ? den : gcd(num, den);
-    delay = { num: num / d, den: den / d };
+export const stepText = step => Object.values(step.config ?? {}).map(value => valueText(value).text).join(' · ');
+export function inletSettings({ delay, policy }) {
+  const said = [];
+  if (!sameValue(delay, DEFAULT_EDGE_ATTRS.delay)) {
+    const ms = delay.num * 1000n, whole = ms % delay.den === 0n;
+    const shown = formatDuration(whole ? ms / delay.den : Number(ms) / Number(delay.den));
+    said.push({ text: wireWords.delay(shown.text), title: wireWords.delay(whole ? shown.title : `${delay.num}/${delay.den} s`) });
   }
-  if (values.capacity !== '' && !/^[1-9]\d*$/.test(values.capacity)) return null;
-  const policy = values.capacity === '' ? { delivery } : { delivery, capacity: BigInt(values.capacity) };
-  return {kind:'UpsertEdge', edge:address(edge.address),
-    declaration:{...edge.address, attrs:{...edge.attributes, delay, policy}}};
+  if (!sameValue(policy, DEFAULT_EDGE_ATTRS.policy)) {
+    const name = deliveryName(policy.delivery), word = Object.hasOwn(deliveryWords, name) ? deliveryWords[name] : name;
+    said.push({ text: word, title: word });
+    if (policy.capacity !== undefined) said.push({ text: wireWords.capacity(policy.capacity), title: wireWords.capacity(policy.capacity) });
+  }
+  return said.length ? said : null;
 }
-

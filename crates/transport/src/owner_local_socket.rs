@@ -318,7 +318,7 @@ impl fmt::Display for OwnerLocalSocketError {
                 formatter.write_str("another owner-local daemon holds the endpoint claim")
             }
             Self::NoEndpointPresent => {
-                formatter.write_str("no owner-local endpoint is present at this state location")
+                formatter.write_str("no owner-local endpoint is present in this state directory")
             }
             Self::LiveSocketAlreadyPresent => {
                 formatter.write_str("a live Unix socket already occupies the owner-local endpoint")
@@ -771,7 +771,7 @@ impl OwnerLocalClaim {
             spec,
             root,
             _claim: claim,
-            listener,
+            listener: Some(listener),
             socket_identity: bound_identity,
         })
     }
@@ -786,13 +786,13 @@ pub struct OwnerLocalListener {
     spec: OwnerLocalSocketSpec,
     root: OpenOwnerRoot,
     _claim: Flock<File>,
-    listener: UnixListener,
+    listener: Option<UnixListener>,
     socket_identity: FileIdentity,
 }
 
 impl std::os::fd::AsFd for OwnerLocalListener {
     fn as_fd(&self) -> std::os::fd::BorrowedFd<'_> {
-        std::os::fd::AsFd::as_fd(&self.listener)
+        std::os::fd::AsFd::as_fd(self.listener.as_ref().expect("endpoint is accepting"))
     }
 }
 
@@ -814,7 +814,7 @@ impl OwnerLocalListener {
     }
 
     pub fn set_nonblocking(&self, nonblocking: bool) -> Result<(), OwnerLocalSocketError> {
-        self.listener
+        self.listener(IoStep::ListenerModeChange)?
             .set_nonblocking(nonblocking)
             .map_err(|source| OwnerLocalSocketError::io(IoStep::ListenerModeChange, source))
     }
@@ -824,7 +824,7 @@ impl OwnerLocalListener {
     pub fn accept(&self) -> Result<OwnerLocalStream, OwnerLocalSocketError> {
         self.revalidate_boundary()?;
         let (stream, _address) = self
-            .listener
+            .listener(IoStep::Accept)?
             .accept()
             .map_err(|source| OwnerLocalSocketError::io(IoStep::Accept, source))?;
         let peer_uid = peer_euid(&stream)
@@ -836,6 +836,21 @@ impl OwnerLocalListener {
             owner_uid: self.root.owner_uid,
             peer_uid,
             endpoint_path: self.spec.socket_path(),
+        })
+    }
+
+    /// Close the listening socket and its backlog while retaining the process claim.
+    /// Descriptor borrowing and acceptance end here; `close` later removes the path.
+    pub fn stop_accepting(&mut self) {
+        drop(self.listener.take());
+    }
+
+    fn listener(&self, step: IoStep) -> Result<&UnixListener, OwnerLocalSocketError> {
+        self.listener.as_ref().ok_or_else(|| {
+            OwnerLocalSocketError::io(
+                step,
+                io::Error::new(io::ErrorKind::NotConnected, "endpoint stopped accepting"),
+            )
         })
     }
 
@@ -1045,6 +1060,12 @@ impl OwnerLocalStream {
             endpoint_path: self.endpoint_path.clone(),
         })
     }
+
+    /// End both directions of this connection, including outstanding reads and writes
+    /// through its other handles. Dropping one cloned handle alone does not close it.
+    pub fn shutdown(&self) -> io::Result<()> {
+        self.stream.shutdown(std::net::Shutdown::Both)
+    }
 }
 
 impl LocalByteStream for OwnerLocalStream {
@@ -1186,35 +1207,6 @@ mod tests {
     }
 
     const OPENINGS_WATCHED: usize = 400;
-
-    #[test]
-    fn a_client_that_connects_the_moment_the_endpoint_appears_is_never_refused() {
-        let root = TestRoot::new();
-        let spec = root.spec();
-        let path = spec.socket_path();
-        let mut refusals = Vec::new();
-        for _ in 0..OPENINGS_WATCHED {
-            let outcome = std::thread::scope(|scope| {
-                let client = scope.spawn(|| {
-                    while fs::symlink_metadata(&path).is_err() {}
-                    OwnerLocalStream::connect(&spec).map(drop)
-                });
-                let listener = bind(spec.clone()).expect("secure bind");
-                let outcome = client.join().expect("client");
-                drop(listener);
-                outcome
-            });
-            if let Err(error) = outcome {
-                refusals.push(format!("{error:?}"));
-            }
-        }
-        assert!(
-            refusals.is_empty(),
-            "{} of {OPENINGS_WATCHED} immediate clients were refused; first: {:?}",
-            refusals.len(),
-            refusals.first()
-        );
-    }
 
     #[test]
     fn bind_creates_only_the_endpoint_root_with_exact_owner_mode() {

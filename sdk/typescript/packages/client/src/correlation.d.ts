@@ -1,11 +1,12 @@
 import type { CorrelationId } from "@circular/protocol";
+import type { MAX_LIVE_CORRELATIONS } from "@circular/protocol/tables";
 
-/** The ceiling: correlations alive at once, not correlations ever issued. */
-export declare const MAXIMUM_LIVE_CORRELATIONS: 4096;
+/** Maximum number of correlations that can be active at the same time. */
+export declare const MAXIMUM_LIVE_CORRELATIONS: typeof MAX_LIVE_CORRELATIONS;
 
-/** A refusal or fault at the correlation pool. */
+/** An error reported by the correlation pool for a refusal or fault. */
 export declare class CorrelationPoolError extends Error {
-  /** Names the exact refusal; `EXHAUSTED` is the published disposition of a full pool. */
+  /** Identifies the error. A full pool reports `EXHAUSTED`. */
   readonly code: string;
 }
 
@@ -18,7 +19,7 @@ export interface CorrelationPoolOptions {
 /** Maps one session's local exchange identities onto the wire's `u32` correlation slots. */
 export declare class CorrelationPool {
   constructor(options?: CorrelationPoolOptions);
-  /** How many slots are held right now. */
+  /** Number of slots currently in use. */
   readonly live: number;
   /** The ceiling this pool enforces. */
   readonly maximumLive: number;
@@ -28,11 +29,11 @@ export declare class CorrelationPool {
   slotFor(correlationId: CorrelationId | string): number | undefined;
   /** The exchange holding one slot, or `undefined`. */
   correlationFor(slot: number): string | undefined;
-  /** Returns a slot; refuses if it is not held. */
+  /** Releases a slot. Fails if the slot is free. */
   release(slot: number): string;
-  /** Returns the slot held by one exchange; refuses if it holds none. */
+  /** Releases the slot held by an exchange. Fails if the exchange holds no slot. */
   releaseCorrelation(correlationId: CorrelationId | string): number;
-  /** Returns every slot, as session teardown does. */
+  /** Releases all slots, as when a session ends. */
   releaseAll(): readonly number[];
 }
 
@@ -42,7 +43,7 @@ export type ExchangeRole = "opens" | "closes" | "continues" | "none";
 /** The disposition of every declared verb. */
 export declare const EXCHANGE_ROLE: Readonly<Record<string, ExchangeRole>>;
 
-/** Whether an *arriving* envelope ends the exchange on its correlation. */
+/** Whether receiving an envelope with this verb ends the exchange on its correlation slot. */
 export declare function terminatesExchange(verb: string): boolean;
 
 /** Whether sending this verb should take a slot. */

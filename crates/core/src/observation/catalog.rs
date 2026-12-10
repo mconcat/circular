@@ -47,6 +47,19 @@ crate::closed_table! {
         SystemRecoveryOutcome = 43 => "system_recovery_outcome",
         SystemPauseAccepted = 44 => "system_pause_accepted",
         SystemResumeAccepted = 45 => "system_resume_accepted",
+        SystemRecordRejected = 46 => "system_record_rejected",
+        /// Records an accepted edit as `[47, request, revision, transitions, terminal]`.
+        /// The `request` slot holds the original request's arrival ordinal.
+        /// An edit that creates a revision records its number in `revision`.
+        /// Each transition gives the scope's authoring and topology revisions before and after the edit.
+        /// For a revision, `terminal` holds the cursor, target scope, revisions and both environments.
+        /// For a rename or retirement, the revision and transition slots are both `Null`.
+        /// Replay reads the recorded disposition.
+        EditAccepted = 47 => "edit_accepted",
+        /// Records a rejected edit as `[48, request, rejection]`.
+        /// The `request` slot holds the original request's arrival ordinal.
+        /// The rejection carries its code, message and optional `hint` and `at` fields.
+        EditRejected = 48 => "edit_rejected",
     }
     retired: [13, 37];
 }

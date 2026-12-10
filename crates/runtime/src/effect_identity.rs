@@ -1,14 +1,19 @@
+//! an effect is identified by its place in a complete hook
+//! column. Neither the run nor another actor's progress enters this identity.
 
 use circular_core::{Stamp, StreamIdentity, Tick};
 use circular_plan::{ActorId, EdgeId, Generation, Incarnation};
 
-/// The two disjoint occasions prescribed by runtime/effects §6.1.
+/// The delivery or poll that caused a hook to emit an effect.
 #[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub enum EffectOccasion {
     Delivery(Option<EdgeId>, Stamp<ActorId>),
     Poll(Tick, u64),
 }
 
+/// The four logical components of an effect identity.
+/// A record codec must preserve these components, without hashing or assigning
+/// another process-local number. Codec ownership is separate from issuance.
 #[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub struct EffectId {
     actor: ActorId,

@@ -1,11 +1,11 @@
 export const GRID = 24;
 export const MARGIN = 48;
 
-const span = b => ({ x: b.x - (b.left ?? 0), w: b.w + (b.left ?? 0) + (b.right ?? 0) });
+const span = b => ({ x: b.x - (b.left ?? 0), w: b.w + (b.left ?? 0) + (b.right ?? 0), y: b.y, h: b.h + (b.below ?? 0) });
 
 export const clear = (a, b, margin = MARGIN) => {
   const p = span(a), q = span(b);
-  return p.x >= q.x + q.w + margin || q.x >= p.x + p.w + margin || a.y >= b.y + b.h + margin || b.y >= a.y + a.h + margin;
+  return p.x >= q.x + q.w + margin || q.x >= p.x + p.w + margin || p.y >= q.y + q.h + margin || q.y >= p.y + p.h + margin;
 };
 
 function blocked(boxes, standing, grid, margin) {
@@ -13,16 +13,17 @@ function blocked(boxes, standing, grid, margin) {
   for (const b of boxes) for (const s of standing) {
     const p = span(b), q = span(s);
     ranges.push([(q.x - p.x - p.w - margin) / grid, (q.x + q.w + margin - p.x) / grid,
-      (s.y - b.y - b.h - margin) / grid, (s.y + s.h + margin - b.y) / grid]);
+      (q.y - p.y - p.h - margin) / grid, (q.y + q.h + margin - p.y) / grid]);
   }
   return (dx, dy) => ranges.some(([x0, x1, y0, y1]) => dx > x0 && dx < x1 && dy > y0 && dy < y1);
 }
 
 function nearestShift(boxes, standing, grid, margin) {
   const meets = blocked(boxes, standing, grid, margin);
+  const minDy = boxes.reduce((min, b) => Math.max(min, ((b.minY ?? -Infinity) - b.y) / grid), -Infinity);
   let best = null;
   const take = (dx, dy) => {
-    if (meets(dx, dy)) return;
+    if (dy < minDy || meets(dx, dy)) return;
     const d = dx * dx + dy * dy;
     if (best === null || d < best.d || (d === best.d && (dy > best.dy || (dy === best.dy && dx > best.dx)))) best = { dx, dy, d };
   };
@@ -36,8 +37,8 @@ function nearestShift(boxes, standing, grid, margin) {
 
 /**
  * The legal places of `moving` among `standing`. Each box is {x, y, w, h}, with the room its captions take
- * beside it where it carries it (`left`, `right`); `moving` holds the places asked for, and the answer is
- * their places, in the same order, as [{x, y}].
+ * beside it and its plate under it where it carries it (`left`, `right`, `below`); `moving` holds the places
+ * asked for, and the answer is their places, in the same order, as [{x, y}].
  *
  * Boxes moved together keep their arrangement: each corner is put on the grid, and the whole group
  * takes the nearest grid shift at which every one of them is clear of `standing`. A box of the group

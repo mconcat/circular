@@ -1,10 +1,9 @@
 use super::*;
+use circular_protocol::{Partition, declaration_payload::Rejected};
 use circular_store::{BoundaryRecord, OpaqueWitness, ProductRecordCodec};
 
-use crate::daemon::replay::replay_wire_cut as recorded_wire_cut;
-
 pub(crate) struct ProjectionRecord {
-    pub(crate) witness: OpaqueWitness,
+    pub(crate) witness: Vec<u8>,
     source: ProjectionSource,
 }
 
@@ -22,31 +21,7 @@ enum ProjectionSource {
         record: BoundaryRecord<ProductStore>,
         role: Role,
     },
-    Checkpoint(ServerReplayCheckpoint, u64),
     Value(Value),
-}
-
-fn timeline_point_value(point: &ServerReplayCheckpoint, stream: u64) -> Result<Value, String> {
-    Value::object([
-        (
-            "at_ms",
-            Value::Int(
-                i64::try_from(point.at().millis()).map_err(|_| "timeline instant exceeds Int")?,
-            ),
-        ),
-        (
-            "cut",
-            recorded_wire_cut(point.cut())?
-                .to_value()
-                .map_err(|e| format!("timeline cut: {e:?}"))?,
-        ),
-        ("revision_epoch", Value::UInt(point.revision().get())),
-        (
-            "stream",
-            Value::Int(i64::try_from(stream).map_err(|_| "timeline stream exceeds Int")?),
-        ),
-    ])
-    .map_err(|e| format!("timeline point: {e:?}"))
 }
 
 impl ProjectionRecord {
@@ -57,7 +32,9 @@ impl ProjectionRecord {
                 record.header().key(),
                 &ProductRecordCodec,
             )
-            .map_err(|e| format!("projection record reference: {e:?}"))?,
+            .map_err(|e| format!("projection record reference: {e:?}"))?
+            .as_bytes()
+            .to_vec(),
             source: ProjectionSource::Arrival {
                 record: record.clone(),
                 role,
@@ -66,65 +43,33 @@ impl ProjectionRecord {
     }
 
     pub(crate) fn recorded(witness: OpaqueWitness, value: Value) -> Self {
+        Self::positioned(witness.as_bytes().to_vec(), value)
+    }
+
+    /// A records opening has an opaque cursor position, not a record-class witness.
+    pub(crate) fn positioned(witness: Vec<u8>, value: Value) -> Self {
         Self {
             witness,
             source: ProjectionSource::Value(value),
         }
     }
 
-    pub(super) fn checkpoint(
-        witness: OpaqueWitness,
-        point: ServerReplayCheckpoint,
-        stream: u64,
-    ) -> Self {
-        Self {
-            witness,
-            source: ProjectionSource::Checkpoint(point, stream),
-        }
-    }
-
-    pub(crate) fn value(&self) -> Result<Value, String> {
+    pub(crate) fn value(&self) -> Result<Value, circular_store::SqliteJournalError> {
         let (record, role) = match &self.source {
             ProjectionSource::Value(value) => return Ok(value.clone()),
-            ProjectionSource::Checkpoint(point, stream) => {
-                return timeline_point_value(point, *stream);
-            }
             ProjectionSource::Arrival { record, role } => (record, role),
         };
+        let mut fields = arrival_fields(record)?;
         let ClassKey::Boundary(BoundaryKey::Arrival { origin, .. }) = record.header().key() else {
-            return Err("projection reference is not an arrival".into());
+            return Err(invalid_actor_event(
+                "projection reference is not an arrival",
+            ));
         };
-        let BoundaryFact::Arrival {
-            body: arrival_body,
-            causal_parents,
-            ..
-        } = record.fact()
-        else {
-            return Err("projection reference is not an arrival".into());
-        };
-        let payload = match arrival_body {
-            circular_store::ArrivalBody::Owned(payload) => payload,
-            circular_store::ArrivalBody::Emitted { .. } => {
-                return Err("projection reference body is an unresolved reference".into());
-            }
-        };
-        let body = if matches!(
-            origin.as_ref(),
-            circular_store::ArrivalKey::EffectOutcome { .. }
-        ) {
-            engine::effect_outcome_record::effect_outcome_summary(payload)?
-        } else {
-            circular_core::decode(
-                payload.body(),
-                circular_core::Ceilings::for_boundary(circular_core::Boundary::Journal),
-            )
-            .unwrap_or(Value::Null)
-        };
-        let fields = vec![
-            ("role", Value::string(role_name(*role))),
-            ("kind", Value::Int(i64::from(origin.kind_tag()))),
+        fields.extend([
+            ("role".to_owned(), Value::string(role_name(*role))),
+            ("kind".to_owned(), Value::Int(i64::from(origin.kind_tag()))),
             (
-                "origin",
+                "origin".to_owned(),
                 match origin.as_ref() {
                     circular_store::ArrivalKey::ExternalInject { origin, .. } => {
                         Value::bytes(origin.body().to_vec())
@@ -132,36 +77,24 @@ impl ProjectionRecord {
                     _ => Value::Null,
                 },
             ),
-            (
-                "at",
-                crate::daemon::restart_query::stamp_value(record.header().at())?,
-            ),
-            (
-                "causal_parents",
-                Value::array(
-                    causal_parents
-                        .iter()
-                        .map(|parent| {
-                            crate::daemon::restart_query::stamp_value(
-                                circular_core::EventId::stamp(parent),
-                            )
-                        })
-                        .collect::<Result<Vec<_>, _>>()?,
-                ),
-            ),
-            ("body", body),
-        ];
-        Value::object(fields).map_err(|e| format!("arrival scan item: {e:?}"))
+        ]);
+        Value::object(fields).map_err(invalid_actor_event)
     }
 }
 
 pub(crate) trait ProjectionTail {
-    fn fill(&mut self, records: &mut Vec<ProjectionRecord>, limit: usize) -> Result<bool, String>;
+    fn fill(&mut self, records: &mut Vec<ProjectionRecord>, limit: usize)
+    -> Result<bool, Rejected>;
 }
 
 impl ProjectionTail for crate::daemon::subscription::records::FrozenRecords {
-    fn fill(&mut self, records: &mut Vec<ProjectionRecord>, limit: usize) -> Result<bool, String> {
+    fn fill(
+        &mut self,
+        records: &mut Vec<ProjectionRecord>,
+        limit: usize,
+    ) -> Result<bool, Rejected> {
         self.fill(records, limit)
+            .map_err(|error| error.reject(Partition::Query))
     }
 }
 
@@ -171,7 +104,7 @@ pub(crate) struct ProjectionSnapshot {
     pub(crate) anchor: Value,
     pub(crate) records: Vec<ProjectionRecord>,
     pub(crate) records_tail: Option<Box<dyn ProjectionTail>>,
-    /// Existing checkpoint certificates paired with the complete record prefix required.
+    /// Coordinates reached by `arrival.scan`, paired with the complete record prefix required.
     reached: Vec<(usize, Value)>,
 }
 
@@ -230,7 +163,7 @@ pub(crate) fn test_snapshot(anchor: Value, values: Vec<Value>) -> ProjectionSnap
                     Tick::new(1),
                     actor.clone(),
                     Sequence::new(index as u64 + 1).unwrap(),
-                    RevisionEpochId::new(1).unwrap(),
+                    RevisionEpochId::new(1),
                 ),
                 RecordOrigin::Stream,
                 ArrivalOrigin::TimerFire {
@@ -243,20 +176,15 @@ pub(crate) fn test_snapshot(anchor: Value, values: Vec<Value>) -> ProjectionSnap
                                 Tick::new(1),
                                 actor.clone(),
                                 Sequence::FIRST,
-                                RevisionEpochId::new(1).unwrap(),
+                                RevisionEpochId::new(1),
                             ),
                         ),
                         index as u64,
                     )
                     .expect("root fixture has one generation and a distinct hook index"),
                 },
-                circular_store::ArrivalBody::Owned(EncodedPayload::new(
-                    PayloadVersionTag::FIRST,
-                    &circular_core::encode(
-                        &value,
-                        circular_core::Ceilings::for_boundary(circular_core::Boundary::Journal),
-                    )
-                    .unwrap(),
+                circular_store::ArrivalBody::Owned(crate::recorded::any_journal_body(
+                    value.clone(),
                 )),
                 circular_core::ArrivalIndex::new(index as u64),
                 Box::new([]),

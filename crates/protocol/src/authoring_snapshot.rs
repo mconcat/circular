@@ -1,19 +1,18 @@
 //! Physical values for `authoring-snapshot` items.
 //!
 //! A query item has no declaration envelope verb to identify its arm, so it
-//! repeats the existing `DeclarationCommand.kind` discriminant beside the
+//! repeats the existing `DeclarationContentCommand.kind` discriminant beside the
 //! arm's ordinary payload fields.  This is still the shared declaration union:
 //! no graph DTO or reconstruction-only command type is introduced.
 
 use circular_core::{Boundary, Ceilings, Value, encode};
 
 use crate::declaration_payload::{
-    ActorDeclaration, Anchor, AnnotationDeclaration, BoardPlacement, DeclaredDelay, Delivery,
-    EdgeAttrs, EdgeDeclaration, ExportDeclaration, ExportRoles, LayoutPoint, LayoutSize,
-    PlanAnnotationKey, PlanExportKey, Presentation, ScopeBinding, ScopeBoundary, ScopeDeclaration,
-    ViewSpec, WirePolicy, set_presentation_from_value, upsert_actor_from_value,
-    upsert_annotation_from_value, upsert_edge_from_value, upsert_export_mount_from_value,
-    upsert_scope_from_value,
+    ActorDeclaration, ActorFlags, Anchor, AnnotationDeclaration, BoardPlacement, DeclaredDelay,
+    Delivery, EdgeAttrs, EdgeDeclaration, ExportDeclaration, ExportRoles, LayoutPoint, LayoutSize,
+    PlanAnnotationKey, PlanExportKey, Presentation, PresentationPatch, ScopeDeclaration, ViewSpec,
+    WirePolicy, set_presentation_from_value, upsert_actor_from_value, upsert_annotation_from_value,
+    upsert_edge_from_value, upsert_export_mount_from_value, upsert_scope_from_value,
 };
 use crate::declaration_payload::{DeclaredEdgeKey, EdgeKey, edge_identity_value};
 use crate::scope_identity::{
@@ -22,12 +21,8 @@ use crate::scope_identity::{
 };
 use crate::wire_value::{PayloadRejection, args_arm, arm, unit_arm};
 
-impl crate::DeclarationDomain for AddressContext {
-    type Scope = Vec<ScopeSegment>;
-    type CommitId = Vec<u8>;
+impl crate::DeclarationContentDomain for AddressContext {
     type ScopeDeclaration = ScopeDeclaration;
-    type EpochId = Option<Vec<u8>>;
-    type ExpectedRevision = crate::declaration_payload::ExpectedRevision;
     type ActorId = PlanActorKey;
     type ActorDecl = ActorDeclaration;
     type EdgeId = crate::declaration_payload::DeclaredEdgeKey;
@@ -38,14 +33,13 @@ impl crate::DeclarationDomain for AddressContext {
     type AnnotationId = PlanAnnotationKey;
     type Annotation = AnnotationDeclaration;
     type PresentationOwner = PresentationOwner;
-    type Presentation = Presentation<PlanActorKey>;
+    type Presentation = PresentationPatch<PlanActorKey>;
     type Flags = crate::declaration_payload::ActorFlags;
-    type AuthoringEnvironment = crate::declaration_payload::AuthoringEnvironment;
     type TemplateName = String;
     type TemplateCommands = Vec<Value>;
 }
 
-use crate::DeclarationCommand;
+use crate::DeclarationContentCommand;
 use crate::declaration_payload::{PresentationOwner, presentation_owner_value};
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -63,16 +57,14 @@ impl From<PayloadRejection> for CompactedDeclarationRejection {
 fn relative_identity<I>(address: AddressRef<I>) -> Result<I, CompactedDeclarationRejection> {
     match address {
         AddressRef::Relative(identity) => Ok(identity),
-        AddressRef::Absolute(_) | AddressRef::EpochLocal(_) => {
-            Err(PayloadRejection::ArmNotAdmitted.into())
-        }
+        AddressRef::Absolute(_) => Err(PayloadRejection::ArmNotAdmitted.into()),
     }
 }
 
 pub fn decode_compacted(
     value: &Value,
     context: AddressContext,
-) -> Result<DeclarationCommand<AddressContext>, CompactedDeclarationRejection> {
+) -> Result<DeclarationContentCommand<AddressContext>, CompactedDeclarationRejection> {
     let Value::Object(object) = value.clone() else {
         return Err(PayloadRejection::NotAnObject.into());
     };
@@ -88,24 +80,21 @@ pub fn decode_compacted(
     match kind.as_str() {
         "UpsertTemplate" => {
             let decoded = crate::declaration_payload::upsert_template_from_value(payload)?;
-            Ok(DeclarationCommand::UpsertTemplate {
-                epoch: None,
+            Ok(DeclarationContentCommand::UpsertTemplate {
                 name: decoded.name,
                 commands: decoded.commands,
             })
         }
         "UpsertScope" => {
             let decoded = upsert_scope_from_value(payload, context)?;
-            Ok(DeclarationCommand::UpsertScope {
-                epoch: None,
+            Ok(DeclarationContentCommand::UpsertScope {
                 segment: relative_identity(decoded.scope)?,
                 declaration: decoded.declaration,
             })
         }
         "UpsertActor" => {
             let decoded = upsert_actor_from_value(payload, context)?;
-            Ok(DeclarationCommand::UpsertActor {
-                epoch: None,
+            Ok(DeclarationContentCommand::UpsertActor {
                 id: relative_identity(decoded.actor)?,
                 declaration: decoded.declaration,
             })
@@ -113,32 +102,35 @@ pub fn decode_compacted(
         "UpsertEdge" => {
             let decoded = upsert_edge_from_value(payload, context)?;
             let id = relative_identity(decoded.edge)?;
-            Ok(DeclarationCommand::UpsertEdge {
-                epoch: None,
+            Ok(DeclarationContentCommand::UpsertEdge {
                 id,
                 attributes: decoded.declaration,
             })
         }
         "UpsertExportMount" => {
             let decoded = upsert_export_mount_from_value(payload, context)?;
-            Ok(DeclarationCommand::UpsertExportMount {
-                epoch: None,
+            Ok(DeclarationContentCommand::UpsertExportMount {
                 name: relative_identity(decoded.mount)?,
                 mount: decoded.declaration,
             })
         }
         "UpsertAnnotation" => {
             let decoded = upsert_annotation_from_value(payload, context)?;
-            Ok(DeclarationCommand::UpsertAnnotation {
-                epoch: None,
+            Ok(DeclarationContentCommand::UpsertAnnotation {
                 id: relative_identity(decoded.annotation)?,
                 annotation: decoded.declaration,
             })
         }
+        "SetFlags" => {
+            let decoded = crate::declaration_payload::set_flags_from_value(payload, context)?;
+            Ok(DeclarationContentCommand::SetFlags {
+                actor: relative_identity(decoded.actor)?,
+                flags: decoded.flags,
+            })
+        }
         "SetPresentation" => {
             let decoded = set_presentation_from_value(payload, context)?;
-            Ok(DeclarationCommand::SetPresentation {
-                epoch: None,
+            Ok(DeclarationContentCommand::SetPresentation {
                 owner: decoded
                     .owner
                     .try_map(relative_identity, relative_identity)?,
@@ -176,7 +168,7 @@ impl<'a> AuthoringSnapshotEncoder<'a> {
         command([
             ("kind", Value::string("UpsertScope")),
             ("scope", self.scope_address(scope)?),
-            ("declaration", scope_declaration(declaration, self.root)?),
+            ("declaration", scope_declaration(declaration)?),
         ])
     }
 
@@ -188,7 +180,22 @@ impl<'a> AuthoringSnapshotEncoder<'a> {
         command([
             ("kind", Value::string("UpsertActor")),
             ("actor", self.actor_address(key)?),
-            ("declaration", actor_declaration(declaration)?),
+            ("declaration", actor_declaration(declaration, self.root)?),
+        ])
+    }
+
+    pub fn set_flags(&self, key: &PlanActorKey, flags: ActorFlags) -> Result<Value, String> {
+        command([
+            ("kind", Value::string("SetFlags")),
+            ("actor", self.actor_address(key)?),
+            (
+                "flags",
+                object([
+                    ("bypass", Value::Bool(flags.bypass)),
+                    ("mute", Value::Bool(flags.mute)),
+                    ("pause", Value::Bool(flags.pause)),
+                ])?,
+            ),
         ])
     }
 
@@ -358,24 +365,40 @@ fn edge_key(declaration: &EdgeDeclaration, root: &[ScopeSegment]) -> Result<Valu
     })))
 }
 
-fn actor_declaration(declaration: &ActorDeclaration) -> Result<Value, String> {
-    object([
-        (
-            "domain",
-            object([
-                ("config", declaration.config.clone()),
-                ("actor_type", Value::String(declaration.actor_type.clone())),
-            ])?,
-        ),
-        (
-            "flags",
-            object([
-                ("bypass", Value::Bool(declaration.flags.bypass)),
-                ("mute", Value::Bool(declaration.flags.mute)),
-                ("pause", Value::Bool(declaration.flags.pause)),
-            ])?,
-        ),
-    ])
+fn actor_declaration(
+    declaration: &ActorDeclaration,
+    root: &[ScopeSegment],
+) -> Result<Value, String> {
+    let mut fields = vec![(
+        "domain",
+        object([
+            ("config", declaration.config.clone()),
+            ("actor_type", Value::String(declaration.actor_type.clone())),
+        ])?,
+    )];
+    if !declaration.config_refs.is_empty() {
+        fields.push((
+            "config_refs",
+            Value::Array(
+                declaration
+                    .config_refs
+                    .iter()
+                    .map(|reference| {
+                        object([
+                            (
+                                "slot",
+                                Value::array(
+                                    reference.slot.segments().iter().cloned().map(Value::String),
+                                ),
+                            ),
+                            ("from", endpoint(&reference.from, root)?),
+                        ])
+                    })
+                    .collect::<Result<Vec<_>, String>>()?,
+            ),
+        ));
+    }
+    object(fields)
 }
 
 fn edge_declaration(declaration: &EdgeDeclaration, root: &[ScopeSegment]) -> Result<Value, String> {
@@ -443,42 +466,8 @@ fn wire_policy(policy: &WirePolicy) -> Result<Value, String> {
     object(entries)
 }
 
-fn scope_declaration(
-    declaration: &ScopeDeclaration,
-    root: &[ScopeSegment],
-) -> Result<Value, String> {
-    object([
-        ("boundary", scope_boundary(&declaration.boundary, root)?),
-        ("role", unit_arm(declaration.role.tag())),
-    ])
-}
-
-fn scope_boundary(boundary: &ScopeBoundary, root: &[ScopeSegment]) -> Result<Value, String> {
-    object([
-        ("inlets", scope_bindings(&boundary.inlets, root)?),
-        ("outlets", scope_bindings(&boundary.outlets, root)?),
-    ])
-}
-
-fn scope_bindings(bindings: &[ScopeBinding], root: &[ScopeSegment]) -> Result<Value, String> {
-    let mut ordered = bindings.to_vec();
-    ordered.sort_by(|left, right| left.outer.as_bytes().cmp(right.outer.as_bytes()));
-    ordered.windows(2).try_for_each(|pair| {
-        (pair[0].outer != pair[1].outer)
-            .then_some(())
-            .ok_or_else(|| "scope boundary repeats an outer name".to_owned())
-    })?;
-    Ok(Value::array(
-        ordered
-            .iter()
-            .map(|binding| {
-                object([
-                    ("inner", endpoint(&binding.inner, root)?),
-                    ("outer", Value::String(binding.outer.clone())),
-                ])
-            })
-            .collect::<Result<Vec<_>, String>>()?,
-    ))
+fn scope_declaration(declaration: &ScopeDeclaration) -> Result<Value, String> {
+    object([("role", unit_arm(declaration.role.tag()))])
 }
 
 fn export_declaration(
@@ -565,6 +554,11 @@ fn presentation(
     if let Some(view) = &value.view {
         entries.push(("view", view_spec(view)?));
     }
+    for axis in ["label", "group", "anchor", "fixed", "size", "board", "view"] {
+        if !entries.iter().any(|(key, _)| *key == axis) {
+            entries.push((axis, Value::Null));
+        }
+    }
     object(entries)
 }
 
@@ -613,6 +607,6 @@ fn view_spec(view: &ViewSpec) -> Result<Value, String> {
 fn bounded_int(value: u64, label: &str) -> Result<Value, String> {
     i64::try_from(value)
         .map(Value::Int)
-        .map_err(|_| format!("{label} exceeds the published Int carrier"))
+        .map_err(|_| format!("{label} is too large for the published Int format"))
 }
 

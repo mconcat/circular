@@ -4,11 +4,38 @@ use std::error::Error;
 use std::fmt;
 
 use circular_core::Value;
+use circular_protocol::boundary_port::BoundaryPortDirection;
 
 use crate::capabilities::{EffectDecl, EffectDeclaration, RequireRule, RequireRules};
 use crate::config::ConfigSchema;
-use crate::ports::{BoundaryPortRule, PortRule};
+use crate::ports::{BoundaryPortRule, PortId, PortRule, Side};
 use crate::registrations::RegistrationAuthority;
+use crate::types::Flow;
+
+/// An actor's private arrival port, absent from authoring and wire validation.
+#[derive(Debug, PartialEq)]
+pub struct RuntimeInlet {
+    name: &'static str,
+    flow: Flow,
+}
+
+impl RuntimeInlet {
+    pub(crate) const fn new(name: &'static str, flow: Flow) -> Self {
+        Self { name, flow }
+    }
+
+    pub const fn name(&self) -> &'static str {
+        self.name
+    }
+
+    pub fn id(&self) -> PortId {
+        PortId::try_new(self.name).expect("registration-authored runtime inlet")
+    }
+
+    pub const fn flow(&self) -> &Flow {
+        &self.flow
+    }
+}
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Label(Cow<'static, str>);
@@ -110,19 +137,20 @@ impl FactoryArm {
 }
 
 #[derive(Debug)]
-pub struct SpecSource<E: EffectDecl> {
+pub struct SpecSource<E: EffectDecl, C = crate::config::SealedConfigSchema> {
     label: Label,
     description: Description,
     ports: PortRule,
+    runtime_inlets: &'static [RuntimeInlet],
     requires: RequireRules<E>,
     effect: E,
-    config: ConfigSchema,
+    config: C,
     boundary: Option<BoundaryPortRule>,
     /// Opaque type defaults; interpreted only by the SDK view-config interpreter.
     view_config: Option<Value>,
 }
 
-impl<E: EffectDecl> SpecSource<E> {
+impl<E: EffectDecl, C> SpecSource<E, C> {
     #[must_use]
     #[allow(
         clippy::too_many_arguments,
@@ -135,18 +163,24 @@ impl<E: EffectDecl> SpecSource<E> {
         ports: PortRule,
         requires: RequireRules<E>,
         effect: E,
-        config: ConfigSchema,
+        config: C,
     ) -> Self {
         Self {
             label,
             description,
             ports,
+            runtime_inlets: &[],
             requires,
             effect,
             config,
             boundary: None,
             view_config: None,
         }
+    }
+
+    pub(crate) fn with_runtime_inlets(mut self, inlets: &'static [RuntimeInlet]) -> Self {
+        self.runtime_inlets = inlets;
+        self
     }
 
     /// Attach the one registration-authored pipeline-boundary contract.
@@ -168,21 +202,21 @@ impl<E: EffectDecl> SpecSource<E> {
         self
     }
 
-    pub(crate) fn derive(
-        self,
-        factory: FactoryArm,
-        _authority: &RegistrationAuthority,
-    ) -> ActorSpec {
+    pub(crate) fn derive(self, factory: FactoryArm, _authority: &RegistrationAuthority) -> ActorSpec
+    where
+        C: Into<ConfigSchema>,
+    {
         ActorSpec {
             display: Display {
                 label: self.label,
                 description: self.description,
             },
             ports: self.ports,
+            runtime_inlets: self.runtime_inlets,
             requires: self.requires.into_boxed(),
             effect: self.effect.into_declaration(),
             is_source: factory.is_source(),
-            config: self.config,
+            config: self.config.into(),
             boundary: self.boundary,
             view_config: self.view_config,
         }
@@ -193,6 +227,7 @@ impl<E: EffectDecl> SpecSource<E> {
 pub struct ActorSpec {
     display: Display,
     ports: PortRule,
+    runtime_inlets: &'static [RuntimeInlet],
     requires: Box<[RequireRule]>,
     effect: EffectDeclaration,
     is_source: bool,
@@ -215,6 +250,11 @@ impl ActorSpec {
     #[must_use]
     pub const fn ports(&self) -> &PortRule {
         &self.ports
+    }
+
+    /// Private execution ports; never part of `ports()` or `expand_ports()`.
+    pub const fn runtime_inlets(&self) -> &'static [RuntimeInlet] {
+        self.runtime_inlets
     }
 
     #[must_use]
@@ -241,6 +281,65 @@ impl ActorSpec {
     #[must_use]
     pub const fn boundary(&self) -> Option<&BoundaryPortRule> {
         self.boundary.as_ref()
+    }
+
+    /// Returns whether the boundary accepts writes and exposes an outlet inside its scope.
+    #[must_use]
+    pub fn is_writable_boundary(&self) -> bool {
+        self.boundary().is_some_and(|boundary| {
+            boundary.direction() == BoundaryPortDirection::Inlet && boundary.side() == Side::Outlet
+        })
+    }
+
+    /// Structural config is owned by the registration's port and capability rules.
+    pub fn config_is_structural(&self, slot: &circular_core::FieldPath) -> bool {
+        use crate::capabilities::Condition;
+        use crate::ports::TypeRule;
+        let overlaps = |path: &crate::capabilities::ConfigPath| {
+            path.segments()
+                .iter()
+                .zip(slot.segments())
+                .all(|(segment, key)| segment.as_key() == Some(key.as_str()))
+        };
+        let reads_type = |rule: &TypeRule| match rule {
+            TypeRule::FromConfigType(path) | TypeRule::FromSnippet { at: path, .. } => {
+                overlaps(path)
+            }
+            TypeRule::Fixed(_) | TypeRule::Var(_) => false,
+        };
+        fn reads_ports(
+            ports: &crate::ports::PortRule,
+            overlaps: &impl Fn(&crate::capabilities::ConfigPath) -> bool,
+            reads_type: &impl Fn(&TypeRule) -> bool,
+        ) -> bool {
+            ports
+                .dynamic()
+                .iter()
+                .any(|rule| overlaps(rule.source()) || reads_type(rule.template().ty()))
+                || ports
+                    .choices()
+                    .iter()
+                    .any(|choice| overlaps(choice.source()))
+                || ports.branches().iter().any(|branch| {
+                    overlaps(branch.at()) || reads_ports(branch.rule(), overlaps, reads_type)
+                })
+        }
+        (self
+            .requires
+            .iter()
+            .any(|rule| crate::capability_config::name(rule.capability()).is_some())
+            && overlaps(&crate::ConfigPath::root().join_key(crate::capability_config::FIELD)))
+            || reads_ports(&self.ports, &overlaps, &reads_type)
+            || self
+                .boundary
+                .as_ref()
+                .is_some_and(|boundary| reads_type(boundary.ty()))
+            || self.requires.iter().any(|rule| match rule.condition() {
+                Condition::Always => false,
+                Condition::ConfigPresent(path)
+                | Condition::ConfigAbsent(path)
+                | Condition::ConfigEquals { at: path, .. } => overlaps(path),
+            })
     }
 
     pub fn expand_ports(
@@ -273,5 +372,34 @@ impl ActorSpec {
         self.boundary
             .as_ref()
             .is_some_and(|boundary| boundary.undeclared_any(config.value(), &self.config))
+    }
+}
+
+#[cfg(test)]
+mod capability_reference_tests {
+    use circular_core::{ActorType, FieldPath};
+
+    #[test]
+    fn policy_slots_and_their_descendants_are_structural() {
+        let policies = FieldPath::root().key(crate::capability_config::FIELD);
+        for actor in [
+            ActorType::Request,
+            ActorType::Notify,
+            ActorType::File,
+            ActorType::ToolExecutor,
+            ActorType::Agent,
+        ] {
+            let spec = crate::registration(actor).spec();
+            assert!(spec.config_is_structural(&policies), "{actor:?}");
+            assert!(
+                spec.config_is_structural(&policies.key("HttpFetch").key("hosts")),
+                "{actor:?}"
+            );
+        }
+        assert!(
+            !crate::registration(ActorType::Request)
+                .spec()
+                .config_is_structural(&FieldPath::root().key("url"))
+        );
     }
 }

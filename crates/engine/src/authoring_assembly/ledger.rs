@@ -2,31 +2,33 @@
 use std::collections::BTreeMap;
 
 use crate::authoring_assembly::projection::AuthoredProjection;
-use crate::authoring_assembly::projection::fold_projection;
-use circular_core::{Boundary, Ceilings, Value, decode, encode};
+#[cfg(test)]
+use circular_core::decode;
+use circular_core::{Boundary, Ceilings, Value, encode};
 use circular_plan::{
-    Anchor as PlanAnchor, AnnotationKind as PlanAnnotationKind, Config as PlanConfig,
-    ConfigRecord as PlanConfigRecord, ConfigValue as PlanConfigValue, Delivery as PlanDelivery,
-    Endpoint as PlanEndpoint, NamedActorId, Role as PlanRole, ScopeId, ScopeRole as PlanScopeRole,
-    ScopeSeg, Shed as PlanShed,
+    Anchor as PlanAnchor, AnnotationId, AnnotationKind as PlanAnnotationKind, Config as PlanConfig,
+    ConfigRecord as PlanConfigRecord, ConfigValue as PlanConfigValue, DeclaredEdgeId,
+    DeclaredScopeSeg, Endpoint as PlanEndpoint, ExportName, Name, NamedActorId, Role as PlanRole,
+    ScopeId, ScopeRole as PlanScopeRole, ScopeSeg,
 };
 #[cfg(test)]
-use circular_protocol::DeclarationCommand;
+use circular_protocol::DeclarationContentCommand;
 use circular_protocol::authoring_snapshot::AuthoringSnapshotEncoder;
 #[cfg(test)]
 use circular_protocol::authoring_snapshot::{CompactedDeclarationRejection, decode_compacted};
 #[cfg(test)]
 use circular_protocol::declaration_payload::AddressContext;
 use circular_protocol::declaration_payload::{
-    AuthoringEnvironment, BeginEpoch, DeclaredEdgeKey, ExpectedRevision, PlanActorKey,
-    ScopeSegment, decode_environment, decode_scope_identity,
+    AuthoringEnvironment, DeclaredEdgeKey, ExpectedRevision, PlanActorKey, PlanAnnotationKey,
+    PlanExportKey, ScopeSegment, decode_environment, decode_scope_identity,
 };
+use circular_protocol::subscription_payload::{FrameOrigin, SubscriptionFrame};
 use sha2::{Digest, Sha256};
 
 use super::delta_rows::{self, RowKey};
-use super::fold::EpochCandidate;
+use super::fold::EditCandidate;
 use super::rejection::{
-    BracketField, Coded, Encoded, EnvironmentSide, FoldRejection, JournalVocabulary, PersistedFault,
+    Coded, Encoded, EnvironmentSide, FoldRejection, JournalVocabulary, PersistedFault,
 };
 use super::tables::Delta;
 use super::verb::ContentVerb;
@@ -61,13 +63,14 @@ impl std::fmt::Display for JournalEntryRejection {
 
 #[derive(Clone, Debug)]
 pub struct AuthoringState {
-    current: EpochCandidate,
+    creation: ProjectCreation,
+    name: Option<String>,
+    retired: bool,
+    current: EditCandidate,
     environment: AuthoringEnvironment,
     revisions: BTreeMap<Vec<ScopeSegment>, RecordedRevision>,
     cursor: u64,
     last: Option<DurableCommit>,
-    dedup: BTreeMap<Vec<u8>, DedupTerminal>,
-    next_epoch: u64,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -77,19 +80,18 @@ struct RecordedRevision {
 }
 
 #[derive(Clone, Debug)]
-struct DedupTerminal {
-    request_digest: Vec<u8>,
-    terminal: Value,
+pub struct EditBracket {
+    pub commit_id: Vec<u8>,
+    pub expected_revision: Option<ExpectedRevision>,
+    pub expected_environment: AuthoringEnvironment,
 }
 
 #[derive(Clone, Debug)]
 pub struct DurableCommit {
     pub cursor: u64,
     pub(crate) commit_id: Vec<u8>,
-    pub(crate) epoch_id: Vec<u8>,
     pub(crate) request_digest: Vec<u8>,
     pub(crate) target: Vec<ScopeSegment>,
-    pub(crate) environment_before: AuthoringEnvironment,
     pub(crate) revisions: Vec<RevisionRecord>,
     pub(crate) commands: Vec<Value>,
     pub terminal: Value,
@@ -104,16 +106,11 @@ pub(crate) struct RevisionRecord {
     pub(crate) topology_after: Option<Vec<u8>>,
 }
 
-#[derive(Clone, Debug, PartialEq)]
-pub enum DedupLookup {
-    New,
-    Repeat(Value),
-    Equivocation,
-}
-
 #[derive(Debug)]
 pub struct Promotion {
     pub plan: AuthoredProjection,
+    pub ports: crate::ResolvedRevisionPorts,
+    pub graph: Result<crate::run_graph::RunGraph, crate::run_graph::GraphError>,
     pub revision: Vec<u8>,
     pub cursor: u64,
     pub terminal: Option<Value>,
@@ -137,91 +134,23 @@ pub fn genesis_environment() -> AuthoringEnvironment {
     }
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct ProjectCreation {
-    pub project: [u8; 32],
-    pub environment: AuthoringEnvironment,
-}
+pub type ProjectCreation = circular_store::ProductCreation;
 
-const EPOCH_ENTRY_FIELD: &str = "epoch";
-const PROJECT_CREATION_ENTRY_FIELD: &str = "project_creation";
+const EDIT_ENTRY_FIELD: &str = "edit";
 
-impl ProjectCreation {
-    pub fn journal_entry_value(&self) -> Result<Value, FoldRejection> {
-        let body = Value::object([
-            (
-                "environment",
-                circular_protocol::authoring_snapshot::environment_value(&self.environment)
-                    .map_err(FoldRejection::SnapshotEncode)?,
-            ),
-            ("project", Value::Bytes(self.project.to_vec())),
-        ])
-        .map_err(encode_error(Encoded::ProjectCreation))?;
-        Value::object([
-            ("entry_version", Value::Int(AUTHORING_JOURNAL_ENTRY_VERSION)),
-            (PROJECT_CREATION_ENTRY_FIELD, body),
-        ])
-        .map_err(encode_error(Encoded::ProjectCreationEntry))
-    }
-
-    pub fn from_journal_entry(value: &Value) -> Result<Option<Self>, JournalEntryRejection> {
-        let Value::Object(object) = value else {
-            return Err(PersistedFault::EntryNotObject.into());
-        };
-        let Some(body) = object.get(PROJECT_CREATION_ENTRY_FIELD) else {
-            return Ok(None);
-        };
-        let mut fields = object.clone().into_map();
-        if take_field(&mut fields, "entry_version")? != Value::Int(AUTHORING_JOURNAL_ENTRY_VERSION)
-        {
-            return Err(JournalEntryRejection::UnknownVocabulary(
-                JournalVocabulary::EntryVersion,
-            ));
-        }
-        fields.remove(PROJECT_CREATION_ENTRY_FIELD);
-        if let Some((unknown, _)) = fields.into_iter().next() {
-            return Err(JournalEntryRejection::UnknownVocabulary(
-                JournalVocabulary::EntryField(unknown),
-            ));
-        }
-        let Value::Object(body) = body else {
-            return Err(PersistedFault::ProjectCreationNotObject.into());
-        };
-        let mut fields = body.clone().into_map();
-        let environment = decode_environment(take_field(&mut fields, "environment")?)
-            .map_err(PersistedFault::ProjectCreationEnvironment)?;
-        let project = match take_field(&mut fields, "project")? {
-            Value::Bytes(bytes) => <[u8; 32]>::try_from(bytes.as_slice())
-                .map_err(|_| PersistedFault::ProjectNot32Bytes)?,
-            _ => return Err(PersistedFault::ProjectNotBytes.into()),
-        };
-        if let Some((unknown, _)) = fields.into_iter().next() {
-            return Err(JournalEntryRejection::UnknownVocabulary(
-                JournalVocabulary::ProjectCreationField(unknown),
-            ));
-        }
-        Ok(Some(Self {
-            project,
-            environment,
-        }))
-    }
-}
-
-impl ProjectCreation {
-    #[cfg(test)]
-    #[must_use]
-    pub fn for_test() -> Self {
-        Self {
-            project: [0x64; 32],
-            environment: genesis_environment(),
-        }
+#[cfg(test)]
+#[must_use]
+pub fn creation_for_test() -> ProjectCreation {
+    ProjectCreation {
+        project: [0x64; 32],
+        environment: genesis_environment(),
     }
 }
 
 #[cfg(test)]
 impl Default for AuthoringState {
     fn default() -> Self {
-        Self::created(&ProjectCreation::for_test())
+        Self::created(&creation_for_test())
     }
 }
 
@@ -229,26 +158,39 @@ impl AuthoringState {
     #[must_use]
     pub fn created(creation: &ProjectCreation) -> Self {
         Self {
-            current: EpochCandidate::open(Vec::new()).expect("project root is authorable"),
+            creation: creation.clone(),
+            name: None,
+            retired: false,
+            current: EditCandidate::open(Vec::new()).expect("project root is authorable"),
             environment: creation.environment.clone(),
             revisions: BTreeMap::new(),
             cursor: 0,
             last: None,
-            dedup: BTreeMap::new(),
-            next_epoch: 1,
         }
+    }
+    pub(crate) fn creation(&self) -> &ProjectCreation {
+        &self.creation
+    }
+    pub(crate) fn name(&self) -> Option<&str> {
+        self.name.as_deref()
+    }
+    pub(crate) fn retired(&self) -> bool {
+        self.retired
+    }
+    pub(crate) fn rename(&mut self, name: Option<String>) {
+        self.name = name;
+    }
+    pub(crate) fn retire(&mut self) {
+        self.retired = true;
     }
 }
 
 impl AuthoringState {
-    pub fn begin_candidate(
+    pub fn target_candidate(
         &self,
-        begin: &BeginEpoch,
-        begin_payload: &[u8],
-        begin_verb_tag: u8,
-    ) -> Result<EpochCandidate, FoldRejection> {
-        let target = address_identity(&begin.scope).clone();
-        let mut candidate = EpochCandidate::open(target.clone())?;
+        target: Vec<ScopeSegment>,
+    ) -> Result<EditCandidate, FoldRejection> {
+        let mut candidate = EditCandidate::open(target.clone())?;
         candidate.target_role = if target.is_empty() {
             Some(circular_protocol::declaration_payload::ScopeRole::Concrete)
         } else {
@@ -259,55 +201,81 @@ impl AuthoringState {
                 .map(|declaration| declaration.role)
         };
         candidate.tables = self.current.tables.restrict(&target);
-        candidate.replacement_environment = None;
-        candidate.opening_environment = Some(begin.expected_environment.clone());
-        candidate.issued_epoch = None;
-        candidate.commit_id = Some(begin.commit_id.clone());
-        candidate.expected_revision = Some(begin.expected_revision.clone());
-        candidate.request_parts = vec![(begin_verb_tag, begin_payload.to_vec())];
-        candidate.accepted_commands.clear();
-        candidate.accepted_content_commands = 0;
-        candidate.authored_scopes.clear();
         Ok(candidate)
     }
 
-    pub fn validate(&self, candidate: EpochCandidate) -> Result<AuthoredProjection, FoldRejection> {
-        self.clone()
-            .promote_inner(candidate)
-            .map(|promotion| promotion.plan)
+    pub fn validate(
+        &self,
+        candidate: EditCandidate,
+        delta: &Delta,
+    ) -> Result<(Promotion, EditCandidate), FoldRejection> {
+        let mut staged = self.clone();
+        let (promotion, commit) = staged.promote_transition(
+            self,
+            candidate,
+            EditBracket {
+                commit_id: Vec::new(),
+                expected_revision: None,
+                expected_environment: self.environment.clone(),
+            },
+        )?;
+        frames_fit(&commit, &promotion.plan, delta)?;
+        Ok((promotion, staged.current))
     }
 
     pub fn promote_commit(
         &mut self,
-        candidate: EpochCandidate,
+        candidate: EditCandidate,
+        bracket: EditBracket,
         request_digest: Vec<u8>,
     ) -> Result<Promotion, FoldRejection> {
-        let commit_id = candidate
-            .commit_id
-            .clone()
-            .ok_or(FoldRejection::BracketIncomplete(BracketField::CommitId))?;
-        let epoch_id = candidate
-            .issued_epoch
-            .clone()
-            .ok_or(FoldRejection::BracketIncomplete(BracketField::IssuedEpoch))?;
-        let opening_environment =
-            candidate
-                .opening_environment
-                .clone()
-                .ok_or(FoldRejection::BracketIncomplete(
-                    BracketField::EnvironmentBaseline,
-                ))?;
+        self.check_baseline(
+            &candidate.target,
+            bracket.expected_revision.as_ref(),
+            &bracket.expected_environment,
+        )?;
+        let mut staged = self.clone();
+        let (promotion, mut commit) = staged.promote_transition(self, candidate, bracket)?;
+        commit.request_digest = request_digest;
+        staged.record_transition(commit);
+        *self = staged;
+        Ok(promotion)
+    }
+
+    pub(crate) fn promote_edit(
+        &mut self,
+        before: &Self,
+        candidate: EditCandidate,
+        bracket: EditBracket,
+        delta: &Delta,
+    ) -> Result<Promotion, FoldRejection> {
+        let (promotion, commit) = self.promote_transition(before, candidate, bracket)?;
+        frames_fit(&commit, &promotion.plan, delta)?;
+        self.record_transition(commit);
+        Ok(promotion)
+    }
+
+    fn promote_transition(
+        &mut self,
+        before: &Self,
+        candidate: EditCandidate,
+        bracket: EditBracket,
+    ) -> Result<(Promotion, DurableCommit), FoldRejection> {
+        let EditBracket {
+            commit_id,
+            expected_revision: _,
+            expected_environment: opening_environment,
+        } = bracket;
         let target = candidate.target.clone();
         let authored_scopes = candidate.authored_scopes.clone();
         let replaces_environment = candidate.replacement_environment.is_some();
         let commands = candidate.accepted_commands.clone();
-        self.check_baseline(&candidate, &opening_environment)?;
-        let before = self.clone();
-        let promotion = self.promote_inner(candidate)?;
+        let promotion = self.promote_inner(before, candidate)?;
         let environment_after = self.environment.clone();
         let revisions = revision_records(
-            &before,
+            before,
             self,
+            &promotion.plan,
             &target,
             &authored_scopes,
             replaces_environment,
@@ -319,24 +287,25 @@ impl AuthoringState {
             &opening_environment,
             &environment_after,
         )?;
-        self.record_commit(DurableCommit {
+        let commit = DurableCommit {
             cursor: promotion.cursor,
             commit_id,
-            epoch_id,
-            request_digest,
+            request_digest: Vec::new(),
             target,
-            environment_before: opening_environment,
             revisions,
             commands,
             terminal: terminal.clone(),
-        });
-        Ok(Promotion {
-            terminal: Some(terminal),
-            ..promotion
-        })
+        };
+        Ok((
+            Promotion {
+                terminal: Some(terminal),
+                ..promotion
+            },
+            commit,
+        ))
     }
 
-    fn record_commit(&mut self, commit: DurableCommit) {
+    fn record_transition(&mut self, commit: DurableCommit) {
         for record in &commit.revisions {
             match (&record.authoring_after, &record.topology_after) {
                 (Some(authoring), Some(topology)) => {
@@ -353,47 +322,45 @@ impl AuthoringState {
                 }
             }
         }
-        self.next_epoch = self
-            .next_epoch
-            .max(epoch_number(&commit.epoch_id).saturating_add(1))
-            .max(1);
-        self.dedup.insert(
-            commit.commit_id.clone(),
-            DedupTerminal {
-                request_digest: commit.request_digest.clone(),
-                terminal: commit.terminal.clone(),
-            },
-        );
         self.last = Some(commit);
     }
 
-    fn promote_inner(&mut self, candidate: EpochCandidate) -> Result<Promotion, FoldRejection> {
-        let mut staged = self.clone();
-        staged.replace_target(candidate.clone());
+    fn promote_inner(
+        &mut self,
+        before: &Self,
+        candidate: EditCandidate,
+    ) -> Result<Promotion, FoldRejection> {
+        self.replace_target(candidate.clone());
         if let Some(replacement) = &candidate.replacement_environment {
-            staged.environment = replacement.clone();
+            self.environment = replacement.clone();
         }
-        let plan = staged.current.assemble()?;
-        self.refuse_touched(&staged, &plan)?;
-        crate::validate_published_plan(&plan)
-            .map_err(|error| FoldRejection::Registry(Box::new(error)))?;
+        let plan = self.current.assemble()?;
+        before.refuse_touched(self, &plan)?;
+        let graph = crate::run_graph::flatten(&plan);
+        let ports = crate::ResolvedRevisionPorts::resolve(
+            &plan,
+            graph.as_ref(),
+            crate::actor_registry::RegistryProfile::Published,
+        )
+        .map_err(|error| FoldRejection::Registry(Box::new(error)))?;
         candidate.check_target_boundary()?;
         let revision = revision_digest(
             b"circular.authoring-revision.v1\0",
-            &staged.environment,
-            &staged.revision_items(&[], true)?,
+            &self.environment,
+            &self.revision_plan_items(&plan, &[], true)?,
         )?;
-        staged.cursor = staged
+        self.cursor = self
             .cursor
             .checked_add(1)
             .ok_or(FoldRejection::CursorExhausted)?;
         let promotion = Promotion {
             plan,
+            ports,
+            graph,
             revision,
-            cursor: staged.cursor,
+            cursor: self.cursor,
             terminal: None,
         };
-        *self = staged;
         Ok(promotion)
     }
 
@@ -415,7 +382,7 @@ impl AuthoringState {
                 None => before_expanded
                     .get_or_insert_with(|| before.expanded_templates().ok())
                     .as_ref()
-                    .and_then(|expanded: &EpochCandidate| {
+                    .and_then(|expanded: &EditCandidate| {
                         expanded
                             .tables()
                             .actors()
@@ -446,36 +413,14 @@ impl AuthoringState {
         Ok(())
     }
 
-    pub fn committed_terminal(&self, commit_id: &[u8]) -> Result<Value, FoldRejection> {
-        let commit = self.last.as_ref().ok_or(FoldRejection::NoCommitToAnswer)?;
-        if commit.commit_id != commit_id {
-            return Err(FoldRejection::TerminalNotNewest);
-        }
-        Ok(commit.terminal.clone())
-    }
-
     #[must_use]
-    pub fn request_digest(candidate: &EpochCandidate) -> Vec<u8> {
+    pub fn request_digest(verb: u8, payload: &[u8]) -> Vec<u8> {
         let mut digest = Sha256::new();
         digest.update(b"circular.authoring-request.v1\0");
-        for (verb, payload) in &candidate.request_parts {
-            digest.update([*verb]);
-            digest.update((payload.len() as u64).to_be_bytes());
-            digest.update(payload);
-        }
+        digest.update([verb]);
+        digest.update((payload.len() as u64).to_be_bytes());
+        digest.update(payload);
         digest.finalize().to_vec()
-    }
-
-    #[must_use]
-    pub fn dedup_lookup(&self, commit_id: &[u8], request_digest: &[u8]) -> DedupLookup {
-        let Some(entry) = self.dedup.get(commit_id) else {
-            return DedupLookup::New;
-        };
-        if entry.request_digest == request_digest {
-            DedupLookup::Repeat(entry.terminal.clone())
-        } else {
-            DedupLookup::Equivocation
-        }
     }
 
     #[must_use]
@@ -484,32 +429,8 @@ impl AuthoringState {
     }
 
     #[must_use]
-    pub fn commit_count(&self) -> usize {
-        self.dedup.len()
-    }
-
-    #[cfg(test)]
-    #[must_use]
-    pub fn retained_commit_summary_bytes(&self) -> usize {
-        self.dedup
-            .iter()
-            .map(|(commit_id, entry)| {
-                commit_id.len()
-                    + entry.request_digest.len()
-                    + encode(&entry.terminal, Ceilings::for_boundary(Boundary::Journal))
-                        .map_or(0, |bytes| bytes.len())
-            })
-            .sum()
-    }
-
-    #[must_use]
     pub fn scope_exists(&self, scope: &[ScopeSegment]) -> bool {
         scope.is_empty() || self.current.tables.scopes().contains(&scope.to_vec())
-    }
-
-    #[must_use]
-    pub const fn next_epoch_number(&self) -> u64 {
-        self.next_epoch
     }
 
     #[must_use]
@@ -530,7 +451,7 @@ impl AuthoringState {
     }
 
     #[must_use]
-    pub fn current(&self) -> &EpochCandidate {
+    pub fn current(&self) -> &EditCandidate {
         &self.current
     }
 
@@ -562,39 +483,87 @@ impl AuthoringState {
     }
 
     pub fn delta_rows(
-        &self,
+        plan: &AuthoredProjection,
         delta: &Delta,
         scope: &[ScopeSegment],
     ) -> Result<Vec<Value>, FoldRejection> {
-        let plan = self.current.assemble()?;
-        let items = materialize_keyed_items(&plan, scope, &[], true)?;
-        delta_rows::lower(delta, scope, items)
+        materialize_keyed_items(plan, scope, true, Some(delta))
     }
 
-    /// Encodes only the latest committed epoch for the append-only authoring
+    /// Encodes only the latest committed edit for the append-only authoring
     /// journal.  There is no whole-state shape to encode: the journal is the
-    /// only durable authoring fact and every entry is one accepted epoch.
-    pub fn journal_epoch_value(&self) -> Result<Value, FoldRejection> {
-        let commit = self.last.as_ref().ok_or(FoldRejection::NoCommittedEpoch)?;
+    /// only durable authoring fact and every entry is one accepted edit.
+    pub fn journal_edit_value(&self) -> Result<Value, FoldRejection> {
+        let commit = self.last.as_ref().ok_or(FoldRejection::NoCommittedEdit)?;
         Value::object([
             ("entry_version", Value::Int(AUTHORING_JOURNAL_ENTRY_VERSION)),
-            (EPOCH_ENTRY_FIELD, commit_value(commit)?),
+            (EDIT_ENTRY_FIELD, commit_value(commit)?),
         ])
-        .map_err(encode_error(Encoded::JournalEpoch))
+        .map_err(encode_error(Encoded::JournalEdit))
     }
 
     pub fn fold_journal_entry(
-        previous: Option<Self>,
+        previous: Self,
         entry: Value,
     ) -> Result<(Self, Delta), JournalEntryRejection> {
-        match (ProjectCreation::from_journal_entry(&entry)?, previous) {
-            (Some(creation), None) => Ok((Self::created(&creation), Delta::default())),
-            (Some(_), Some(_)) => Err(PersistedFault::RepeatsProjectCreation.into()),
-            (None, None) => Err(JournalEntryRejection::UnknownVocabulary(
-                JournalVocabulary::NoProjectCreation,
-            )),
-            (None, Some(previous)) => replay_commit(previous, decode_journal_epoch(entry)?),
+        replay_commit(previous, decode_journal_edit(entry)?)
+    }
+
+    pub(crate) fn fold_edit(
+        previous: Self,
+        edit: circular_protocol::declaration_payload::Edit,
+        revision: u64,
+        transitions: &Value,
+        terminal: Value,
+    ) -> Result<(Self, Delta), String> {
+        let (cursor, target, revisions, _, _) =
+            decode_commit_metadata(&terminal).map_err(|error| error.to_string())?;
+        let recorded = Value::Array(
+            revisions
+                .iter()
+                .map(revision_record_value)
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|error| error.to_string())?,
+        );
+        if cursor != revision || target != edit.scope || &recorded != transitions {
+            return Err("edit disposition and its transition disagree".into());
         }
+        let commands = edit
+            .commands
+            .into_iter()
+            .map(|command| {
+                let command = circular_protocol::declaration_payload::decode_edit_command(command)
+                    .map_err(|error| error.to_string())?;
+                super::verb::accepted_item(command.verb, &command.body)
+                    .map_err(|error| error.to_string())
+            })
+            .collect::<Result<Vec<_>, String>>()?;
+        replay_transition(
+            previous,
+            DurableCommit {
+                cursor,
+                commit_id: edit.commit_id,
+                request_digest: Vec::new(),
+                target,
+                revisions,
+                commands,
+                terminal,
+            },
+        )
+        .map_err(|error| error.to_string())
+    }
+
+    pub(crate) fn edit_transitions(&self) -> Result<Value, FoldRejection> {
+        let commit = self
+            .last
+            .as_ref()
+            .expect("a promoted edit has a transition");
+        commit
+            .revisions
+            .iter()
+            .map(revision_record_value)
+            .collect::<Result<Vec<_>, _>>()
+            .map(Value::Array)
     }
 
     fn materialize_items(
@@ -610,8 +579,26 @@ impl AuthoringState {
         &self,
         scope: &[ScopeSegment],
         include_presentation_and_annotation: bool,
+        plan: Option<&AuthoredProjection>,
     ) -> Result<Vec<Value>, FoldRejection> {
-        let mut items = self.materialize_items(scope, include_presentation_and_annotation)?;
+        let assembled;
+        let plan = match plan {
+            Some(plan) => plan,
+            None => {
+                assembled = self.current.assemble()?;
+                &assembled
+            }
+        };
+        self.revision_plan_items(plan, scope, include_presentation_and_annotation)
+    }
+
+    fn revision_plan_items(
+        &self,
+        plan: &AuthoredProjection,
+        scope: &[ScopeSegment],
+        include_presentation_and_annotation: bool,
+    ) -> Result<Vec<Value>, FoldRejection> {
+        let mut items = materialize_plan_items(plan, scope, include_presentation_and_annotation)?;
         items.extend(self.generation_values(scope)?);
         Ok(items)
     }
@@ -669,12 +656,13 @@ impl AuthoringState {
         &self,
         scope: &[ScopeSegment],
         include_presentation_and_annotation: bool,
+        plan: Option<&AuthoredProjection>,
     ) -> Result<Option<Vec<u8>>, FoldRejection> {
         if !self.has_revision(scope) {
             return Ok(None);
         }
         let environment = &self.environment;
-        let items = self.revision_items(scope, include_presentation_and_annotation)?;
+        let items = self.revision_items(scope, include_presentation_and_annotation, plan)?;
         revision_digest(
             if include_presentation_and_annotation {
                 b"circular.authoring-revision.v1\0"
@@ -687,29 +675,23 @@ impl AuthoringState {
         .map(Some)
     }
 
-    fn check_baseline(
+    pub(crate) fn check_baseline(
         &self,
-        candidate: &EpochCandidate,
+        target: &[ScopeSegment],
+        expected_revision: Option<&ExpectedRevision>,
         opening_environment: &AuthoringEnvironment,
     ) -> Result<(), FoldRejection> {
-        let expected =
-            candidate
-                .expected_revision
-                .as_ref()
-                .ok_or(FoldRejection::BracketIncomplete(
-                    BracketField::RevisionBaseline,
-                ))?;
-        let current = self
-            .recorded_revision(&candidate.target, true)?
-            .map(<[u8]>::to_vec);
-        match (expected, &current) {
-            (ExpectedRevision::Absent, None) => {}
-            (ExpectedRevision::At(bytes), Some(current)) if bytes == current => {}
-            (ExpectedRevision::Absent | ExpectedRevision::At(_), _) => {
-                return Err(FoldRejection::RevisionConflict {
-                    expected: expected.clone(),
-                    current: current.map_or(ExpectedRevision::Absent, ExpectedRevision::At),
-                });
+        if let Some(expected) = expected_revision {
+            let current = self.recorded_revision(target, true)?.map(<[u8]>::to_vec);
+            match (expected, &current) {
+                (ExpectedRevision::Absent, None) => {}
+                (ExpectedRevision::At(bytes), Some(current)) if bytes == current => {}
+                (ExpectedRevision::Absent | ExpectedRevision::At(_), _) => {
+                    return Err(FoldRejection::RevisionConflict {
+                        expected: expected.clone(),
+                        current: current.map_or(ExpectedRevision::Absent, ExpectedRevision::At),
+                    });
+                }
             }
         }
         if &self.environment != opening_environment {
@@ -718,7 +700,7 @@ impl AuthoringState {
         Ok(())
     }
 
-    fn replace_target(&mut self, candidate: EpochCandidate) {
+    fn replace_target(&mut self, candidate: EditCandidate) {
         let target = candidate.target.clone();
         self.current.tables.splice(&target, candidate.tables);
     }
@@ -728,21 +710,11 @@ impl AuthoringState {
 struct ReconstructionItems {
     scopes: Vec<(RowKey, Value)>,
     actors: Vec<(RowKey, Value)>,
+    flags: Vec<(RowKey, Value)>,
     edges: Vec<(RowKey, Value)>,
     exports: Vec<(RowKey, Value)>,
     annotations: Vec<(RowKey, Value)>,
     presentations: Vec<(RowKey, Value)>,
-}
-
-impl ReconstructionItems {
-    fn extend(&mut self, child: Self) {
-        self.scopes.extend(child.scopes);
-        self.actors.extend(child.actors);
-        self.edges.extend(child.edges);
-        self.exports.extend(child.exports);
-        self.annotations.extend(child.annotations);
-        self.presentations.extend(child.presentations);
-    }
 }
 
 fn materialize_plan_items(
@@ -750,155 +722,178 @@ fn materialize_plan_items(
     scope: &[ScopeSegment],
     include_presentation_and_annotation: bool,
 ) -> Result<Vec<Value>, FoldRejection> {
-    Ok(
-        materialize_keyed_items(plan, scope, scope, include_presentation_and_annotation)?
-            .into_iter()
-            .map(|(_, item)| item)
-            .collect(),
-    )
+    materialize_keyed_items(plan, scope, include_presentation_and_annotation, None)
 }
 
 fn materialize_keyed_items(
     plan: &AuthoredProjection,
     scope: &[ScopeSegment],
-    root: &[ScopeSegment],
     include_presentation_and_annotation: bool,
-) -> Result<Vec<(RowKey, Value)>, FoldRejection> {
-    let generated = fold_projection::<Vec<ScopeId>>(plan, |layer| {
-        let mut roots = layer
-            .actors()
-            .iter()
-            .filter(|(_, decl)| {
-                decl.domain().actor_type().is_container()
-                    && decl
-                        .domain()
-                        .config()
-                        .record()
-                        .entries()
-                        .iter()
-                        .any(|(key, _)| key.as_str() == "template")
-            })
-            .map(|(actor, _)| {
-                actor
-                    .scope()
-                    .append_segment(ScopeSeg::Child(actor.name().clone()))
-                    .expect("admitted depth")
-            })
-            .collect::<Vec<_>>();
-        for child in layer.into_scopes().into_values() {
-            roots.extend(child);
-        }
-        roots
-    });
-    let encoder = AuthoringSnapshotEncoder::new(root);
-    let folded = fold_projection::<Result<ReconstructionItems, FoldRejection>>(plan, |layer| {
-        if generated
-            .iter()
-            .any(|root| layer.scope().segments().starts_with(root.segments()))
-        {
-            return Ok(ReconstructionItems::default());
-        }
-        let mut items = ReconstructionItems::default();
-        let layer_scope = authored_scope_from_plan(layer.scope())?;
-        let declaration = scope_declaration_from_plan(layer.graph().declaration())?;
-        let actors = layer.actors().clone();
-        let edges = layer.edges().clone();
-        let exports = layer.exports().clone();
-        let annotations = layer.annotations().clone();
-        let presentations = layer.presentation().clone();
-        for child in layer.into_scopes().into_values() {
-            items.extend(child?);
-        }
-
-        let scope_row = RowKey::Scope(layer_scope.clone());
-        if scope_row.within(scope) {
+    delta: Option<&Delta>,
+) -> Result<Vec<Value>, FoldRejection> {
+    let encoder = AuthoringSnapshotEncoder::new(if delta.is_some() { &[] } else { scope });
+    let mut items = ReconstructionItems::default();
+    let mut templates = Vec::new();
+    let mut visit = |layer: &AuthoredProjection,
+                     layer_scope: &[ScopeSegment],
+                     key: Option<&RowKey>|
+     -> Result<bool, FoldRejection> {
+        let mut found = false;
+        let mut emit = |phase: &mut Vec<_>, row, item| {
+            phase.push((row, item));
+            found = true;
+        };
+        let scope_row = RowKey::Scope(layer_scope.to_vec());
+        if scope_row.within(scope) && key.is_none_or(|key| key == &scope_row) {
+            let declaration = scope_declaration_from_plan(layer.declaration());
             let item = encoder
-                .upsert_scope(&layer_scope, &declaration)
+                .upsert_scope(layer_scope, &declaration)
                 .map_err(FoldRejection::SnapshotEncode)?;
-            items.scopes.push((scope_row, item));
+            emit(&mut items.scopes, scope_row, item);
         }
-        if delta_rows::layer_within(&layer_scope, scope) {
-            for (actor, declaration) in actors {
-                let key = authored_actor_from_plan(&actor)?;
-                let item = encoder
-                    .upsert_actor(&key, &actor_declaration_from_plan(&declaration)?)
-                    .map_err(FoldRejection::SnapshotEncode)?;
-                items.actors.push((RowKey::Actor(key), item));
+        for (actor, declaration) in selected_entries(layer.graph().actors(), key, |row| match row {
+            RowKey::Actor(actor) => {
+                circular_runtime::product_identity::named_actor_from_wire(actor).ok()
             }
-            for declaration in edges.into_values() {
-                let declaration = edge_declaration_from_plan(&declaration)?;
-                let item = encoder
-                    .upsert_edge(&declaration)
+            _ => None,
+        }) {
+            let key = authored_actor_from_plan(actor)?;
+            let item = encoder
+                .upsert_actor(&key, &actor_declaration_from_plan(declaration)?)
+                .map_err(FoldRejection::SnapshotEncode)?;
+            emit(&mut items.actors, RowKey::Actor(key.clone()), item);
+            if delta.is_some() || declaration.flags() != circular_plan::ActorFlags::default() {
+                let flags = encoder
+                    .set_flags(&key, declaration.flags())
                     .map_err(FoldRejection::SnapshotEncode)?;
-                let key = DeclaredEdgeKey {
-                    from: declaration.from,
-                    to: declaration.to,
-                    ordinal: declaration.ordinal,
-                };
-                items.edges.push((RowKey::Edge(key), item));
+                emit(&mut items.flags, RowKey::Actor(key), flags);
             }
-            for (name, declaration) in exports {
-                let key = circular_protocol::declaration_payload::PlanExportKey {
-                    scope: layer_scope.clone(),
+        }
+        for (_, declaration) in selected_entries(layer.graph().edges(), key, |row| {
+            let RowKey::Edge(key) = row else { return None };
+            let edge = circular_protocol::declaration_payload::EdgeKey::Declared(key.clone());
+            match circular_runtime::product_identity::edge_from_wire(&edge).ok()? {
+                circular_plan::EdgeId::Declared { from, to, ordinal } => {
+                    Some(DeclaredEdgeId::derive(from, to, ordinal))
+                }
+                _ => None,
+            }
+        }) {
+            let declaration = edge_declaration_from_plan(declaration)?;
+            let key = DeclaredEdgeKey {
+                from: declaration.from.clone(),
+                to: declaration.to.clone(),
+                ordinal: declaration.ordinal,
+            };
+            let item = encoder
+                .upsert_edge(&declaration)
+                .map_err(FoldRejection::SnapshotEncode)?;
+            emit(&mut items.edges, RowKey::Edge(key), item);
+        }
+        for (name, declaration) in selected_entries(layer.exports(), key, |row| match row {
+            RowKey::Export(key) => Some(ExportName::new(Name::from_normalized(key.local.as_str()))),
+            _ => None,
+        }) {
+            let key = PlanExportKey {
+                scope: layer_scope.to_vec(),
+                local: name.name().as_str().to_owned(),
+            };
+            let item = encoder
+                .upsert_export(&key, &export_declaration_from_plan(declaration)?)
+                .map_err(FoldRejection::SnapshotEncode)?;
+            emit(&mut items.exports, RowKey::Export(key), item);
+        }
+        if include_presentation_and_annotation {
+            for (name, declaration) in selected_entries(layer.annotations(), key, |row| match row {
+                RowKey::Annotation(key) => {
+                    Some(AnnotationId::new(Name::from_normalized(key.local.as_str())))
+                }
+                _ => None,
+            }) {
+                let key = PlanAnnotationKey {
+                    scope: layer_scope.to_vec(),
                     local: name.name().as_str().to_owned(),
                 };
                 let item = encoder
-                    .upsert_export(&key, &export_declaration_from_plan(&declaration)?)
+                    .upsert_annotation(&key, &annotation_declaration_from_plan(declaration)?)
                     .map_err(FoldRejection::SnapshotEncode)?;
-                items.exports.push((RowKey::Export(key), item));
+                emit(&mut items.annotations, RowKey::Annotation(key), item);
             }
-            if include_presentation_and_annotation {
-                for (name, declaration) in annotations {
-                    let key = circular_protocol::declaration_payload::PlanAnnotationKey {
-                        scope: layer_scope.clone(),
-                        local: name.name().as_str().to_owned(),
-                    };
-                    let item = encoder
-                        .upsert_annotation(&key, &annotation_declaration_from_plan(&declaration)?)
-                        .map_err(FoldRejection::SnapshotEncode)?;
-                    items.annotations.push((RowKey::Annotation(key), item));
-                }
-                for (owner, presentation) in presentations {
-                    let key = owner.try_map(
-                        |actor| authored_actor_from_plan(&actor),
-                        |note| {
-                            Ok(circular_protocol::declaration_payload::PlanAnnotationKey {
-                                scope: layer_scope.clone(),
-                                local: note.name().as_str().to_owned(),
-                            })
-                        },
-                    )?;
-                    let item = encoder
-                        .set_presentation(&key, &presentation_declaration_from_plan(&presentation)?)
-                        .map_err(FoldRejection::SnapshotEncode)?;
-                    items.presentations.push((RowKey::Presentation(key), item));
-                }
+            for (owner, presentation) in selected_entries(layer.presentation(), key, |row| {
+                let RowKey::Presentation(owner) = row else {
+                    return None;
+                };
+                owner
+                    .clone()
+                    .try_map(
+                        |actor| circular_runtime::product_identity::named_actor_from_wire(&actor),
+                        |note| Ok(AnnotationId::new(Name::from_normalized(note.local))),
+                    )
+                    .ok()
+            }) {
+                let key = owner.clone().try_map(
+                    |actor| authored_actor_from_plan(&actor),
+                    |note| {
+                        Ok(PlanAnnotationKey {
+                            scope: layer_scope.to_vec(),
+                            local: note.name().as_str().to_owned(),
+                        })
+                    },
+                )?;
+                let item = encoder
+                    .set_presentation(&key, &presentation_declaration_from_plan(presentation)?)
+                    .map_err(FoldRejection::SnapshotEncode)?;
+                emit(&mut items.presentations, RowKey::Presentation(key), item);
             }
         }
-        Ok(items)
-    })?;
-
+        if layer_scope.is_empty() {
+            for (name, template) in selected_entries(layer.templates(), key, |row| match row {
+                RowKey::Template(name) => Some(name.clone()),
+                _ => None,
+            }) {
+                let item = encoder
+                    .upsert_template(name.as_str(), &template.commands())
+                    .map_err(FoldRejection::SnapshotEncode)?;
+                templates.push((name.clone(), item));
+                found = true;
+            }
+        }
+        Ok(found)
+    };
+    let mut rows = if let Some(delta) = delta {
+        let gone = delta_rows::materialize_reached(delta, scope, |key| {
+            match authored_layer_at(plan, key.layer()) {
+                Some((layer, _)) => visit(layer, key.layer(), Some(key)),
+                None => Ok(false),
+            }
+        })?;
+        templates.sort_by(|left, right| left.0.cmp(&right.0));
+        gone
+    } else {
+        if let Some((layer, id)) = authored_layer_at(plan, scope) {
+            visit_authored_layers(layer, id, &mut |layer, id| {
+                visit(layer, &authored_scope_from_plan(id)?, None).map(drop)
+            })?;
+        }
+        Vec::new()
+    };
     let ReconstructionItems {
         mut scopes,
         mut actors,
+        mut flags,
         mut edges,
         mut exports,
         mut annotations,
         mut presentations,
-    } = folded;
-    let mut items = Vec::new();
-    for template in plan.templates().values() {
-        let key = RowKey::Template(template.name().clone());
-        if key.within(scope) {
-            let item = encoder
-                .upsert_template(template.name().as_str(), &template.commands())
-                .map_err(FoldRejection::SnapshotEncode)?;
-            items.push((key, item));
-        }
-    }
+    } = items;
+    let mut items: Vec<_> = templates
+        .into_iter()
+        .map(|(name, item)| (RowKey::Template(name), item))
+        .collect();
     for phase in [
         &mut scopes,
         &mut actors,
+        &mut flags,
         &mut edges,
         &mut exports,
         &mut annotations,
@@ -907,7 +902,74 @@ fn materialize_keyed_items(
         sort_items(phase)?;
         items.append(phase);
     }
-    Ok(items)
+    for (key, item) in items {
+        rows.push(if delta.is_some() {
+            key.put(item)?
+        } else {
+            item
+        });
+    }
+    Ok(rows)
+}
+
+fn selected_entries<'a, K: Ord, V>(
+    entries: &'a BTreeMap<K, V>,
+    key: Option<&RowKey>,
+    local: impl FnOnce(&RowKey) -> Option<K>,
+) -> impl Iterator<Item = (&'a K, &'a V)> {
+    let (all, one) = match key {
+        None => (Some(entries.iter()), None),
+        Some(key) => (None, local(key).and_then(|key| entries.get_key_value(&key))),
+    };
+    all.into_iter().flatten().chain(one)
+}
+
+fn visit_authored_layers(
+    layer: &AuthoredProjection,
+    id: ScopeId,
+    visit: &mut impl FnMut(&AuthoredProjection, &ScopeId) -> Result<(), FoldRejection>,
+) -> Result<(), FoldRejection> {
+    for (segment, child) in &layer.graph.scopes {
+        if authored_child(layer, &id, segment) {
+            let child_id = id
+                .append_segment(segment.as_scope_seg())
+                .expect("admitted depth");
+            visit_authored_layers(child, child_id, visit)?;
+        }
+    }
+    visit(layer, &id)
+}
+
+fn authored_layer_at<'a>(
+    mut layer: &'a AuthoredProjection,
+    path: &[ScopeSegment],
+) -> Option<(&'a AuthoredProjection, ScopeId)> {
+    let mut id = ScopeId::root();
+    for segment in path {
+        let ScopeSegment::Child(local) = segment else {
+            return None;
+        };
+        let segment = DeclaredScopeSeg::child(Name::from_normalized(local.as_str()));
+        let child = layer.graph.scopes.get(&segment)?;
+        if !authored_child(layer, &id, &segment) {
+            return None;
+        }
+        id = id
+            .append_segment(segment.as_scope_seg())
+            .expect("admitted depth");
+        layer = child;
+    }
+    Some((layer, id))
+}
+
+fn authored_child(layer: &AuthoredProjection, parent: &ScopeId, child: &DeclaredScopeSeg) -> bool {
+    let actor = NamedActorId::new(parent.clone(), child.name().clone());
+    !layer.graph().actors().get(&actor).is_some_and(|decl| {
+        decl.domain()
+            .config()
+            .to_wire_value()
+            .is_ok_and(|config| super::fold::binds_template(*decl.domain().actor_type(), &config))
+    })
 }
 
 fn authored_scope_from_plan(scope: &ScopeId) -> Result<Vec<ScopeSegment>, FoldRejection> {
@@ -935,50 +997,33 @@ fn endpoint_from_plan(endpoint: &PlanEndpoint) -> Result<(PlanActorKey, String),
 
 fn scope_declaration_from_plan(
     declaration: &circular_plan::ScopeDeclaration,
-) -> Result<circular_protocol::declaration_payload::ScopeDeclaration, FoldRejection> {
+) -> circular_protocol::declaration_payload::ScopeDeclaration {
     let role = match declaration.role() {
         PlanScopeRole::Concrete => circular_protocol::declaration_payload::ScopeRole::Concrete,
         PlanScopeRole::Template => circular_protocol::declaration_payload::ScopeRole::Template,
     };
-    let boundary = circular_protocol::declaration_payload::ScopeBoundary {
-        inlets: declaration
-            .boundary()
-            .inlets()
-            .iter()
-            .map(|(outer, inner)| {
-                Ok(circular_protocol::declaration_payload::ScopeBinding {
-                    inner: endpoint_from_plan(inner)?,
-                    outer: outer.as_str().to_owned(),
-                })
-            })
-            .collect::<Result<Vec<_>, FoldRejection>>()?,
-        outlets: declaration
-            .boundary()
-            .outlets()
-            .iter()
-            .map(|(outer, inner)| {
-                Ok(circular_protocol::declaration_payload::ScopeBinding {
-                    inner: endpoint_from_plan(inner)?,
-                    outer: outer.as_str().to_owned(),
-                })
-            })
-            .collect::<Result<Vec<_>, FoldRejection>>()?,
-    };
-    Ok(circular_protocol::declaration_payload::ScopeDeclaration { role, boundary })
+    circular_protocol::declaration_payload::ScopeDeclaration { role }
 }
 
 fn actor_declaration_from_plan(
     declaration: &circular_plan::ActorDecl,
 ) -> Result<circular_protocol::declaration_payload::ActorDeclaration, FoldRejection> {
-    let flags = declaration.flags();
     Ok(circular_protocol::declaration_payload::ActorDeclaration {
+        config_refs: declaration
+            .config_refs()
+            .iter()
+            .map(|reference| {
+                Ok(circular_protocol::declaration_payload::ConfigReference {
+                    slot: reference.slot.clone(),
+                    from: (
+                        authored_actor_from_plan(&reference.from.0)?,
+                        reference.from.1.clone(),
+                    ),
+                })
+            })
+            .collect::<Result<Vec<_>, FoldRejection>>()?,
         actor_type: declaration.domain().actor_type().as_str().to_owned(),
         config: config_from_plan(declaration.domain().config())?,
-        flags: circular_protocol::declaration_payload::ActorFlags {
-            bypass: flags.bypass(),
-            mute: flags.mute(),
-            pause: flags.pause(),
-        },
     })
 }
 
@@ -1114,11 +1159,7 @@ pub(super) fn presentation_declaration_from_plan(
 
 const AUTHORING_JOURNAL_ENTRY_VERSION: i64 = 2;
 
-fn epoch_number(epoch_id: &[u8]) -> u64 {
-    <[u8; 8]>::try_from(epoch_id).map_or(0, u64::from_be_bytes)
-}
-
-fn decode_journal_epoch(value: Value) -> Result<DurableCommit, JournalEntryRejection> {
+fn decode_journal_edit(value: Value) -> Result<DurableCommit, JournalEntryRejection> {
     let Value::Object(object) = value else {
         return Err(PersistedFault::EntryNotObject.into());
     };
@@ -1128,19 +1169,42 @@ fn decode_journal_epoch(value: Value) -> Result<DurableCommit, JournalEntryRejec
             JournalVocabulary::EntryVersion,
         ));
     }
-    let epoch = decode_commit(take_field(&mut fields, EPOCH_ENTRY_FIELD)?)?;
+    let edit = fields.remove(EDIT_ENTRY_FIELD);
     if let Some((unknown, _)) = fields.into_iter().next() {
         return Err(JournalEntryRejection::UnknownVocabulary(
             JournalVocabulary::EntryField(unknown),
         ));
     }
-    Ok(epoch)
+    decode_commit(edit.ok_or(PersistedFault::FieldAbsent {
+        field: EDIT_ENTRY_FIELD,
+    })?)
 }
 
 fn replay_commit(
     mut state: AuthoringState,
     expected: DurableCommit,
 ) -> Result<(AuthoringState, Delta), JournalEntryRejection> {
+    replay_cursor(&state, &expected)?;
+
+    let delta = apply_recorded_transition(&mut state, &expected)?;
+    state.record_transition(expected);
+    Ok((state, delta))
+}
+
+fn replay_transition(
+    mut state: AuthoringState,
+    expected: DurableCommit,
+) -> Result<(AuthoringState, Delta), JournalEntryRejection> {
+    replay_cursor(&state, &expected)?;
+    let delta = apply_recorded_transition(&mut state, &expected)?;
+    state.record_transition(expected);
+    Ok((state, delta))
+}
+
+fn replay_cursor(
+    state: &AuthoringState,
+    expected: &DurableCommit,
+) -> Result<(), JournalEntryRejection> {
     let next_cursor = state
         .cursor
         .checked_add(1)
@@ -1152,27 +1216,19 @@ fn replay_commit(
         }
         .into());
     }
-    if state.dedup.contains_key(&expected.commit_id) {
-        return Err(PersistedFault::RepeatsCommitId.into());
-    }
+    Ok(())
+}
+
+fn apply_recorded_transition(
+    state: &mut AuthoringState,
+    expected: &DurableCommit,
+) -> Result<Delta, JournalEntryRejection> {
     if expected.root_revision().is_none() {
         return Err(PersistedFault::CommitWithoutRevision { scope: Vec::new() }.into());
     }
     let environment = expected.environment_after()?;
 
-    let begin = BeginEpoch {
-        scope: circular_protocol::declaration_payload::AddressRef::Absolute(
-            expected.target.clone(),
-        ),
-        commit_id: expected.commit_id.clone(),
-        expected_revision: expected
-            .opening_revision()
-            .map_or(ExpectedRevision::Absent, |revision| {
-                ExpectedRevision::At(revision.to_vec())
-            }),
-        expected_environment: expected.environment_before.clone(),
-    };
-    let mut candidate = state.begin_candidate(&begin, &[], 0)?;
+    let mut candidate = state.target_candidate(expected.target.clone())?;
     let mut delta = Delta::default();
     for item in &expected.commands {
         let verb = ContentVerb::from_accepted(item)?;
@@ -1190,24 +1246,16 @@ fn replay_commit(
     state.replace_target(candidate);
     state.environment = environment;
     state.cursor = expected.cursor;
-    state.record_commit(expected);
-    Ok((state, delta))
+    Ok(delta)
 }
 
 impl DurableCommit {
     pub fn from_journal_entry(value: Value) -> Result<Self, JournalEntryRejection> {
-        decode_journal_epoch(value)
+        decode_journal_edit(value)
     }
 
     pub fn environment_after(&self) -> Result<AuthoringEnvironment, JournalEntryRejection> {
         decode_commit_metadata(&self.terminal).map(|(.., after)| after)
-    }
-
-    fn opening_revision(&self) -> Option<&[u8]> {
-        self.revisions
-            .iter()
-            .find(|record| record.scope == self.target)
-            .and_then(|record| record.authoring_before.as_deref())
     }
 
     fn root_revision(&self) -> Option<&[u8]> {
@@ -1244,58 +1292,55 @@ impl DurableCommit {
         })
     }
 
+    pub fn frame(
+        &self,
+        plan: &AuthoredProjection,
+        delta: &Delta,
+        scope: &[ScopeSegment],
+        pending_after: u64,
+        origin: FrameOrigin,
+    ) -> Result<SubscriptionFrame, FoldRejection> {
+        let rows = AuthoringState::delta_rows(plan, delta, scope)?;
+        Ok(SubscriptionFrame::Credit {
+            pending_after,
+            origin,
+            payload: self.frame_value(rows)?,
+        })
+    }
+
     pub fn frame_value(&self, delta: Vec<Value>) -> Result<Value, FoldRejection> {
-        let expected_revision = self.opening_revision();
-        let begin = Value::object([
+        let edit = Value::object([
+            ("commands", Value::Array(self.commands.clone())),
             ("commit_id", Value::Bytes(self.commit_id.clone())),
-            (
-                "expected_environment",
-                circular_protocol::authoring_snapshot::environment_value(&self.environment_before)
-                    .map_err(FoldRejection::SnapshotEncode)?,
-            ),
-            (
-                "expected_revision",
-                circular_protocol::authoring_snapshot::current_revision_value(expected_revision),
-            ),
-            ("kind", Value::String("BeginEpoch".to_owned())),
-            (
-                "scope",
-                Value::array([
-                    Value::Int(1),
-                    circular_protocol::authoring_snapshot::scope_identity_value(&self.target),
-                ]),
-            ),
         ])
-        .map_err(encode_error(Encoded::BeginEpoch))?;
-        let terminal = Value::object([
-            ("epoch", Value::Bytes(self.epoch_id.clone())),
-            ("kind", Value::String("CommitEpoch".to_owned())),
-        ])
-        .map_err(encode_error(Encoded::CommitEpoch))?;
-        let epoch = Value::object([
-            ("begin", begin),
-            ("content", Value::Array(self.commands.clone())),
-            ("terminal", terminal),
-        ])
-        .map_err(encode_error(Encoded::RpcEpoch))?;
+        .map_err(encode_error(Encoded::Edit))?;
         Value::object([
             ("delta", Value::Array(delta)),
-            ("epoch", epoch),
+            ("edit", edit),
             ("metadata", self.terminal.clone()),
         ])
         .map_err(encode_error(Encoded::CommitFrame))
     }
 }
 
-fn address_identity(
-    address: &circular_protocol::declaration_payload::ScopeAddress,
-) -> &Vec<ScopeSegment> {
-    use circular_protocol::declaration_payload::AddressRef;
-    match address {
-        AddressRef::Absolute(identity)
-        | AddressRef::EpochLocal(identity)
-        | AddressRef::Relative(identity) => identity,
+fn frames_fit(
+    commit: &DurableCommit,
+    plan: &AuthoredProjection,
+    delta: &Delta,
+) -> Result<(), FoldRejection> {
+    for revision in &commit.revisions {
+        let frame = commit.frame(plan, delta, &revision.scope, 0, FrameOrigin::Live)?;
+        if let Err(error) = frame.encode(Ceilings::for_boundary(Boundary::Wire)) {
+            let CodecError::CeilingExceeded(ceiling) = error else {
+                unreachable!("encoding a Value can only fail on a ceiling");
+            };
+            return Err(FoldRejection::CommitFrameTooLarge {
+                scope: revision.scope.clone(),
+                ceiling,
+            });
+        }
     }
+    Ok(())
 }
 
 fn take_field(
@@ -1335,7 +1380,6 @@ fn commit_value(commit: &DurableCommit) -> Result<Value, FoldRejection> {
     Value::object([
         ("commands", Value::Array(commit.commands.clone())),
         ("commit_id", Value::Bytes(commit.commit_id.clone())),
-        ("epoch_id", Value::Bytes(commit.epoch_id.clone())),
         (
             "request_digest",
             Value::Bytes(commit.request_digest.clone()),
@@ -1416,7 +1460,6 @@ fn decode_commit(value: Value) -> Result<DurableCommit, JournalEntryRejection> {
         }
     }
     let commit_id = bytes_field(take_field(&mut fields, "commit_id")?, "commit_id")?;
-    let epoch_id = bytes_field(take_field(&mut fields, "epoch_id")?, "epoch_id")?;
     let request_digest = bytes_field(take_field(&mut fields, "request_digest")?, "request_digest")?;
     let terminal = take_field(&mut fields, "terminal")?;
     if let Some((unknown, _)) = fields.into_iter().next() {
@@ -1439,10 +1482,8 @@ fn decode_commit(value: Value) -> Result<DurableCommit, JournalEntryRejection> {
     Ok(DurableCommit {
         cursor,
         commit_id,
-        epoch_id,
         request_digest,
         target,
-        environment_before,
         revisions,
         commands,
         terminal,
@@ -1508,7 +1549,7 @@ fn decode_revision_record(value: Value) -> Result<RevisionRecord, PersistedFault
 }
 
 #[cfg(test)]
-fn fold_snapshot_item(candidate: &mut EpochCandidate, item: Value) -> Result<(), String> {
+fn fold_snapshot_item(candidate: &mut EditCandidate, item: Value) -> Result<(), String> {
     let kind = match &item {
         Value::Object(object) => match object.get("kind") {
             Some(Value::String(kind)) => kind,
@@ -1641,6 +1682,7 @@ fn hash_part(digest: &mut Sha256, bytes: &[u8]) {
 fn revision_records(
     before: &AuthoringState,
     after: &AuthoringState,
+    plan: &AuthoredProjection,
     target: &[ScopeSegment],
     authored_scopes: &[Vec<ScopeSegment>],
     replaces_environment: bool,
@@ -1671,9 +1713,9 @@ fn revision_records(
     let mut records = Vec::new();
     for scope in scopes {
         let authoring_before = before.recorded_revision(&scope, true)?.map(<[u8]>::to_vec);
-        let authoring_after = after.computed_revision(&scope, true)?;
+        let authoring_after = after.computed_revision(&scope, true, Some(plan))?;
         let topology_before = before.recorded_revision(&scope, false)?.map(<[u8]>::to_vec);
-        let topology_after = after.computed_revision(&scope, false)?;
+        let topology_after = after.computed_revision(&scope, false, Some(plan))?;
         let authoring_changed = authored.contains(&scope);
         let topology_changed = topology_before != topology_after;
         if !authoring_changed && !topology_changed {

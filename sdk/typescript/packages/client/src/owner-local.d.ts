@@ -7,32 +7,22 @@ export declare class OwnerLocalTransportError extends Error {
   readonly code: string;
 }
 
-/** Splits a byte stream into complete frames without assuming chunk boundaries. */
-export declare class FrameReader {
-  /** Bounds a declared frame length before anything is allocated for it. */
-  constructor(maximumFrameBytes: number);
-  /** Adds bytes and returns every complete frame they finished. */
-  push(chunk: Uint8Array): readonly Uint8Array[];
-  /** Bytes held that do not yet complete a frame. */
-  readonly pending: number;
-}
-
-/** How many complete frames may wait before the transport stops reading. */
+/** The default queue limit, in complete envelopes, at which the socket pauses reading. */
 export declare const DEFAULT_MAXIMUM_PENDING_FRAMES: number;
 
-/** Names one OwnerLocal endpoint and the frame bound its caller admits. */
+/** Names the socket to connect to and sets the transport's message and queue limits. */
 export interface OwnerLocalOptions {
-  /** The absolute, owner-only `0700` directory holding the socket. */
+  /** Absolute path to the current user's `0700` directory containing the socket. */
   readonly root: string;
-  /** The socket's single path component inside that root. */
+  /** Filename of the current user's `0600` socket inside the root. */
   readonly socketName: string;
-  /** The largest frame this caller will buffer; the wire's declared length is bounded by it. */
-  readonly maximumFrameBytes: number;
-  /** How many complete frames may wait unread before reading pauses. */
+  /** Maximum bytes per outgoing or reassembled message. Defaults to the profile limit, `OWNER_LOCAL_MAX_MESSAGE_BYTES`. */
+  readonly maximumMessageBytes?: number;
+  /** Pauses reads when this many complete envelopes are queued. Defaults to `DEFAULT_MAXIMUM_PENDING_FRAMES`. */
   readonly maximumPendingFrames?: number;
 }
 
-/** Verifies the endpoint's ownership and mode, connects, and returns a frame transport. */
+/** Checks endpoint ownership and mode, then connects. The transport sends envelopes as frames and reassembles incoming envelopes. */
 export declare function connectOwnerLocal(
   options: OwnerLocalOptions,
 ): Promise<Transport<Uint8Array>>;
@@ -46,7 +36,7 @@ export declare function connectOwnerLocal(
 export interface ByteStream {
   /** Registers a listener for `data`, `error`, or `close`. */
   on(event: string, listener: (...args: readonly never[]) => void): unknown;
-  /** Stops reading, so a backlog accumulates on the stream rather than in memory. */
+  /** Pauses reads so additional data waits on the stream instead of accumulating in the transport's queue. */
   pause(): unknown;
   /** Resumes reading once the backlog has drained. */
   resume(): unknown;
@@ -61,6 +51,8 @@ export interface ByteStream {
 /** Wraps an already-connected byte stream as a frame transport. */
 export declare function frameTransport(
   socket: ByteStream,
-  maximumFrameBytes: number,
-  options?: { readonly maximumPendingFrames?: number },
+  options?: Pick<OwnerLocalOptions, "maximumMessageBytes" | "maximumPendingFrames"> & {
+    /** Unsigned 32-bit channel ID written to each outgoing frame. Defaults to 0. */
+    readonly channel?: number;
+  },
 ): Transport<Uint8Array>;

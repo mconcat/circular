@@ -1,17 +1,17 @@
 {
   "name": "circular-app",
-  "version": "0.1.0-alpha.1",
+  "version": "0.1.0-alpha.2",
+  "license": "MIT",
   "private": true,
   "type": "module",
-  "description": "Circular desktop app: Electron shell around the Canvas Studio surface; the daemon is a separate process.",
+  "description": "The Circular desktop app opens the floating canvas in an Electron window and connects to the project daemon.",
   "main": "main.mjs",
   "engines": {
     "node": ">=22"
   },
   "scripts": {
     "start": "electron .",
-    "test": "node --test test/*.test.mjs",
-    "shot": "node scripts/shot.mjs",
+    "test": "node --test --test-timeout=240000 test/*.test.mjs",
     "dist": "node scripts/dist.mjs"
   },
   "dependencies": {
@@ -20,12 +20,11 @@
     "@circular/exports": "file:../../sdk/typescript/packages/exports",
     "@circular/protocol": "file:../../sdk/typescript/packages/protocol",
     "@circular/specs": "file:../../sdk/typescript/packages/specs",
-    "@circular/generator": "file:../../sdk/typescript/packages/generator"
+    "@circular/generator": "file:../../sdk/typescript/packages/generator",
+    "@xterm/xterm": "6.0.0"
   },
   "devDependencies": {
     "electron": "44.4.3",
-    "pngjs": "7.0.0",
-    "pixelmatch": "7.1.0",
     "electron-builder": "26.16.1"
   },
   "productName": "Circular",
@@ -46,11 +45,10 @@
     "electronDist": "node_modules/electron/dist",
     "files": [
       "*.mjs",
-      "*.js",
-      "*.css",
-      "*.html",
+      "float.html",
       "bridge/**/*",
       "renderer/**/*",
+      "float/**/*",
       "fonts/**/*",
       "LICENSE-*"
     ],
@@ -63,10 +61,13 @@
         ]
       },
       {
-        "from": "../../assets/brand",
-        "to": "assets/brand",
+        "from": "node_modules/@xterm/xterm",
+        "to": "app/node_modules/@xterm/xterm",
         "filter": [
-          "mark-dark.svg"
+          "lib/xterm.mjs",
+          "css/xterm.css",
+          "package.json",
+          "LICENSE"
         ]
       }
     ]

@@ -1,0 +1,81 @@
+
+.ins .pr{font:500 10px/1.2 var(--sans);color:var(--pr3);white-space:nowrap;letter-spacing:.02em}
+.ins .mono{font-family:var(--mono)}
+.ins-hero{font:600 var(--hero,34px)/1 var(--sans);letter-spacing:var(--hero-track);font-variant-numeric:tabular-nums;color:var(--ink);white-space:nowrap}
+
+/* Reason slots with space for two read lines inside their existing box. */
+.node .prm .ki.off .w,.node .fval.rest.ln1 .fst,.node .tp .fx .why,.node .tk-k .rec.two .v{
+  min-width:0;white-space:normal;overflow-wrap:anywhere;overflow:hidden;display:-webkit-box;-webkit-box-orient:vertical;-webkit-line-clamp:2
+}
+
+#ins-tip{position:absolute;z-index:9500;pointer-events:none;font:400 11px/1.45 var(--sans);background:var(--ink);color:var(--panel);width:max-content;overflow:clip;overflow-wrap:anywhere;opacity:0;transition:opacity .12s;left:0;top:0}
+#ins-tip>div{padding:4px 7px}
+:root[data-theme="dark"] #ins-tip{color:var(--paper)}
+#ins-tip .mono{font-family:var(--mono);color:var(--ink3)}
+
+@keyframes ins-flip{50%{transform:scaleY(.06)}}
+@keyframes ins-bump{0%{color:var(--bump,var(--kt-req))}100%{color:inherit}}
+
+.node.ins-far .ins .pr{visibility:hidden}
+
+.node{--state-rail:var(--em-age-1)}
+.node[data-plate="paused"]{--state-rail:var(--ink2);--em-halo:transparent;--em-fill:color-mix(in srgb,var(--ink) 6%,transparent);--em-age-0:var(--ink2)}
+.node[data-plate="forced"]{--state-rail:var(--ink);--em-halo:transparent;--em-fill:color-mix(in srgb,var(--ink) 6%,transparent);--em-core:var(--ink2);--em-age-0:var(--ink2)}
+.node[data-plate="approval"],.node[data-plate="binding"]{--state-rail:var(--k-hum)}
+.node[data-standing="sunken"],.node[data-plate="failed"]{--state-rail:var(--k-block);--em-core:var(--kt-block);--em-halo:transparent;--em-age-0:var(--kt-block)}
+.node[data-standing="outline"],.node[data-plate="unobserved"]{--state-rail:var(--ink3);--em-core:var(--ink2);--em-halo:transparent;--em-fill:transparent;--em-age-0:var(--ink3);--em-age-1:var(--ink3)}
+
+.node:is([data-material="paper"],[data-material="grow"]) .window-body::before{
+  content:"";position:absolute;left:0;top:0;bottom:0;width:3px;z-index:2;pointer-events:none;background:var(--state-rail)
+}
+.node.gh .window-body::before{display:none}
+
+.pane{background:var(--panel);height:100%;box-sizing:border-box;display:flex;flex-direction:column;position:relative;box-shadow:inset 0 0 0 1px var(--well-rim)}
+.node .pane{transition:background-color .24s,color .24s,box-shadow .24s}
+.node[data-material="paper"] .window-body{box-shadow:inset 0 0 0 1px var(--well-rim),var(--w-ring)}
+.node[data-standing="sunken"] .pane,.node[data-standing="sunken"][data-material="paper"] .window-body{
+  background:color-mix(in srgb,var(--panel) 84%,var(--k-block) 10%);
+  box-shadow:inset 0 0 0 1px color-mix(in srgb,var(--k-block) 52%,var(--well-rim))
+}
+.node[data-plate="approval"] .pane,.node[data-plate="binding"] .pane{
+  box-shadow:inset 0 0 0 1px color-mix(in srgb,var(--k-hum) 45%,var(--well-rim))
+}
+.node[data-plate="paused"] .pane,.node[data-plate="forced"] .pane{
+  background:color-mix(in srgb,var(--panel) 90%,var(--paper));
+  box-shadow:inset 0 0 0 1px var(--well-rim)
+}
+@media (prefers-reduced-motion:reduce){.node .pane{transition:none}}
+/* Not observed (an outline standing): what a face drew is the last observation's, not a value now. Dashed perimeter, muted wells. */
+.node[data-standing="outline"]:not([data-material="glyph"]):not([data-material="screen"]) .window-body{
+  --panel:color-mix(in srgb,var(--paper2) 55%,transparent);--well:color-mix(in srgb,var(--paper) 60%,transparent);--bezel:transparent;--ink:var(--ink2);
+  box-shadow:none;outline:1px dashed color-mix(in srgb,var(--ink) 40%,transparent);outline-offset:-1px
+}
+.node[data-standing="outline"]:not([data-material="glyph"]):not([data-material="screen"]) .pane{
+  box-shadow:none
+}
+
+/* Material none: no surface, shadow or lift (faces/_kit.css 4-9). */
+.node[data-material="none"] .window-body{box-shadow:none;background:transparent}
+.node[data-material="none"] .pane{background:transparent}
+.node[data-material="none"]{--w-band:none}
+.node[data-material="none"]:hover .window-body{transform:none}
+.node[data-standing="sunken"][data-material="none"] .window-body{box-shadow:none!important}
+.node[data-standing="sunken"][data-material="none"] .pane{background:transparent}
+
+/* Material grow: paper laid only as high as the face painted (`--occ-h`), from the bottom, or from the top
+   with the anchor (faces/_kit.css 16-34). The window's box stays; what is not painted is the ground. */
+.node[data-material="grow"]{pointer-events:none}
+.node[data-material="grow"]>.rim,.node[data-material="grow"]>.grip,.node[data-material="grow"]>.band{pointer-events:auto}
+.node[data-material="grow"] .window-body{box-shadow:none;background:transparent}
+.node[data-material="grow"]::before,.node[data-material="grow"] .window-body::before{top:max(0px,calc(100% - var(--occ-h,0px)))}
+.node[data-material="grow"].void{--w-band:none}
+.node[data-material="grow"] .rim{top:max(-13px,calc(100% - var(--occ-h,0px) - 13px))}
+.node[data-material="grow"]:hover .window-body,.node[data-material="grow"]:hover .band{transform:none}
+.node[data-material="grow"][data-standing="sunken"] .window-body{box-shadow:none!important}
+.node[data-material="grow"].gh .window-body{outline:0}
+.node[data-material="grow"].gh .window-body::after{content:"";position:absolute;left:0;right:0;bottom:0;height:min(100%,var(--occ-h,0px));outline:1px dashed color-mix(in srgb,var(--ink) 42%,transparent);outline-offset:-1px;pointer-events:none}
+:root[data-theme="dark"] .node[data-material="grow"].gh .window-body::after{outline-color:color-mix(in srgb,var(--ink) 32%,transparent)}
+.node[data-material="grow"][data-anchor="top"]{pointer-events:auto}
+.node[data-material="grow"][data-anchor="top"]::before,.node[data-material="grow"][data-anchor="top"] .window-body::before{top:0;bottom:max(0px,calc(100% - var(--occ-h,100%)))}
+.node[data-material="grow"][data-anchor="top"] .rim{top:-13px;bottom:max(-13px,calc(100% - var(--occ-h,100%) - 13px))}
+.node[data-material="grow"][data-anchor="top"].gh .window-body::after{top:0;bottom:auto}

@@ -7,6 +7,7 @@ use nom::multi::many1;
 use nom::number::complete::double;
 use nom::IResult;
 
+// Constants representing time units in nanoseconds
 const SECOND: u64 = 1_000_000_000;
 const MILLISECOND: u64 = 1_000_000;
 const MICROSECOND: u64 = 1_000;
@@ -118,6 +119,8 @@ pub fn format_duration(d: &Duration) -> String {
         });
 
     if u < SECOND {
+        // Special case: if duration is smaller than a second,
+        // use smaller units, like 1.2ms
         let mut _prec = 0;
         w -= 1;
         buf[w] = b's';
@@ -130,6 +133,7 @@ pub fn format_duration(d: &Duration) -> String {
             buf[w] = b'n';
         } else if u < MILLISECOND {
             _prec = 3;
+            // U+00B5 'µ' micro sign == 0xC2 0xB5
             buf[w] = 0xB5;
             w -= 1;
             buf[w] = 0xC2;
@@ -144,15 +148,18 @@ pub fn format_duration(d: &Duration) -> String {
         buf[w] = b's';
         (w, u) = format_float(&mut buf[..w], u, 9);
 
+        // u is now integer number of seconds
         w = format_int(&mut buf[..w], u % 60);
         u /= 60;
 
+        // u is now integer number of minutes
         if u > 0 {
             w -= 1;
             buf[w] = b'm';
             w = format_int(&mut buf[..w], u % 60);
             u /= 60;
 
+            // u is now integer number of hours
             if u > 0 {
                 w -= 1;
                 buf[w] = b'h';

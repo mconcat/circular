@@ -105,9 +105,9 @@ mod tests {
                 &crate::ResolvedInletShapes::default(),
             )
             .expect("tap takes an empty config");
-        assert_eq!(actor.checkpoint(), None);
+        assert_eq!(actor.try_checkpoint().unwrap(), None);
         assert_eq!(
-            actor.on_config_change(&folded(ActorType::Counter, empty_config())),
+            actor.on_config_change(&folded(ActorType::Match, empty_config())),
             ConfigChangeOutcome::Absorbed
         );
         assert!(factory.spec().requires().is_empty());

@@ -5,8 +5,7 @@ use crate::effect_term_codec::{
     TermReader, read_flag, read_sized_bytes, read_str, read_tag, read_u8, read_u64,
 };
 use crate::outcome_codec::{
-    address, bytes, count, read_address, read_count, read_snapshot, rejected, snapshot, u64,
-    unknown,
+    address, bytes, count, read_address, read_count, rejected, u64, unknown,
 };
 use crate::{OutcomeCodecError, TermCodecError};
 
@@ -38,10 +37,6 @@ pub fn encode_peer_envelope(value: &PeerEventEnvelope) -> Result<Vec<u8>, Outcom
                 bytes(&mut out, key.as_bytes(), "provider.key")?;
                 bytes(&mut out, value, "provider.value")?;
             }
-        }
-        PeerEvent::PeerSnapshotChanged(value) => {
-            out.push(2);
-            snapshot(&mut out, value)?;
         }
         PeerEvent::BindingStateChanged { binding, state } => {
             out.push(3);
@@ -78,7 +73,6 @@ pub fn decode_peer_envelope(input: &[u8]) -> Result<PeerEventEnvelope, OutcomeCo
     let cursor = PeerCursor::new(read_u64(&mut reader, "envelope.cursor")?);
     let event = match read_u8(&mut reader, "envelope.event")? {
         1 => PeerEvent::Inbound(read_message(&mut reader)?),
-        2 => PeerEvent::PeerSnapshotChanged(read_snapshot(&mut reader)?),
         3 => PeerEvent::BindingStateChanged {
             binding: PeerBindingId::try_new(read_sized_bytes(&mut reader, "event.binding")?)
                 .map_err(|_| rejected("event.binding"))?,

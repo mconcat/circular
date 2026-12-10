@@ -1,31 +1,46 @@
-import { reasonText } from './reasons.mjs';
+import { reasonText, NOT_STANDING } from './reasons.mjs';
 import { identity } from './query.mjs';
+import { healthSet } from './health-count.mjs';
 import { escape, kicker, formatReading, formAt, places, readingAt, empty } from './view-registry.mjs';
 import { DETAIL, NAMES } from './tier.mjs';
+import { containerCardinality } from './catalog.mjs';
+import scopeFace from '../float/faces/scope.mjs';
 
+const summaryOf = (graph, address) => {
+  const {counts, members} = healthSet(graph, address);
+  return {count:members.size, attention:counts.dead + counts[NOT_STANDING], unobserved:counts.unobserved};
+};
 export function scopeSummaries(graph) {
-  const summaries = new Map(graph.scopes.map(scope => [scope.id, { count: 0, attention: 0 }]));
-  for (const child of graph.nodes) {
-    const summary = summaries.get(child.scope);
-    summary.count++;
-    if (!child.health || child.health.state === 'unobserved') summary.attention = null;
-    else if (summary.attention !== null && child.health.state === 'failed') summary.attention++;
-  }
-  return summaries;
+  return new Map(graph.scopes.map(scope => [scope.id, summaryOf(graph, scope.address)]));
 }
 
-export function scopeInput(node, { graph }) {
+const childScope = (node, graph) => {
   const child = identity([...node.address.scope, { name: node.address.local }]);
-  return { scopeSummary: scopeSummaries(graph).get(child) ?? { count: null, attention: null },
+  return graph.scopes.find(scope => scope.id === child);
+};
+export function scopeInput(node, { graph }) {
+  const scope = childScope(node, graph);
+  return { scopeSummary: scope ? summaryOf(graph, scope.address) : { count: null, attention: null, unobserved: null },
     scopeBoundary: { code: node.portsUnavailableReason,
       ports: ['in', 'out'].flatMap(side => (node[side] ?? []).map(([id, , , label]) =>
         ({ direction: side === 'in' ? 'input' : 'output', label: label ?? id }))) } };
 }
 
+export function scopeFaceData(node, { graph }) {
+  const scope = childScope(node, graph), count = node.scopeSummary?.count ?? null, boundary = node.scopeBoundary;
+  const labels = direction => boundary.code ? [] : boundary.ports.filter(port => port.direction === direction).map(port => port.label);
+  return { count, countLabel: node.viewConfig?.count_label, code: count === null ? 'READ_UNAVAILABLE' : null,
+    containers: scope ? graph.nodes.filter(held => held.scope === scope.id && containerCardinality(held.registration) === 'one').length : 0,
+    ins: labels('input'), outs: labels('output'), boundaryCode: boundary.code ?? (boundary.ports.length ? null : 'BOUNDARY_PORTS_UNDECLARED'),
+    address: scope && count !== null ? scope.address : null, sub: '' };
+}
+
 const label = reasonText;
 const countTitle = (count, words) => count == null ? label('READ_UNAVAILABLE') : [formatReading(count).full, words].filter(Boolean).join(' ');
-const attentionText = (attention, words) => attention == null ? label('unobserved')
-  : [words, attention ? `${formatReading(attention).text} need attention` : 'no issues observed'].filter(Boolean).join(' · ');
+const attentionText = (summary, words) => summary?.attention == null ? label('unobserved')
+  : [words, summary.attention ? `${formatReading(summary.attention).text} need attention`
+    : summary.unobserved ? null : 'no issues observed',
+    summary.unobserved ? `${label('unobserved')} ${formatReading(summary.unobserved).text}` : null].filter(Boolean).join(' · ');
 
 function boundaryMarkup(boundary) {
   const code = boundary?.code ?? (boundary ? null : 'READ_UNAVAILABLE');
@@ -46,10 +61,10 @@ export function updateScopeView(element, node) {
     if (summary?.count == null) count.setAttribute('data-reason', 'READ_UNAVAILABLE'); else count.removeAttribute?.('data-reason');
   }
   if (attention) {
-    attention.textContent = attentionText(summary?.attention, node.viewConfig?.count_label);
+    attention.textContent = attentionText(summary, node.viewConfig?.count_label);
     attention.setAttribute('aria-disabled', String(summary?.attention == null));
-    attention.title = summary?.attention == null ? label('unobserved') : '';
-    if (summary?.attention == null) attention.setAttribute('data-reason', 'unobserved'); else attention.removeAttribute?.('data-reason');
+    attention.title = summary?.attention == null || summary.unobserved ? label('unobserved') : '';
+    if (summary?.attention == null || summary.unobserved) attention.setAttribute('data-reason', 'unobserved'); else attention.removeAttribute?.('data-reason');
   }
 }
 
@@ -57,7 +72,7 @@ export default {
   kind: 'scope',
   render: (n, own, tier, accepts = true) => {
     const s = n.scopeSummary, line = readingAt(tier, true), words = n.viewConfig?.count_label;
-    const summary = `<div class="scope-summary${formAt(tier)}"${line.block}><strong${s?.count == null ? ' data-reason="READ_UNAVAILABLE"' : ''}${line.value} title="${escape(countTitle(s?.count, words))}">${escape(formatReading(s?.count)?.text ?? '—')}</strong><span${s?.attention == null ? ' data-reason="unobserved"' : ''}${line.label}>${escape(attentionText(s?.attention, words))}</span></div>`;
+    const summary = `<div class="scope-summary${formAt(tier)}"${line.block}><strong${s?.count == null ? ' data-reason="READ_UNAVAILABLE"' : ''}${line.value} title="${escape(countTitle(s?.count, words))}">${escape(formatReading(s?.count)?.text ?? '—')}</strong><span${s?.attention == null || s.unobserved ? ' data-reason="unobserved"' : ''}${line.label}>${escape(attentionText(s, words))}</span></div>`;
     const boundary = `<div class="scope-description" style="margin:0;display:flex;flex-direction:column;gap:8px;pointer-events:auto">${boundaryMarkup(n.scopeBoundary)}</div>`;
     const enter = face => `<button class="scope-enter" data-enter="${escape(n.scope ?? '')}"${n.scope ? '' : ` disabled data-reason="READ_UNAVAILABLE" title="${escape(label('READ_UNAVAILABLE'))}"`}${face}<span>↗</span></button>`;
     return tier === DETAIL ? kicker(n.viewConfig?.heading) + summary + boundary + enter('>Enter scope ')
@@ -68,4 +83,5 @@ export default {
   size: { height: 250, min: 220 },
   input: scopeInput,
   update: updateScopeView,
+  floating: { face: scopeFace, data: scopeFaceData },
 };

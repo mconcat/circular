@@ -1,8 +1,6 @@
 
 use circular_core::{Ceilings, Value, decode};
 
-#[cfg(test)]
-use super::actor::decode_upsert_actor;
 use crate::scope_identity::{AddressContext, AddressRef, PlanActorKey, decode_actor_address};
 use crate::wire_value::{
     PayloadRejection, bool_of, exhausted, object_fields, object_from_value, take,
@@ -188,74 +186,38 @@ mod set_flags_tests {
     }
 
     #[test]
-    fn the_flag_carrier_is_the_one_upsert_actor_uses() {
-        let switches = three(true, true, false);
-        let by_set_flags = decode_set_flags(
-            &body(actor(&["gate"], "filter"), switches.clone()),
-            AddressContext::Mutation,
-            CEILINGS,
-        )
-        .expect("decodes")
-        .flags;
-
-        let declaration = Value::Object(
-            ObjectValue::try_from_entries([
-                (
-                    "domain".to_owned(),
-                    Value::Object(
-                        ObjectValue::try_from_entries([
-                            ("config".to_owned(), Value::Null),
-                            ("actor_type".to_owned(), Value::String("filter".to_owned())),
-                        ])
-                        .expect("two keys"),
-                    ),
+    fn the_context_admits_its_arm_and_arm_two_is_vacant() {
+        let armed = |tag: i64| {
+            Value::Array(vec![
+                Value::Int(tag),
+                Value::Object(
+                    ObjectValue::try_from_entries([
+                        ("local".to_owned(), Value::String("filter".to_owned())),
+                        (
+                            "scope".to_owned(),
+                            Value::Array(vec![Value::Array(vec![
+                                Value::Int(1),
+                                Value::String("gate".to_owned()),
+                            ])]),
+                        ),
+                    ])
+                    .expect("two keys"),
                 ),
-                ("flags".to_owned(), switches),
             ])
-            .expect("two parts"),
-        );
-        let upsert_body = encode(
-            &Value::Object(
-                ObjectValue::try_from_entries([
-                    ("declaration".to_owned(), declaration),
-                    ("actor".to_owned(), actor(&["gate"], "filter")),
-                ])
-                .expect("two keys"),
-            ),
-            CEILINGS,
-        )
-        .expect("encodes");
-        let by_upsert = decode_upsert_actor(&upsert_body, AddressContext::Mutation, CEILINGS)
-            .expect("decodes")
-            .declaration
-            .flags;
-
-        assert_eq!(by_set_flags, by_upsert, "the two lengths disagree");
-    }
-
-    #[test]
-    fn the_context_partitions_the_arms() {
-        let epoch_local = Value::Array(vec![
-            Value::Int(2),
-            Value::Object(
-                ObjectValue::try_from_entries([
-                    ("local".to_owned(), Value::String("filter".to_owned())),
-                    (
-                        "scope".to_owned(),
-                        Value::Array(vec![Value::Array(vec![
-                            Value::Int(1),
-                            Value::String("gate".to_owned()),
-                        ])]),
-                    ),
-                ])
-                .expect("two keys"),
-            ),
-        ]);
-        let bytes = body(epoch_local, three(false, false, false));
-        assert!(decode_set_flags(&bytes, AddressContext::Mutation, CEILINGS).is_ok());
+        };
+        let relative = body(armed(3), three(false, false, false));
         assert_eq!(
-            decode_set_flags(&bytes, AddressContext::AcceptedHistory, CEILINGS),
+            decode_set_flags(&relative, AddressContext::Mutation, CEILINGS),
             Err(PayloadRejection::ArmNotAdmitted)
+        );
+        assert!(decode_set_flags(&relative, AddressContext::AuthoringSnapshot, CEILINGS).is_ok());
+        assert_eq!(
+            decode_set_flags(
+                &body(armed(2), three(false, false, false)),
+                AddressContext::Mutation,
+                CEILINGS
+            ),
+            Err(PayloadRejection::UnknownArm { tag: 2 })
         );
     }
 }

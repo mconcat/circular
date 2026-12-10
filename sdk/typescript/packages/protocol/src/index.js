@@ -8,6 +8,8 @@
 
 import { decodeEnvelopeFrame, encodeEnvelopeFrame } from "./wire.js";
 
+export { READ_FAILURE_CODES } from "./internal/read-failure.js";
+
 export {
   BOUNDARY_PORT_ID_VERSION,
   SYNTH_BOUNDARY_LOCAL_VERSION,
@@ -38,7 +40,8 @@ export {
   deadLetterReasonFromValue,
   deadLetterTargetFromValue,
   deadLetterItemFromValue,
-  preprocessFailurePoint,
+  preprocessFailurePoint, preprocessElementsFromValue,
+  envelopeResultReason,
   decodeDeadLetters,
   INCARNATION_PHASES,
   instanceTransitionFromValue,

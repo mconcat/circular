@@ -1,6 +1,8 @@
 
+import { MAX_LIVE_CORRELATIONS } from "@circular/protocol/tables";
+
 /** The ceiling: the number of correlations alive at once, not the number ever issued. */
-export const MAXIMUM_LIVE_CORRELATIONS = 4096;
+export const MAXIMUM_LIVE_CORRELATIONS = MAX_LIVE_CORRELATIONS;
 
 export class CorrelationPoolError extends Error {
   constructor(code, message) {
@@ -13,6 +15,14 @@ function fail(code, message) {
   throw new CorrelationPoolError(code, message);
 }
 
+/**
+ * A session's live correlation slots.
+ *
+ * Session-local by construction: the pool is created with the session and discarded with it, so
+ * a slot number never means anything across two sessions. That is what makes reuse safe —
+ * session end closes every live subscription's key, so nothing outlives the
+ * pool that could still be answered.
+ */
 export class CorrelationPool {
   #bySlot = new Map();
   #byCorrelation = new Map();
@@ -78,6 +88,14 @@ export class CorrelationPool {
     return this.#bySlot.get(slot);
   }
 
+  /**
+   * Returns a slot to the pool.
+   *
+   * Releasing a slot that is not held is a fault rather than a no-op: it means either a second
+   * termination — which cannot arrive — or a release derived from something
+   * other than an arriving terminator, and both are worth hearing about at the moment they
+   * happen rather than as a leak later.
+   */
   release(slot) {
     const correlationId = this.#bySlot.get(slot);
     if (correlationId === undefined) fail("SLOT_NOT_LIVE", `slot ${slot} is not held`);
@@ -94,6 +112,13 @@ export class CorrelationPool {
     return slot;
   }
 
+  /**
+   * Releases every slot, as session teardown does.
+   *
+   * The subscriptions live at session close must be exactly the
+   * correlation keys ended with `SessionClosed`, so a session that tears down is not leaking
+   * these — it is closing them, and the pool follows.
+   */
   releaseAll() {
     const released = [...this.#bySlot.keys()];
     this.#bySlot.clear();
@@ -107,10 +132,7 @@ export const EXCHANGE_ROLE = Object.freeze({
   HelloAck: "closes",
   Goodbye: "none",
 
-  BeginEpoch: "opens",
-  ValidateEpoch: "opens",
-  CommitEpoch: "opens",
-  AbortEpoch: "opens",
+  Edit: "opens",
   UpsertActor: "opens",
   RetireActor: "opens",
   UpsertEdge: "opens",
@@ -141,11 +163,19 @@ export const EXCHANGE_ROLE = Object.freeze({
 
   Inject: "opens",
   InjectAck: "closes",
+  TypeKeys: "opens",
+  TypeKeysAck: "closes",
+  ResizeTerminal: "opens",
+  ResizeTerminalAck: "closes",
 
   ApprovalDecide: "opens",
   SetObservationControl: "opens",
   TransitionResult: "closes",
   SetAgentHarness: "opens",
+  SetAgentTerminal: "opens",
+  CreatePipeline: "opens",
+  RenamePipeline: "opens",
+  RetirePipeline: "opens",
 
   ReplayStart: "opens",
   ReplayRewind: "opens",
@@ -166,13 +196,13 @@ export const EXCHANGE_ROLE = Object.freeze({
  */
 export function terminatesExchange(verb) {
   const role = EXCHANGE_ROLE[verb];
-  if (role === undefined) fail("VERB_UNKNOWN", `${verb} has no recorded exchange disposition`);
+  if (role === undefined) fail("VERB_UNKNOWN", `no exchange role is defined for ${verb}`);
   return role === "closes";
 }
 
 /** Whether sending this verb should take a slot. */
 export function opensExchange(verb) {
   const role = EXCHANGE_ROLE[verb];
-  if (role === undefined) fail("VERB_UNKNOWN", `${verb} has no recorded exchange disposition`);
+  if (role === undefined) fail("VERB_UNKNOWN", `no exchange role is defined for ${verb}`);
   return role === "opens";
 }

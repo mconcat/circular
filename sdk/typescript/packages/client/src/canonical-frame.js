@@ -35,6 +35,7 @@
  * still the caller's to do.
  */
 
+import { UNEXPECTED_SEGMENT } from '../../protocol/src/internal/read-failure.js';
 import { MAX_REASSEMBLED_BODY_BYTES, MAX_SEGMENT_BODY_BYTES } from '@circular/protocol/tables';
 
 export const OWNER_LOCAL_FRAMING_VERSION = 1;
@@ -81,7 +82,7 @@ function fail(code, message) {
  */
 function validateFrame(operation, segment, bodyLength) {
   if (bodyLength > OWNER_LOCAL_MAX_FRAME_BODY_BYTES) {
-    fail("FRAME_BODY_TOO_LARGE", `a frame body of ${bodyLength} bytes is past the profile's ${OWNER_LOCAL_MAX_FRAME_BODY_BYTES}`);
+    fail("FRAME_BODY_TOO_LARGE", `frame body size ${bodyLength} bytes exceeds the profile limit of ${OWNER_LOCAL_MAX_FRAME_BODY_BYTES} bytes`);
   }
   if (operation !== FRAME_OPERATIONS.data && segment !== FRAME_SEGMENTS.whole) {
     fail("FRAGMENTED_CONTROL", "only a data frame may be fragmented");
@@ -125,7 +126,7 @@ export function encodeMessageFrames(channel, message, options = {}) {
     fail("MAXIMUM_MESSAGE_BYTES_INVALID", `maximumMessageBytes must be positive and at most ${OWNER_LOCAL_MAX_MESSAGE_BYTES}`);
   }
   if (message.length > maximumMessageBytes) {
-    fail("MESSAGE_TOO_LARGE", `a message of ${message.length} bytes is past the ${maximumMessageBytes} admitted`);
+    fail("MESSAGE_TOO_LARGE", `message size ${message.length} bytes exceeds the limit of ${maximumMessageBytes} bytes`);
   }
 
   if (message.length <= OWNER_LOCAL_MAX_FRAME_BODY_BYTES) {
@@ -191,7 +192,7 @@ export class OwnerLocalFrameReader {
       const joined = this.#join();
       if (joined[0] !== OWNER_LOCAL_FRAMING_VERSION) {
         this.#partial = null;
-        fail("UNSUPPORTED_VERSION", `framing version ${joined[0]} is not this profile's`);
+        fail("UNSUPPORTED_VERSION", `this profile does not support framing version ${joined[0]}`);
       }
       const view = new DataView(joined.buffer, joined.byteOffset, joined.byteLength);
       const operation = joined[5];
@@ -263,7 +264,7 @@ export class OwnerLocalFrameReader {
     }
     this.#partial = null;
     fail(
-      "UNEXPECTED_SEGMENT",
+      UNEXPECTED_SEGMENT,
       `segment ${SEGMENT_BY_TAG[segment]} is not admitted while ${collecting ? "collecting" : "idle"}`,
     );
     return null;
@@ -278,7 +279,7 @@ export class OwnerLocalFrameReader {
   #checkMessageLength(length) {
     if (length > this.#maximumMessageBytes) {
       this.#partial = null;
-      fail("MESSAGE_TOO_LARGE", `a message of ${length} bytes is past the ${this.#maximumMessageBytes} admitted`);
+      fail("MESSAGE_TOO_LARGE", `message size ${length} bytes exceeds the limit of ${this.#maximumMessageBytes} bytes`);
     }
   }
 

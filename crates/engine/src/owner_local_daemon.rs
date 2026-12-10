@@ -99,7 +99,7 @@ impl fmt::Display for DaemonStartError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::StateDirectory(rejection) => {
-                write!(formatter, "state location refused: {rejection}")
+                write!(formatter, "state directory rejected: {rejection}")
             }
             Self::Endpoint(error) => write!(formatter, "endpoint claim failed: {error}"),
         }

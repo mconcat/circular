@@ -70,6 +70,16 @@ normalized_agent_name!(
     "Canonical name that points at an agent harness adapter in the deployment environment."
 );
 normalized_agent_name!(
+    AgentTerminalName,
+    "Canonical name of an agent terminal binding."
+);
+
+impl AgentTerminalName {
+    /// The built-in terminal used when a PTY session declares no terminal binding.
+    pub const TTY: &'static str = "tty";
+}
+
+normalized_agent_name!(
     ToolName,
     "Canonical name that a Tool declaration and a call match by exact equality."
 );
@@ -576,8 +586,8 @@ mod tests {
             ),
             (
                 ConcreteExternalEffectTag::Spawn,
-                OutcomePayload::ProcessResult(ProcessResult::direct(2, [3], [4])),
-                ConcreteOutcomePayload::ProcessResult(ProcessResult::direct(2, [3], [4])),
+                OutcomePayload::ProcessResult(ProcessResult::direct(2, [3], [4], [], true)),
+                ConcreteOutcomePayload::ProcessResult(ProcessResult::direct(2, [3], [4], [], true)),
             ),
         ];
         for (effect, _, _) in &cases {

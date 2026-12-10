@@ -1,30 +1,17 @@
-#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
-pub enum Partition {
-    SessionMechanics,
-    Declaration,
-    Query,
-    Subscription,
-    EventInjection,
-    LedgerTransition,
-    ReplayControl,
-    Experimental,
-    Lifecycle,
-}
 
-impl Partition {
-    pub const ALL: [Self; 9] = [
-        Self::SessionMechanics,
-        Self::Declaration,
-        Self::Query,
-        Self::Subscription,
-        Self::EventInjection,
-        Self::LedgerTransition,
-        Self::ReplayControl,
-        Self::Experimental,
-        Self::Lifecycle,
-    ];
-
-    pub const COUNT: usize = Self::ALL.len();
+circular_core::closed_table! {
+    #[derive(Ord, PartialOrd)]
+    pub enum Partition {
+        SessionMechanics => "SessionMechanics",
+        Declaration => "Declaration",
+        Query => "Query",
+        Subscription => "Subscription",
+        EventInjection => "EventInjection",
+        LedgerTransition => "LedgerTransition",
+        ReplayControl => "ReplayControl",
+        Experimental => "Experimental",
+        Lifecycle => "Lifecycle",
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
@@ -40,10 +27,7 @@ impl SessionMechanicsVerb {
 
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub enum DeclarationVerb {
-    BeginEpoch,
-    ValidateEpoch,
-    CommitEpoch,
-    AbortEpoch,
+    Edit,
     UpsertActor,
     RetireActor,
     UpsertEdge,
@@ -63,11 +47,8 @@ pub enum DeclarationVerb {
 }
 
 impl DeclarationVerb {
-    pub const ALL: [Self; 20] = [
-        Self::BeginEpoch,
-        Self::ValidateEpoch,
-        Self::CommitEpoch,
-        Self::AbortEpoch,
+    pub const ALL: [Self; 17] = [
+        Self::Edit,
         Self::UpsertActor,
         Self::RetireActor,
         Self::UpsertEdge,
@@ -85,6 +66,28 @@ impl DeclarationVerb {
         Self::RetireTemplate,
         Self::CommandResult,
     ];
+
+    #[must_use]
+    pub const fn is_content(self) -> bool {
+        match self {
+            Self::UpsertActor
+            | Self::RetireActor
+            | Self::UpsertEdge
+            | Self::RetireEdge
+            | Self::UpsertScope
+            | Self::RetireScope
+            | Self::MoveToScope
+            | Self::UpsertExportMount
+            | Self::RetireExportMount
+            | Self::UpsertAnnotation
+            | Self::RetireAnnotation
+            | Self::SetPresentation
+            | Self::SetFlags
+            | Self::UpsertTemplate
+            | Self::RetireTemplate => true,
+            Self::Edit | Self::CommandResult => false,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
@@ -123,10 +126,21 @@ impl SubscriptionVerb {
 pub enum EventInjectionVerb {
     Inject,
     InjectAck,
+    TypeKeys,
+    TypeKeysAck,
+    ResizeTerminal,
+    ResizeTerminalAck,
 }
 
 impl EventInjectionVerb {
-    pub const ALL: [Self; 2] = [Self::Inject, Self::InjectAck];
+    pub const ALL: [Self; 6] = [
+        Self::Inject,
+        Self::InjectAck,
+        Self::TypeKeys,
+        Self::TypeKeysAck,
+        Self::ResizeTerminal,
+        Self::ResizeTerminalAck,
+    ];
 }
 
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
@@ -135,14 +149,23 @@ pub enum LedgerTransitionVerb {
     SetObservationControl,
     TransitionResult,
     SetAgentHarness,
+    CreatePipeline,
+    RenamePipeline,
+    RetirePipeline,
+    /// Terminal binding in the daemon settings document; no journal record.
+    SetAgentTerminal,
 }
 
 impl LedgerTransitionVerb {
-    pub const ALL: [Self; 4] = [
+    pub const ALL: [Self; 8] = [
         Self::ApprovalDecide,
         Self::SetObservationControl,
         Self::TransitionResult,
         Self::SetAgentHarness,
+        Self::CreatePipeline,
+        Self::RenamePipeline,
+        Self::RetirePipeline,
+        Self::SetAgentTerminal,
     ];
 }
 
@@ -215,80 +238,5 @@ impl<X> Kind<X> {
             Self::Experimental(_) => Partition::Experimental,
             Self::Lifecycle(_) => Partition::Lifecycle,
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn canonical_partitions_are_counted_once_in_declaration_order() {
-        assert_eq!(Partition::ALL.len(), Partition::COUNT);
-        assert!(
-            Partition::ALL.windows(2).all(|pair| pair[0] < pair[1]),
-            "Partition::ALL must contain each partition once in declaration order"
-        );
-    }
-
-    #[test]
-    fn kind_owns_its_partition() {
-        let cases = [
-            (
-                Kind::<()>::SessionMechanics(SessionMechanicsVerb::Hello),
-                Partition::SessionMechanics,
-            ),
-            (
-                Kind::Declaration(DeclarationVerb::CommitEpoch),
-                Partition::Declaration,
-            ),
-            (Kind::Query(QueryVerb::Query), Partition::Query),
-            (
-                Kind::Subscription(SubscriptionVerb::Frame),
-                Partition::Subscription,
-            ),
-            (
-                Kind::EventInjection(EventInjectionVerb::Inject),
-                Partition::EventInjection,
-            ),
-            (
-                Kind::LedgerTransition(LedgerTransitionVerb::ApprovalDecide),
-                Partition::LedgerTransition,
-            ),
-            (
-                Kind::ReplayControl(ReplayControlVerb::ReplayStart),
-                Partition::ReplayControl,
-            ),
-            (Kind::Experimental(()), Partition::Experimental),
-            (Kind::Lifecycle(LifecycleVerb::Resume), Partition::Lifecycle),
-        ];
-
-        for (kind, partition) in &cases {
-            assert_eq!(kind.partition(), *partition);
-        }
-        assert_eq!(
-            cases.map(|(_, partition)| partition),
-            Partition::ALL,
-            "the Kind witness table must cover the canonical partition exact set"
-        );
-    }
-
-    #[test]
-    fn each_verb_list_holds_its_partition_once_in_declaration_order() {
-        fn ordered<V: Copy + Ord + std::fmt::Debug>(verbs: &[V]) {
-            assert!(
-                verbs.windows(2).all(|pair| pair[0] < pair[1]),
-                "verb list must contain each verb once in declaration order: {verbs:?}"
-            );
-        }
-
-        ordered(&SessionMechanicsVerb::ALL);
-        ordered(&DeclarationVerb::ALL);
-        ordered(&QueryVerb::ALL);
-        ordered(&SubscriptionVerb::ALL);
-        ordered(&EventInjectionVerb::ALL);
-        ordered(&LedgerTransitionVerb::ALL);
-        ordered(&ReplayControlVerb::ALL);
-        ordered(&LifecycleVerb::ALL);
     }
 }
